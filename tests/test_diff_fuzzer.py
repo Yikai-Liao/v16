@@ -2102,7 +2102,8 @@ class DiffFuzzerTests(unittest.TestCase):
         self.assertTrue(rep_rd["ok"], f"remember_dict failed: {rep_rd!r}")
         last_slot[0] = None
         leaked_box: list[object] = []
-        for leak_call in (2, 3, 4):
+        # runs=3 thorough: 1=stock, 2=run0, 3=run1, 4=run2, 5=disabled, 6=resume.
+        for leak_call, expected_label in ((2, "run 0"), (3, "run 1"), (4, "run 2"), (6, "resume")):
             for mode in ("ret", "exc"):
                 calls_n = [0]
 
@@ -2115,9 +2116,59 @@ class DiffFuzzerTests(unittest.TestCase):
                         raise ValueError("same")
 
                 with self.subTest(leak_call=leak_call, mode=mode):
-                    with self.assertRaisesRegex(AssertionError, "Refcount leak/underflow on arg\\[0\\]"):
+                    with self.assertRaisesRegex(AssertionError, rf"Refcount leak/underflow on arg\[0\].*{expected_label}"):
                         pkg_v16.verify(leak_at_step, (cyc_arg,), runs=3, thorough=True)
                     leaked_box.clear()
+
+        # Equal copy in return/exception payload must NOT mask retaining the original argument.
+        for mode in ("ret", "exc"):
+            saved_alias: list[object] = []
+
+            def alias_match(a: list[object], _mode: str = mode) -> Any:
+                if _mode == "exc":
+                    raise ValueError(a)
+                return a
+
+            def alias_copy_leak(a: list[object], _mode: str = mode) -> Any:
+                first = not saved_alias
+                saved_alias.append(None if first else a)
+                payload = a if first else a.copy()
+                if _mode == "exc":
+                    raise ValueError(payload)
+                return payload
+
+            with self.subTest(alias_mode=mode):
+                rep_alias = pkg_v16.verify(alias_match, ([1],), runs=3, thorough=True)
+                self.assertTrue(rep_alias["ok"], f"matching alias ({mode}) failed: {rep_alias!r}")
+                with self.assertRaisesRegex(AssertionError, "Refcount leak/underflow on arg\\[0\\]"):
+                    pkg_v16.verify(alias_copy_leak, ([1],), runs=3, thorough=True)
+                saved_alias.clear()
+
+        # Wrong mutation on an earlier/middle/last/resume call must fail even when exceptions match.
+        for bad_call, expected_label in ((2, "run 0"), (3, "run 1"), (4, "run 2"), (6, "resume")):
+            for mode in ("ret", "exc"):
+                m_calls = [0]
+
+                def mut_at_step(a: list[float], _target: int = bad_call, _mode: str = mode) -> int:
+                    m_calls[0] += 1
+                    a[0] = -0.0 if m_calls[0] == _target else 0.0
+                    if _mode == "exc":
+                        raise ValueError("same")
+                    return 1
+
+                with self.subTest(bad_mut=bad_call, mode=mode):
+                    with self.assertRaisesRegex(AssertionError, rf"Mutated arg\[0\].*{expected_label}"):
+                        pkg_v16.verify(mut_at_step, ([1.0],), runs=3, thorough=True)
+
+        # Scalar-only and no-arg verify() keep full gc.collect() count independent of `runs`.
+        for s_args in ((), (1, 2)):
+            counts_by_runs = []
+            for n_runs in (3, 10):
+                with mock.patch.object(pkg_v16.gc, "collect", wraps=pkg_v16.gc.collect) as spy_gc:
+                    rep_sc = pkg_v16.verify(lambda *xs: sum(xs), s_args, runs=n_runs)
+                self.assertTrue(rep_sc["ok"], f"scalar verify {s_args} runs={n_runs}: {rep_sc!r}")
+                counts_by_runs.append(spy_gc.call_count)
+            self.assertEqual(counts_by_runs, [2, 2], f"gc.collect scaled with runs for {s_args}: {counts_by_runs}")
 
         extra_box: list[object] = []
         rem_calls = [0]
@@ -2141,6 +2192,35 @@ class DiffFuzzerTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(lazy_chk.returncode, 0, f"v16 imported _oracle eagerly: {lazy_chk.stderr}")
+
+        # 6. Package verifier checks must still pass when campaign selects `v16._v16` (no `.verify`).
+        if os.environ.get("V16_MODULE") != "v16._v16":
+            mod_chk = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import os, sys, unittest; "
+                        "sys.path.insert(0, os.path.dirname(sys.argv[1])); "
+                        "import test_diff_fuzzer as tdf; "
+                        "assert not hasattr(tdf.v16, 'verify'), dir(tdf.v16); "
+                        "res = unittest.TextTestRunner(verbosity=0).run("
+                        "unittest.TestSuite([tdf.DiffFuzzerTests('test_verify_oracle_and_tmpdir')])); "
+                        "raise SystemExit(0 if res.wasSuccessful() else 1)"
+                    ),
+                    __file__,
+                ],
+                env=dict(os.environ, V16_MODULE="v16._v16"),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(
+                mod_chk.returncode,
+                0,
+                f"V16_MODULE=v16._v16 verifier check failed:\n{mod_chk.stdout}\n{mod_chk.stderr}",
+            )
 
         # 6. `bisect_command()` rejects omitted/None/empty dir, /tmp, /private/tmp, and symlinks to them.
         sys_roots = ("/tmp", "/private/tmp")

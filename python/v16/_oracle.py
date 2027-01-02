@@ -215,3 +215,42 @@ def diff_obs(
 def refcounts(objs: list[Any] | tuple[Any, ...]) -> list[int]:
     """Snapshot `sys.getrefcount` for every object in `objs`."""
     return [sys.getrefcount(o) for o in objs]
+
+
+def count_obs_refs(obs: tuple[Any, ...], targets: list[Any] | tuple[Any, ...]) -> list[int]:
+    """Count references from `obs`'s payload into each target without entering any target object."""
+    if not targets:
+        return []
+    id_to_slot: dict[int, int] = {id(t): i for i, t in enumerate(targets)}
+    counts = [0] * len(targets)
+    root = obs[1] if obs[0] == "val" else (obs[2] if len(obs) > 2 else ())
+    stack: list[Any] = [root]
+    visited: set[int] = set()
+    while stack:
+        obj = stack.pop()
+        oid = id(obj)
+        slot = id_to_slot.get(oid)
+        if slot is not None:
+            counts[slot] += 1
+            continue
+        if oid in visited:
+            continue
+        ot = type(obj)
+        if _has_base(ot, tuple):
+            visited.add(oid)
+            stack.extend(tuple.__iter__(obj))
+        elif _has_base(ot, list):
+            visited.add(oid)
+            stack.extend(list.__iter__(obj))
+        elif _has_base(ot, dict):
+            visited.add(oid)
+            for k, v in dict.items(obj):
+                stack.append(k)
+                stack.append(v)
+        elif _has_base(ot, set):
+            visited.add(oid)
+            stack.extend(set.__iter__(obj))
+        elif _has_base(ot, frozenset):
+            visited.add(oid)
+            stack.extend(frozenset.__iter__(obj))
+    return counts
