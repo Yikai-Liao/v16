@@ -1218,6 +1218,23 @@ non_fn_cm = classmethod(99)
                 mod.calls,
                 {"meta_get": 0, "meta_getattr": 0, "desc_get": 0, "sub_sm": 0, "sub_cm": 0},
             )
+            def _assert_binding(fn_obj: Any, fn_info: dict[str, Any], expected_bound: bool) -> None:
+                self.assertIs(
+                    fn_info["vectorcall_bound"],
+                    expected_bound,
+                    f"{fn_obj.__qualname__}: vectorcall_bound={fn_info['vectorcall_bound']} "
+                    f"expected={expected_bound} info={fn_info}",
+                )
+
+            def _assert_exact(actual: Any, wanted: Any, label: str) -> None:
+                self.assertIs(
+                    type(actual),
+                    type(wanted),
+                    f"{label}: type={type(actual).__name__} "
+                    f"expected_type={type(wanted).__name__} got={actual!r} expected={wanted!r}",
+                )
+                self.assertEqual(actual, wanted, f"{label}: got={actual!r} expected={wanted!r}")
+
             for enrolled_fn, want_bound in (
                 (mod.Mandelbrot._mandelbrot, True),
                 (mod.Mandelbrot.cm_add.__func__, True),
@@ -1226,12 +1243,36 @@ non_fn_cm = classmethod(99)
                 (mod.Guarded.safe_fn, True),
             ):
                 info = _V16.inspect(enrolled_fn)
-                self.assertIs(
-                    info["vectorcall_bound"],
-                    want_bound,
-                    f"{enrolled_fn.__qualname__}: vectorcall_bound={info['vectorcall_bound']} "
-                    f"expected={want_bound} info={info}",
+                _assert_binding(enrolled_fn, info, want_bound)
+
+            probe_info = _V16.inspect(mod.Mandelbrot.Inner.inner_sq)
+            with self.assertRaises(AssertionError) as bind_err:
+                _assert_binding(mod.Mandelbrot.Inner.inner_sq, probe_info, not probe_info["vectorcall_bound"])
+            bind_msg = str(bind_err.exception)
+            for token in (mod.Mandelbrot.Inner.inner_sq.__qualname__, "vectorcall_bound=", "expected=", "info="):
+                self.assertIn(token, bind_msg, f"missing binding diagnostic {token!r} in {bind_msg!r}")
+
+            with self.assertRaises(AssertionError) as type_err:
+                _assert_exact(81.0, 81, "Mandelbrot.Inner.inner_sq(9)")
+            type_msg = str(type_err.exception)
+            for token in ("float", "int", "81.0", "81"):
+                self.assertIn(token, type_msg, f"missing type diagnostic {token!r} in {type_msg!r}")
+
+            import ast
+            import inspect
+
+            test_tree = ast.parse("class _:\n" + inspect.getsource(self.test_post_import_class_methods_enrolled))
+            bare_bool = [
+                f"{n.func.attr}@L{n.lineno}"
+                for n in ast.walk(test_tree)
+                if isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute)
+                and (
+                    (n.func.attr in ("assertTrue", "assertFalse") and len(n.args) < 2 and not any(k.arg == "msg" for k in n.keywords))
+                    or (n.func.attr == "assertIs" and len(n.args) < 3 and not any(k.arg == "msg" for k in n.keywords))
                 )
+            ]
+            self.assertEqual(bare_bool, [], f"bare boolean/identity assertions without diagnostic: {bare_bool}")
 
             for fn, args, expected in (
                 (mod.Mandelbrot._mandelbrot, (10,), sum(i * i for i in range(10))),
@@ -1241,16 +1282,12 @@ non_fn_cm = classmethod(99)
             ):
                 for call_idx in range(3):
                     got = fn(*args)
-                    self.assertEqual(
-                        got,
-                        expected,
-                        f"{fn.__qualname__}{args} call#{call_idx}: got={got} expected={expected}",
-                    )
+                    _assert_exact(got, expected, f"{fn.__qualname__}{args} call#{call_idx}")
                 assert_native_witness(self, _V16.inspect(fn), min_calls=2, label=fn.__qualname__)
 
             # Plain instance methods stay untouched on enable() so uncompilable receivers pay zero tax.
             inst_got = mod.Mandelbrot.inst_add(1, 8)
-            self.assertEqual(inst_got, 13, f"Mandelbrot.inst_add(1, 8): got={inst_got} expected=13")
+            _assert_exact(inst_got, 13, "Mandelbrot.inst_add(1, 8)")
             inst_info = _V16.inspect(mod.Mandelbrot.inst_add)
             self.assertIs(
                 inst_info["compiled"],
@@ -1260,7 +1297,7 @@ non_fn_cm = classmethod(99)
 
             # Bound classmethod call still matches CPython exactly.
             cm_got = mod.Mandelbrot.cm_add(8)
-            self.assertEqual(cm_got, 11, f"Mandelbrot.cm_add(8): got={cm_got} expected=11")
+            _assert_exact(cm_got, 11, "Mandelbrot.cm_add(8)")
 
             # disable() restores stock vectorcall (GIL) or deactivates native path (3.15t).
             before = _V16.inspect(mod.Mandelbrot._mandelbrot)
@@ -1268,11 +1305,7 @@ non_fn_cm = classmethod(99)
             after_dis = _V16.inspect(mod.Mandelbrot._mandelbrot)
             dis_want = sum(i * i for i in range(10))
             dis_got = mod.Mandelbrot._mandelbrot(10)
-            self.assertEqual(
-                dis_got,
-                dis_want,
-                f"disabled Mandelbrot._mandelbrot(10): got={dis_got} expected={dis_want}",
-            )
+            _assert_exact(dis_got, dis_want, "disabled Mandelbrot._mandelbrot(10)")
             after_call = _V16.inspect(mod.Mandelbrot._mandelbrot)
             self.assertEqual(
                 after_call["native_ok_returns"],
