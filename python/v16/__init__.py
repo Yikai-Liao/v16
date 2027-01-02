@@ -146,7 +146,7 @@ def verify(
     from ._oracle import (
         capture_obs as _capture_obs,
         diff_obs as _diff_obs,
-        fmt_val as _fmt_val,
+        fmt_diff_pair as _fmt_diff_pair,
         refcounts as _refcounts,
         values_equal as _verify_equal,
     )
@@ -186,9 +186,10 @@ def verify(
         if check_mut and mut_mismatch is None:
             for idx in container_idxs:
                 if not _verify_equal(ref_args[idx], call_args[idx]):
+                    path, got_s, exp_s = _fmt_diff_pair(call_args[idx], ref_args[idx], f"arg[{idx}]")
                     mut_mismatch = (
-                        f"Mutated arg[{idx}] divergence ({label}): "
-                        f"{_fmt_val(call_args[idx])} != {_fmt_val(ref_args[idx])}"
+                        f"Mutated arg[{idx}] divergence ({label}) {path}: "
+                        f"{got_s} != {exp_s}"
                     )
                     break
         del obs, call_args

@@ -25,9 +25,44 @@ def _has_base(ty: type, base: type) -> bool:
     return any(cls is base for cls in type.__dict__["__mro__"].__get__(ty))
 
 
-def _rollback_seen(seen: dict[tuple[int, int], None], mark: int) -> None:
-    while len(seen) > mark:
+_NAN_KEY = b"nan"
+
+
+def _rollback_maps(
+    seen: dict[tuple[int, int], None],
+    e2g: dict[int, int],
+    g2e: dict[int, int],
+    mark: tuple[int, int, int],
+) -> None:
+    s_mark, e_mark, g_mark = mark
+    while len(seen) > s_mark:
         seen.popitem()
+    while len(e2g) > e_mark:
+        e2g.popitem()
+    while len(g2e) > g_mark:
+        g2e.popitem()
+
+
+def _bind_pair(
+    e_id: int,
+    g_id: int,
+    seen: dict[tuple[int, int], None],
+    e2g: dict[int, int],
+    g2e: dict[int, int],
+) -> bool | None:
+    pair = (e_id, g_id)
+    if pair in seen:
+        return True
+    prev_g = e2g.get(e_id)
+    if prev_g is not None and prev_g != g_id:
+        return False
+    prev_e = g2e.get(g_id)
+    if prev_e is not None and prev_e != e_id:
+        return False
+    seen[pair] = None
+    e2g[e_id] = g_id
+    g2e[g_id] = e_id
+    return None
 
 
 def _all_exact_hashable(items: Any) -> bool:
@@ -38,7 +73,32 @@ def _all_exact_hashable(items: Any) -> bool:
     return True
 
 
-def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None = None) -> bool:
+def _exact_set_counts(items: tuple[Any, ...]) -> dict[tuple[int, Any], int] | None:
+    counts: dict[tuple[int, Any], int] = {}
+    for x in items:
+        tx = type(x)
+        if tx is float:
+            key: tuple[int, Any] = (2, _NAN_KEY if math.isnan(x) else struct.pack("!d", x))
+        elif tx is int:
+            key = (0, x)
+        elif tx is bool:
+            key = (1, x)
+        elif tx is str:
+            key = (3, x)
+        elif tx is bytes:
+            key = (4, x)
+        else:
+            return None
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def values_equal(
+    exp: Any,
+    got: Any,
+    _seen: dict[tuple[int, int], None] | None = None,
+    _maps: tuple[dict[int, int], dict[int, int]] | None = None,
+) -> bool:
     """Compare two Python values strictly by exact type, float bits, and container structure."""
     exp_ty = type(exp)
     if exp_ty is not type(got):
@@ -66,52 +126,88 @@ def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None =
         if seq_len(exp) != seq_len(got):
             return False
         seen = {} if _seen is None else _seen
+        e2g, g2e = ({}, {}) if _maps is None else _maps
+        maps = (e2g, g2e)
+        mark = (len(seen), len(e2g), len(g2e))
         pair = (id(exp), id(got))
-        if pair in seen:
-            return True
-        seen[pair] = None
-        return all(values_equal(a, b, seen) for a, b in zip(seq_iter(exp), seq_iter(got)))
+        if is_tup:
+            if pair in seen:
+                return True
+            seen[pair] = None
+        else:
+            bound = _bind_pair(pair[0], pair[1], seen, e2g, g2e)
+            if bound is not None:
+                return bound
+        ok = all(values_equal(a, b, seen, maps) for a, b in zip(seq_iter(exp), seq_iter(got)))
+        if not ok:
+            _rollback_maps(seen, e2g, g2e, mark)
+        return ok
     if _has_base(exp_ty, dict):
         if dict.__len__(exp) != dict.__len__(got):
             return False
         seen = {} if _seen is None else _seen
-        pair = (id(exp), id(got))
-        if pair in seen:
-            return True
-        seen[pair] = None
-        return all(
-            values_equal(ek, gk, seen) and values_equal(ev, gv, seen)
+        e2g, g2e = ({}, {}) if _maps is None else _maps
+        maps = (e2g, g2e)
+        mark = (len(seen), len(e2g), len(g2e))
+        bound = _bind_pair(id(exp), id(got), seen, e2g, g2e)
+        if bound is not None:
+            return bound
+        ok = all(
+            values_equal(ek, gk, seen, maps) and values_equal(ev, gv, seen, maps)
             for (ek, ev), (gk, gv) in zip(dict.items(exp), dict.items(got))
         )
+        if not ok:
+            _rollback_maps(seen, e2g, g2e, mark)
+        return ok
     if _has_base(exp_ty, set) or _has_base(exp_ty, frozenset):
         is_set = _has_base(exp_ty, set)
         s_len = set.__len__ if is_set else frozenset.__len__
         s_iter = set.__iter__ if is_set else frozenset.__iter__
         if s_len(exp) != s_len(got):
             return False
+        seen = {} if _seen is None else _seen
+        e2g, g2e = ({}, {}) if _maps is None else _maps
+        maps = (e2g, g2e)
+        outer_mark = (len(seen), len(e2g), len(g2e))
+        pair = (id(exp), id(got))
+        if is_set:
+            bound = _bind_pair(pair[0], pair[1], seen, e2g, g2e)
+            if bound is not None:
+                return bound
+        elif pair in seen:
+            return True
+        else:
+            seen[pair] = None
         if (exp_ty is set or exp_ty is frozenset) and _all_exact_hashable(s_iter(exp)) and _all_exact_hashable(s_iter(got)):
-            return (set.__eq__ if is_set else frozenset.__eq__)(exp, got)
+            ok = (set.__eq__ if is_set else frozenset.__eq__)(exp, got)
+            if not ok:
+                _rollback_maps(seen, e2g, g2e, outer_mark)
+            return ok
         e_items = tuple(s_iter(exp))
         g_items = tuple(s_iter(got))
         if _all_exact_hashable(e_items) and _all_exact_hashable(g_items):
-            return set(e_items) == set(g_items)
-        seen = {} if _seen is None else _seen
-        pair = (id(exp), id(got))
-        if pair in seen:
-            return True
-        outer_mark = len(seen)
-        seen[pair] = None
+            ok = set(e_items) == set(g_items)
+            if not ok:
+                _rollback_maps(seen, e2g, g2e, outer_mark)
+            return ok
+        e_counts = _exact_set_counts(e_items)
+        g_counts = _exact_set_counts(g_items) if e_counts is not None else None
+        if e_counts is not None and g_counts is not None:
+            ok = e_counts == g_counts
+            if not ok:
+                _rollback_maps(seen, e2g, g2e, outer_mark)
+            return ok
         unmatched = list(g_items)
         for item in e_items:
             hit: int | None = None
             for i, cand in enumerate(unmatched):
-                trial_mark = len(seen)
-                if values_equal(item, cand, seen):
+                trial_mark = (len(seen), len(e2g), len(g2e))
+                if values_equal(item, cand, seen, maps):
                     hit = i
                     break
-                _rollback_seen(seen, trial_mark)
+                _rollback_maps(seen, e2g, g2e, trial_mark)
             if hit is None:
-                _rollback_seen(seen, outer_mark)
+                _rollback_maps(seen, e2g, g2e, outer_mark)
                 return False
             unmatched.pop(hit)
         return True
@@ -180,10 +276,50 @@ def fmt_val(v: Any, _seen: set[int] | None = None, _budget: list[int] | None = N
     return f"{v!r}<{tname}>"
 
 
+def fmt_diff_pair(
+    exp: Any,
+    got: Any,
+    path: str = "$",
+    _seen: set[tuple[int, int]] | None = None,
+) -> tuple[str, str, str]:
+    """Locate the first differing leaf path and format both sides with bounded output."""
+    exp_ty = type(exp)
+    if exp_ty is type(got):
+        seen = set() if _seen is None else _seen
+        pair = (id(exp), id(got))
+        if pair not in seen:
+            if _has_base(exp_ty, tuple) or _has_base(exp_ty, list):
+                is_tup = _has_base(exp_ty, tuple)
+                seq_len = tuple.__len__ if is_tup else list.__len__
+                seq_iter = tuple.__iter__ if is_tup else list.__iter__
+                el, gl = seq_len(exp), seq_len(got)
+                if el != gl:
+                    return (f"{path}.len", f"{el}", f"{gl}")
+                seen.add(pair)
+                for idx, (a, b) in enumerate(zip(seq_iter(exp), seq_iter(got))):
+                    if not values_equal(a, b):
+                        return fmt_diff_pair(a, b, f"{path}[{idx}]", seen)
+                return (f"{path} (alias/sharing)", fmt_val(exp), fmt_val(got))
+            if _has_base(exp_ty, dict):
+                el, gl = dict.__len__(exp), dict.__len__(got)
+                if el != gl:
+                    return (f"{path}.len", f"{el}", f"{gl}")
+                seen.add(pair)
+                for idx, ((ek, ev), (gk, gv)) in enumerate(zip(dict.items(exp), dict.items(got))):
+                    if not values_equal(ek, gk):
+                        return fmt_diff_pair(ek, gk, f"{path}.key[{idx}]", seen)
+                    if not values_equal(ev, gv):
+                        return fmt_diff_pair(ev, gv, f"{path}[{fmt_val(ek)}]", seen)
+                return (f"{path} (alias/sharing)", fmt_val(exp), fmt_val(got))
+    return (path, fmt_val(exp), fmt_val(got))
+
+
 def capture_obs(fn: Callable[..., Any], args: list[Any] | tuple[Any, ...]) -> tuple[str, Any]:
     """Invoke `fn(*args)` and return `('val', res)` or `('exc', cls, args, tb_lineno)`."""
     try:
         return ("val", fn(*args))
+    except KeyboardInterrupt:
+        raise
     except BaseException as exc:
         tb = exc.__traceback__
         try:
@@ -220,7 +356,8 @@ def diff_obs(
     if ek != gk:
         return ("kind", f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
     if ek == "val" and not values_equal(ev, gv):
-        return ("val", f"{label} expected={fmt_val(ev)} got={fmt_val(gv)}")
+        path, e_str, g_str = fmt_diff_pair(ev, gv)
+        return ("val", f"{label} {path} expected={e_str} got={g_str}")
     if ek == "exc":
         if (check_exc_identity and ev is not gv) or (
             ev.__module__,
@@ -230,7 +367,8 @@ def diff_obs(
         ea = e_obs[2] if len(e_obs) > 2 else ()
         ga = g_obs[2] if len(g_obs) > 2 else ()
         if not values_equal(ea, ga):
-            return ("args", f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
+            path, e_str, g_str = fmt_diff_pair(ea, ga, "args")
+            return ("args", f"{label} EXC({ev.__module__}.{ev.__qualname__} {path}) expected={e_str} got={g_str}")
         el = e_obs[3] if len(e_obs) > 3 else None
         gl = g_obs[3] if len(g_obs) > 3 else None
         if el is not None and gl is not None and el != gl:

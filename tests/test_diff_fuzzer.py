@@ -1977,6 +1977,7 @@ class DiffFuzzerTests(unittest.TestCase):
         """Scheduled CI guard for v16.verify cycles, set scaling, lazy import, rc delta, and tmpdir."""
         import subprocess
         from unittest import mock
+        import subprocess
         import v16 as pkg_v16
         import v16._oracle as oracle_mod
         import v16.debug as v16_debug
@@ -2293,6 +2294,167 @@ class DiffFuzzerTests(unittest.TestCase):
                 ),
                 seen_dirs,
             )
+
+    def test_oracle_sharing_and_interrupt(self) -> None:
+        """Preserve wrapper sharing parity (return/exc) and propagate KeyboardInterrupt immediately."""
+        import v16 as pkg_v16
+
+        def make_seq(seq: list[Any]) -> Callable[..., Any]:
+            idx = [0]
+
+            def f(a: Any) -> Any:
+                val = seq[min(idx[0], len(seq) - 1)]
+                idx[0] += 1
+                if isinstance(val, BaseException):
+                    raise val
+                return val
+
+            return f
+
+        # 1. Split/merge of mutable wrappers owning args fails for both returns and exceptions.
+        for mode in ("ret", "exc"):
+            for case in ("split", "merge"):
+                calls = [0]
+
+                def wrapper_fn(a: Any, _mode: str = mode, _case: str = case) -> Any:
+                    calls[0] += 1
+                    box = [a]
+                    if _case == "split":
+                        pair = (box, box) if calls[0] == 1 else (box, [a])
+                    else:
+                        pair = ([a], [a]) if calls[0] == 1 else (box, box)
+                    if _mode == "exc":
+                        raise ValueError(*pair)
+                    return pair
+
+                with self.subTest(wrapper_mode=mode, case=case):
+                    with self.assertRaisesRegex(AssertionError, r"Differential mismatch"):
+                        pkg_v16.verify(wrapper_fn, ([1],), runs=3)
+
+        # Matching shared, separate, and cyclic wrappers pass.
+        def shared_ret(a: Any) -> Any:
+            box = [a]
+            return (box, box)
+
+        def separate_ret(a: Any) -> Any:
+            return ([a], [a])
+
+        def cyclic_ret(a: Any) -> Any:
+            box: list[Any] = [a]
+            box.append(box)
+            return (box, box)
+
+        for ok_fn in (shared_ret, separate_ret, cyclic_ret):
+            rep = pkg_v16.verify(ok_fn, ([1],), runs=3)
+            self.assertTrue(rep["ok"], f"{ok_fn.__name__} failed: {rep!r}")
+
+        # 2. KeyboardInterrupt propagates immediately from stock (call 1) or checked (call 2) call.
+        for raise_at in (1, 2):
+            for initial_enabled in (True, False):
+                if initial_enabled:
+                    pkg_v16.enable(warmup=1)
+                else:
+                    pkg_v16.disable()
+                seen_calls = [0]
+
+                def kb_fn(x: int, _at: int = raise_at) -> int:
+                    seen_calls[0] += 1
+                    if seen_calls[0] == _at:
+                        raise KeyboardInterrupt("stop")
+                    return x
+
+                with self.subTest(kb_at=raise_at, enabled=initial_enabled):
+                    with self.assertRaises(KeyboardInterrupt):
+                        pkg_v16.verify(kb_fn, (1,), runs=3)
+                    self.assertEqual(seen_calls[0], raise_at, f"target restarted after Ctrl-C: {seen_calls[0]}")
+                    self.assertIs(pkg_v16.is_enabled(), initial_enabled, "verify failed to restore enabled state")
+        pkg_v16.enable(warmup=1)
+        rep_exc = pkg_v16.verify(make_seq([ValueError("ok"), ValueError("ok")]), (0,), runs=3)
+        self.assertTrue(rep_exc["ok"], f"matching ValueError failed: {rep_exc!r}")
+
+    def test_oracle_diff_sets_and_rollback(self) -> None:
+        """Scheduled coverage for late diff paths, set/float-set scaling, rollback, cycles, and lazy import."""
+        import subprocess
+        import v16 as pkg_v16
+        import v16._oracle as oracle_mod
+
+        def make_seq(seq: list[Any]) -> Callable[..., Any]:
+            idx = [0]
+
+            def f(x: Any) -> Any:
+                val = seq[min(idx[0], len(seq) - 1)]
+                idx[0] += 1
+                if isinstance(val, BaseException):
+                    raise val
+                return val
+
+            return f
+
+        # 1. Late diff at index 63 identifies $[63] and exact 0 vs 1 leaves (return & mutation).
+        with self.assertRaisesRegex(AssertionError, r"\$\[63\].*0<int>.*1<int>"):
+            pkg_v16.verify(make_seq([[0] * 64, [0] * 63 + [1]]), (0,), runs=3)
+        mc = [0]
+
+        def late_mut(xs: list[int]) -> int:
+            mc[0] += 1
+            if mc[0] == 2:
+                xs[63] = 1
+            return 1
+
+        with self.assertRaisesRegex(AssertionError, r"arg\[0\]\[63\].*1<int>.*0<int>"):
+            pkg_v16.verify(late_mut, ([0] * 64,), runs=3, thorough=True)
+
+        # 2. Repeated set and frozenset rows stay linear and still reject changed members.
+        for s_name, row_obj, bad_obj in (
+            ("set", set(range(4000)), set(range(3999)) | {99999}),
+            ("frozenset", frozenset(range(4000)), frozenset(range(3999)) | {99999}),
+        ):
+            t0 = time.perf_counter()
+            rep_s = pkg_v16.verify(lambda a, _r=row_obj: [_r] * len(a), ([0] * 4000,), runs=3, thorough=False)
+            elapsed = time.perf_counter() - t0
+            self.assertTrue(rep_s["ok"], f"repeated {s_name} row failed: {rep_s!r}")
+            self.assertLess(elapsed, 2.0, f"repeated {s_name} row regressed to quadratic: {elapsed:.3f}s")
+            with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+                pkg_v16.verify(make_seq([[row_obj], [bad_obj]]), (0,), runs=3)
+
+        # 3. Exact float set/frozenset equality is expected-linear; signed zero and NaN counts enforced.
+        for cls in (set, frozenset):
+            f_a = cls(float(i) for i in range(20000))
+            f_b = cls(float(i) for i in range(20000))
+            t0 = time.perf_counter()
+            self.assertTrue(oracle_mod.values_equal(f_a, f_b), f"equal {cls.__name__} float set rejected")
+            self.assertLess(time.perf_counter() - t0, 1.0, f"float {cls.__name__} regressed to quadratic")
+            self.assertFalse(oracle_mod.values_equal(cls([0.0]), cls([-0.0])), f"{cls.__name__} conflated -0.0/0.0")
+            n1, n2, n3, n4 = float("nan"), float("nan"), float("nan"), float("nan")
+            self.assertTrue(oracle_mod.values_equal(cls([n1, n2]), cls([n3, n4])), f"{cls.__name__} matching NaNs failed")
+            self.assertFalse(oracle_mod.values_equal(cls([n1]), cls([n3, n4])), f"{cls.__name__} NaN multiplicity ignored")
+
+        # 4. Colliding set candidate rollback must not poison `_seen` for subsequent tuple fields.
+        ta, tb = (-1,), (-2,)
+        sx, sy = {ta, tb}, {tb, ta}
+        self.assertNotEqual(next(iter(sx)), next(iter(sy)), "collision setup failed to invert set order")
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_seq([(sx, next(iter(sx))), (sy, next(iter(sy)))]), (0,), runs=3)
+        rep_sx = pkg_v16.verify(make_seq([(sx, ta), (sy, ta)]), (0,), runs=3)
+        self.assertTrue(rep_sx["ok"], f"matching tuple after colliding set failed: {rep_sx!r}")
+
+        # 5. Distinct cyclic containers and lazy `import v16` without `_oracle`.
+        def make_cyc(val: int) -> list[object]:
+            xs: list[object] = []
+            xs.append(xs)
+            xs.append(val)
+            return xs
+
+        self.assertTrue(pkg_v16.verify(lambda: make_cyc(1), (), runs=3)["ok"])
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_seq([make_cyc(1), make_cyc(2)]), (0,), runs=3)
+        lazy_chk = subprocess.run(
+            [sys.executable, "-c", "import sys, v16; assert 'v16._oracle' not in sys.modules, list(sys.modules)"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(lazy_chk.returncode, 0, f"v16 imported _oracle eagerly: {lazy_chk.stderr}")
 
 
 def main() -> int:
