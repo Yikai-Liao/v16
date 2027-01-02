@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import faulthandler
 import gc
 import importlib
@@ -476,15 +477,17 @@ class TestLifecycleUaf(unittest.TestCase):
                 faulthandler.dump_traceback(file=w_fd, all_threads=False)
 
             signal.signal(signal.SIGALRM, on_alrm)
-            pre_sig = _V16.inspect(unwind_spin)
+            pre_sig: dict[str, Any] | None = None
+            post_sig: dict[str, Any] | None = None
             for _ in range(8):
+                pre_sig = _V16.inspect(unwind_spin)
                 signal.setitimer(signal.ITIMER_REAL, 0.001)
                 got = unwind_spin(n_iters, bias_val)
                 signal.setitimer(signal.ITIMER_REAL, 0)
                 self.assertEqual(got, expected)
                 if fired[0] > 0:
+                    post_sig = _V16.inspect(unwind_spin)
                     break
-            post_sig = _V16.inspect(unwind_spin)
             os.close(w_fd)
             w_fd = -1
             tb_text = os.read(r_fd, 65536).decode("utf-8", "replace")
@@ -496,18 +499,20 @@ class TestLifecycleUaf(unittest.TestCase):
             os.close(r_fd)
 
         self.assertGreater(fired[0], 0, "SIGALRM never fired inside unwind_spin")
+        if pre_sig is None or post_sig is None:
+            raise AssertionError("missing inspect snapshot for SIGALRM call")
         # SIGALRM trips SafepointPoll inside native code and yields to stock CPython where the handler runs.
         pre_hits = int(pre_sig.get("compile_metrics", {}).get("cutpoint_hits", 0))
         post_hits = int(post_sig.get("compile_metrics", {}).get("cutpoint_hits", 0))
         if post_hits - pre_hits < 1:
             raise AssertionError(f"expected SafepointPoll cutpoint delta >= 1: {pre_sig} -> {post_sig}")
-        sig_delta = (
-            (post_sig["native_ok_returns"] - pre_sig["native_ok_returns"])
-            + (post_sig["stock_fallbacks"] - pre_sig["stock_fallbacks"])
-            + (post_sig["deopt_exits"] - pre_sig["deopt_exits"])
-        )
-        if sig_delta < 1:
-            raise AssertionError(f"expected call counter delta >= 1 across SIGALRM: {pre_sig} -> {post_sig}")
+        fb_delta = post_sig["stock_fallbacks"] - pre_sig["stock_fallbacks"]
+        deopt_delta = post_sig["deopt_exits"] - pre_sig["deopt_exits"]
+        if fb_delta < 1 or deopt_delta != 0:
+            raise AssertionError(
+                f"expected safepoint fallback delta >= 1 and deopt delta == 0 on SIGALRM call: "
+                f"fb={fb_delta} deopt={deopt_delta} {pre_sig} -> {post_sig}"
+            )
         self.assertEqual(sys.getrefcount(bias_val), rc0)
         self.assertIn("unwind_spin", tb_text, tb_text)
 
@@ -622,31 +627,50 @@ class TestLifecycleUaf(unittest.TestCase):
         py_dir = os.path.dirname(os.path.dirname(os.path.abspath(_V16.__file__)))
         env = dict(os.environ)
         env["PYTHONPATH"] = py_dir
-        script = (
-            "import v16\n"
-            "v16.enable(warmup=1)\n"
-            "def fin_hot(x):\n"
-            "    return x * 2 + 1\n"
-            "for _ in range(3):\n"
-            "    got = fin_hot(4)\n"
-            "    if got != 9:\n"
-            "        raise SystemExit(f'warmup mismatch: {got!r}')\n"
-            "info = v16.inspect(fin_hot)\n"
-            "if not (info['compiled'] is True and info['native_ok_returns'] > 0 "
-            "and info['stock_fallbacks'] == 0 and info['deopt_exits'] == 0):\n"
-            "    raise SystemExit(f'bad witness: {info!r}')\n"
-            "class _Fin:\n"
-            "    def __del__(self):\n"
-            "        got = fin_hot(7)\n"
-            "        if got != 15:\n"
-            "            raise SystemExit(f'shutdown mismatch: {got!r}')\n"
-            "        print('FIN_OK')\n"
-            "_f = _Fin()\n"
-        )
+
+        def _assert_no_assert_calls(src: str) -> None:
+            for node in ast.walk(ast.parse(src)):
+                if isinstance(node, ast.Assert) and any(isinstance(sub, ast.Call) for sub in ast.walk(node.test)):
+                    raise AssertionError(f"subprocess script hides call inside assert: line {node.lineno}")
+
+        def _shutdown_script(expected_final: int) -> str:
+            return (
+                "import v16\n"
+                "v16.enable(warmup=1)\n"
+                "def fin_hot(x):\n"
+                "    return x * 2 + 1\n"
+                "for _ in range(3):\n"
+                "    got = fin_hot(4)\n"
+                "    if got != 9:\n"
+                "        raise SystemExit(f'warmup mismatch: fin_hot(4) returned {got!r}, expected 9')\n"
+                "info = v16.inspect(fin_hot)\n"
+                "if not (info['compiled'] is True and info['native_ok_returns'] > 0 "
+                "and info['stock_fallbacks'] == 0 and info['deopt_exits'] == 0):\n"
+                "    raise SystemExit(f'bad witness: {info!r}')\n"
+                "class _Fin:\n"
+                "    def __del__(self):\n"
+                "        got = fin_hot(7)\n"
+                f"        if got != {expected_final}:\n"
+                f"            raise SystemExit(f'shutdown mismatch: fin_hot(7) returned {{got!r}}, expected {expected_final}')\n"
+                "        print('FIN_OK')\n"
+                "_f = _Fin()\n"
+            )
+
+        script = _shutdown_script(15)
+        _assert_no_assert_calls(script)
+        with self.assertRaises(AssertionError):
+            _assert_no_assert_calls("def _f():\n    assert renamed_fn(7) == 15\n")
         cp = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(cp.returncode, 0, cp.stderr)
-        self.assertEqual(cp.stdout.strip(), "FIN_OK")
-        self.assertEqual(cp.stderr, "")
+        diag = f"stdout={cp.stdout!r} stderr={cp.stderr!r}"
+        self.assertEqual(cp.returncode, 0, diag)
+        self.assertEqual(cp.stdout.strip(), "FIN_OK", diag)
+        self.assertEqual(cp.stderr, "", diag)
+        bad_script = _shutdown_script(16)
+        _assert_no_assert_calls(bad_script)
+        bad_cp = subprocess.run([sys.executable, "-O", "-c", bad_script], env=env, capture_output=True, text=True, timeout=30)
+        bad_diag = f"stdout={bad_cp.stdout!r} stderr={bad_cp.stderr!r}"
+        self.assertNotIn("FIN_OK", bad_cp.stdout, bad_diag)
+        self.assertIn("fin_hot(7) returned 15, expected 16", bad_cp.stderr, bad_diag)
 
 
 if __name__ == "__main__":
