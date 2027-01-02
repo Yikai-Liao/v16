@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -13,6 +13,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
+use seize::Guard as _;
 use stria::FlatMap;
 use v16_codegen::{
     CompiledArtifact, JitRuntime, LibmTable, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT, TargetArch,
@@ -192,8 +193,117 @@ impl FnCounters {
     }
 }
 
+/// Immutable, Python-free execution bundle reclaimed strictly via `seize` SMR.
+struct PublishedSpec {
+    unit: Arc<CodeUnit>,
+    counters: Arc<FnCounters>,
+    anchor_epoch: Arc<AtomicU64>,
+    pub_epoch: u64,
+}
+
+struct PublishedHandle(AtomicPtr<PublishedSpec>);
+
+impl PublishedHandle {
+    fn new(spec: PublishedSpec) -> Self {
+        Self(AtomicPtr::new(Box::into_raw(Box::new(spec))))
+    }
+
+    fn hot_fields(&self) -> (*const u64, u64, usize, *const FnCounters) {
+        let ptr = self.0.load(Ordering::Acquire);
+        // SAFETY: `self` owns `ptr` until `Drop` retires it via `seize`, and `PublishedSpec`
+        // fields are immutable once published.
+        unsafe {
+            let ps = &*ptr;
+            (
+                ps.anchor_epoch.as_ptr().cast_const(),
+                ps.pub_epoch,
+                ps.unit.guard().rx_ptr() as usize,
+                Arc::as_ptr(&ps.counters),
+            )
+        }
+    }
+}
+
+/// # Safety
+/// `ptr` must have been allocated with `Box::into_raw` and passed to `seize::Collector::retire`
+/// so no active `LocalGuard` can still access it when `seize` invokes this reclaimer.
+unsafe fn reclaim_published(ptr: *mut PublishedSpec, _: &seize::Collector) {
+    // SAFETY: `seize` guarantees no active `LocalGuard` can still observe `ptr`.
+    drop(unsafe { Box::from_raw(ptr) });
+}
+
+static SMR_COLLECTOR: OnceLock<seize::Collector> = OnceLock::new();
+
+#[inline]
+fn smr_collector() -> &'static seize::Collector {
+    SMR_COLLECTOR.get_or_init(seize::Collector::new)
+}
+
+impl Drop for PublishedHandle {
+    fn drop(&mut self) {
+        let ptr = self.0.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !ptr.is_null() {
+            // SAFETY: Allocated via `Box::into_raw` and retired only after `FnRecord` flipped
+            // `anchor_epoch` and bumped `g_hot_epoch` so no new reader can observe `ptr`.
+            unsafe {
+                smr_collector().retire(ptr, reclaim_published);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static SMR_TLS: std::cell::RefCell<(usize, Option<seize::LocalGuard<'static>>)> =
+        const { std::cell::RefCell::new((0, None)) };
+}
+
+extern "C" fn smr_enter() {
+    ffi_guard!(no_err, (), {
+        SMR_TLS.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.0 == 0 {
+                st.1 = Some(smr_collector().enter());
+            }
+            st.0 += 1;
+        });
+    })
+}
+
+extern "C" fn smr_leave() {
+    ffi_guard!(no_err, (), {
+        SMR_TLS.with(|cell| {
+            let mut st = cell.borrow_mut();
+            debug_assert!(st.0 > 0);
+            st.0 -= 1;
+            if st.0 == 0 {
+                let guard = st.1.take();
+                drop(st);
+                drop(guard);
+            }
+        });
+    })
+}
+
+struct SmrLease;
+
+impl SmrLease {
+    #[inline]
+    fn enter() -> Self {
+        smr_enter();
+        Self
+    }
+}
+
+impl Drop for SmrLease {
+    #[inline]
+    fn drop(&mut self) {
+        smr_leave();
+    }
+}
+
 pub struct CompiledFn {
     pub unit: Arc<CodeUnit>,
+    published: OnceLock<PublishedHandle>,
     pub sig: SigKey,
     pub ret_kind: RetKind,
     pub has_safepoint: bool,
@@ -244,8 +354,14 @@ static HOOK_VC_CELL: OnceLock<VectorcallFn> = OnceLock::new();
 
 #[inline]
 fn hook_vc() -> VectorcallFn {
-    *HOOK_VC_CELL
-        .get_or_init(|| island::hot_init(vectorcall_slow, (&raw const engine().libm_table).cast()))
+    *HOOK_VC_CELL.get_or_init(|| {
+        island::hot_init(
+            vectorcall_slow,
+            (&raw const engine().libm_table).cast(),
+            smr_enter,
+            smr_leave,
+        )
+    })
 }
 
 #[inline]
@@ -305,6 +421,8 @@ pub struct FnRecord {
     pub fn_id: u64,
     pub orig_vc: VectorcallFn,
     pub counters: Arc<FnCounters>,
+    /// Even = valid, odd = mutating; pinned inside `PublishedSpec` for SMR readers.
+    pub anchor_epoch: Arc<AtomicU64>,
     pub specs: Vec<Arc<CompiledFn>>,
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
@@ -430,9 +548,25 @@ impl FnRecord {
         self.remove_size_block(budget, &new_c.sig);
         self.rejected_sigs.retain(|s| *s != new_c.sig);
         self.unsupported_misses = 0;
+        let pub_epoch = self.anchor_epoch.load(Ordering::Acquire);
+        let _ = new_c.published.set(PublishedHandle::new(PublishedSpec {
+            unit: Arc::clone(&new_c.unit),
+            counters: Arc::clone(&self.counters),
+            anchor_epoch: Arc::clone(&self.anchor_epoch),
+            pub_epoch,
+        }));
         self.specs.push(Arc::clone(&new_c));
         ticket.commit();
         InstallOutcome::Installed(new_c)
+    }
+
+    fn bump_anchor_and_hot(&self) {
+        // Even -> odd (AcqRel) signals mutation; odd -> next even (Release) publishes clean state.
+        let prev = self.anchor_epoch.fetch_add(1, Ordering::AcqRel);
+        debug_assert_eq!(prev % 2, 0, "anchor_epoch must be even before mutation");
+        island::hot_bump();
+        self.anchor_epoch
+            .store(prev.wrapping_add(2), Ordering::Release);
     }
 
     fn bump_unsupported_miss(&mut self, explicit: bool) -> bool {
@@ -1028,7 +1162,7 @@ fn retire_stale_specs(rec: &mut FnRecord) -> bool {
         engine()
             .stat_invalidations
             .fetch_add(dropped as u64, Ordering::Relaxed);
-        island::hot_bump();
+        rec.bump_anchor_and_hot();
     }
     dropped > 0
 }
@@ -1120,6 +1254,7 @@ fn build_compiled(
     .map_err(|e| BuildFail::Lift(LiftErr::Structural(e.to_string())))?;
     let comp = CompiledFn {
         unit,
+        published: OnceLock::new(),
         sig,
         ret_kind: lifted.ret_kind,
         has_safepoint: lifted.has_safepoint,
@@ -1161,8 +1296,8 @@ fn record_compile_failure(
             LiftErr::Structural(_) | LiftErr::UnsupportedExceptionTable => {
                 r.uncompilable = true;
                 if !r.specs.is_empty() {
+                    r.bump_anchor_and_hot();
                     r.specs.clear();
-                    island::hot_bump();
                 }
                 (true, in_v, None)
             }
@@ -1403,12 +1538,14 @@ fn dispatch_slow(
         RetKind::Scalar(ty) => std::slice::from_ref(ty),
         RetKind::Tuple(tys) => tys,
     };
-    if !explicit
+    if let Some(pub_h) = comp.published.get()
+        && !explicit
         && nargs <= 32
         && is_gil()
         && ret_types.len() <= 8
         && (eng.deopt_state.load(Ordering::Acquire) >> 32) == 0
     {
+        let (fn_ep_ptr, pub_epoch, pub_entry, pub_cnt) = pub_h.hot_fields();
         let ret_tags = ret_types.iter().enumerate().fold(0u16, |bits, (i, ty)| {
             let tag = u16::from(val_type_tag(*ty));
             bits | (tag << (2 * i))
@@ -1417,10 +1554,12 @@ fn dispatch_slow(
         island::hot_put(
             key,
             (comp.sig.inline_tags, nargs as u8),
-            entry_addr,
-            Arc::as_ptr(&counters).cast(),
+            pub_entry,
+            pub_cnt.cast(),
             (ret_tags, ret_arity),
             comp.has_safepoint,
+            fn_ep_ptr,
+            pub_epoch,
         );
     }
     let (eb_ptr, clean_val) = if comp.has_safepoint {
@@ -1447,7 +1586,8 @@ fn dispatch_slow(
             &mut heap_out
         }
     };
-    // SAFETY: `guard` pins the live sealed RX `CodeUnit` matching the `JitRuntime` C ABI.
+    let smr = SmrLease::enter();
+    // SAFETY: `guard` and `smr` pin the live sealed RX `CodeUnit` matching the `JitRuntime` C ABI.
     let entry: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
         unsafe { std::mem::transmute(entry_addr) };
     let raw_status = entry(raw.as_ptr(), &rt, out_slice.as_mut_ptr());
@@ -1462,8 +1602,12 @@ fn dispatch_slow(
     };
     if status == STATUS_OK {
         counters.inc(C_NATIVE);
-        box_result(out_slice, &comp.ret_kind)
+        let res = box_result(out_slice, &comp.ret_kind);
+        drop(smr);
+        res
     } else {
+        // Release `LocalGuard` before invoking arbitrary Python via `orig_vc`.
+        drop(smr);
         finish_non_ok_exit(cf, status, Some(&counters), orig_vc)
     }
 }
@@ -1617,8 +1761,10 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                 let rem = eng.registry.lock().remove(&key);
                 if let Some(ref r) = rem {
                     r.counters.merge_into(&eng.retired);
+                    r.bump_anchor_and_hot();
+                } else {
+                    island::hot_bump();
                 }
-                island::hot_bump();
                 drop(rem);
             }
             island::FUNC_EV_INVALIDATE => {
@@ -1634,9 +1780,12 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                     r.rejected_sigs.clear();
                     r.unsupported_misses = 0;
                     r.uncompilable = true;
+                    r.bump_anchor_and_hot();
                     r.orig_vc
                 });
-                island::hot_bump();
+                if restore.is_none() {
+                    island::hot_bump();
+                }
                 if let Some(orig_vc) = restore {
                     island::fn_set_vectorcall(fptr, orig_vc);
                 }
@@ -1745,6 +1894,9 @@ pub(crate) fn disable() {
             .collect();
         apply_vectorcalls(r);
     }
+    let g = smr_collector().enter();
+    g.flush();
+    drop(g);
 }
 
 #[pyfunction]
@@ -1809,7 +1961,7 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
         return Ok(());
     };
     let enabled = eng.enabled.load(Ordering::Acquire);
-    let restore_vc = {
+    let (restore_vc, removed) = {
         let mut reg = eng.registry.lock();
         if let Some(r) = reg.get_mut(&fk) {
             r.verify_depth = r.verify_depth.saturating_sub(1);
@@ -1817,23 +1969,29 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
                 r.uncompilable |= prev_u;
                 let keep_hook = enabled && r.can_hook();
                 let vc = if keep_hook { hook_vc() } else { r.orig_vc };
-                if !had_rec
-                    && !enabled
-                    && let Some(rem) = reg.remove(&fk)
-                {
-                    rem.counters.merge_into(&eng.retired);
+                let rem = if !had_rec && !enabled {
+                    reg.remove(&fk)
+                } else {
+                    None
+                };
+                if let Some(ref removed) = rem {
+                    removed.counters.merge_into(&eng.retired);
+                    removed.bump_anchor_and_hot();
                 }
-                vc
+                (vc, rem)
             } else if !r.uncompilable {
-                hook_vc()
+                (hook_vc(), None)
             } else {
-                r.orig_vc
+                (r.orig_vc, None)
             }
         } else {
-            non_hook_vc(prev_vc)
+            (non_hook_vc(prev_vc), None)
         }
     };
-    island::hot_bump();
+    if removed.is_none() {
+        island::hot_bump();
+    }
+    drop(removed);
     island::fn_set_vectorcall(fptr, restore_vc);
     Ok(())
 }
@@ -2154,6 +2312,7 @@ mod tests {
             .expect("dummy code unit");
         Arc::new(CompiledFn {
             unit,
+            published: OnceLock::new(),
             sig,
             ret_kind: RetKind::Scalar(ValType::I64),
             has_safepoint: false,
@@ -2178,6 +2337,33 @@ mod tests {
     ) -> Arc<CompiledFn> {
         let allocs = AtomicU64::new(0);
         mk_test_spec_alloc(pool, &allocs, sig, epoch_checks)
+    }
+
+    #[test]
+    fn smr_retires_after_guard_drop() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        unsafe fn reclaim_flag(ptr: *mut DropFlag, _: &seize::Collector) {
+            // SAFETY: Allocated with `Box::into_raw` below and reclaimed once unguarded.
+            drop(unsafe { Box::from_raw(ptr) });
+        }
+        let col = seize::Collector::new().batch_size(1);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let active = col.enter();
+        let ptr = Box::into_raw(Box::new(DropFlag(Arc::clone(&dropped))));
+        // SAFETY: `ptr` is unreachable to new readers and reclaimed after `active` drops.
+        unsafe { col.retire(ptr, reclaim_flag) };
+        active.flush();
+        assert!(!dropped.load(Ordering::Acquire));
+        drop(active);
+        let drain = col.enter();
+        drain.flush();
+        drop(drain);
+        assert!(dropped.load(Ordering::Acquire));
     }
 
     #[test]

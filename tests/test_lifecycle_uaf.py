@@ -677,6 +677,59 @@ class TestLifecycleUaf(unittest.TestCase):
         with self.assertRaises(AssertionError):
             _check_mismatch(-6, bad_cp.stdout, bad_cp.stderr)
 
+    def test_smr_mid_call_disable_no_uaf(self) -> None:
+        """Disabling and deleting a compiled function mid-call must not UAF live code."""
+        self.assertTrue(
+            hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer"),
+            "SIGALRM/setitimer unavailable",
+        )
+        _V16.enable(warmup=1)
+        ns: dict[str, Any] = {"BIAS": 7}
+        exec(
+            "def live_spin(n, bias):\n"
+            "    acc = bias\n"
+            "    for i in range(n):\n"
+            "        acc += (i ^ 3) + BIAS\n"
+            "    return acc\n",
+            ns,
+        )
+        live_spin = ns["live_spin"]
+        self.assertEqual(live_spin(16, 5), 5 + sum((i ^ 3) + 7 for i in range(16)))
+        self.assertEqual(live_spin(16, 5), 5 + sum((i ^ 3) + 7 for i in range(16)))
+        assert_native_witness(self, _V16.inspect(live_spin), min_calls=2)
+        n_iters = 4_000_000
+        with _V16.disabled():
+            want = live_spin(n_iters, 5)
+        fired = [0]
+        prev = signal.getsignal(signal.SIGALRM)
+
+        def on_alrm(_signum: int, _frame: Any) -> None:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            fired[0] += 1
+            fn_obj = ns.pop("live_spin", None)
+            if fn_obj is not None:
+                # Mutating __defaults__ fires FUNC_EV_INVALIDATE -> retires PublishedSpec mid-call!
+                fn_obj.__defaults__ = (5,)
+            _V16.disable()
+            gc.collect()
+
+        signal.signal(signal.SIGALRM, on_alrm)
+        try:
+            for _ in range(8):
+                signal.setitimer(signal.ITIMER_REAL, 0.001)
+                got = live_spin(n_iters, 5)
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                self.assertEqual(got, want)
+                if fired[0] > 0:
+                    break
+            self.assertGreater(fired[0], 0, "SIGALRM never fired mid-call during SMR teardown")
+            del live_spin
+            _V16.disable()
+            gc.collect()
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, prev)
+
 
 if __name__ == "__main__":
     unittest.main()
