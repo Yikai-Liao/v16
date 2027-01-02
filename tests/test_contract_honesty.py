@@ -1397,15 +1397,24 @@ class TestContractHonesty(unittest.TestCase):
                 f"post={e_post} iters={e_iters}",
             )
 
-            # Bounded retry only when an unrelated cutpoint fired strictly before MathStop ran.
+            # Bounded retry reusing _trial_hit_math_stop; fail with full observations if none pass.
+            limit = 20_000_000
+            attempts = 8
+            obs: list[tuple[int, int, int]] = []
             clean: tuple[dict[str, Any], int, dict[str, Any], int] | None = None
-            for _ in range(8):
+            for _ in range(attempts):
                 pre, cp_at_flip, post, iters = _run_stop_trial(inject_gc=False)
-                if cp_at_flip == pre["compile_metrics"]["cutpoint_hits"]:
+                pre_cp = pre["compile_metrics"]["cutpoint_hits"]
+                obs.append((pre_cp, cp_at_flip, iters))
+                if _trial_hit_math_stop(pre, cp_at_flip, post, iters):
                     clean = (pre, cp_at_flip, post, iters)
                     break
             if clean is None:
-                self.fail("no MathStop trial stayed native until class flip")
+                self.fail(
+                    f"loop_while({limit}) MathStop failed after {attempts} attempts; "
+                    f"observations(pre_cp, cp_at_flip, iters)={obs} "
+                    f"(cp_at_flip==-1 means thread never sampled before return)"
+                )
             lw_pre, cp_at_flip, lw_post, iters = clean
             self.assertEqual(
                 iters,
