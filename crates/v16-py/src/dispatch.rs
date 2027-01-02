@@ -427,10 +427,12 @@ fn apply_vectorcalls(updates: impl IntoIterator<Item = (usize, VectorcallFn)>) {
 pub fn init() {
     const {
         assert!(
-            std::mem::size_of::<JitRuntime>() == 24
+            std::mem::size_of::<JitRuntime>() == 40
                 && std::mem::offset_of!(JitRuntime, eval_breaker_ptr) == 0
                 && std::mem::offset_of!(JitRuntime, clean_eval_breaker) == 8
                 && std::mem::offset_of!(JitRuntime, libm_table) == 16
+                && std::mem::offset_of!(JitRuntime, guard_ptr) == 24
+                && std::mem::offset_of!(JitRuntime, guard_expected) == 32
                 && std::mem::size_of::<AtomicU64>() == 8
         );
     }
@@ -473,6 +475,7 @@ pub struct FnRecord {
     pub specs: Vec<Arc<CompiledFn>>,
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    pub retry_math_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     pub blocked_fuel_epoch: Option<u64>,
     pub blocked_size_epoch: u64,
     pub blocked_size_sigs: FlatMap<SigKey, Vec<(Arc<WatchedEpoch>, u64)>>,
@@ -488,6 +491,10 @@ pub struct FnRecord {
 impl FnRecord {
     fn is_blocked(&self) -> bool {
         !self.blocked_epochs.is_empty() && epochs_valid(&self.blocked_epochs)
+    }
+
+    fn retry_math_blocked(&self, math_exact: bool) -> bool {
+        !self.retry_math_epochs.is_empty() && !math_exact && epochs_valid(&self.retry_math_epochs)
     }
 
     fn is_fuel_blocked(&self, budget: &CompileBudget) -> bool {
@@ -591,6 +598,7 @@ impl FnRecord {
         }
         self.qualname.get_or_insert_with(|| qname.to_owned());
         self.blocked_epochs.clear();
+        self.retry_math_epochs.clear();
         self.blocked_fuel_epoch = None;
         self.remove_size_block(budget, &new_c.sig);
         self.rejected_sigs.retain(|s| *s != new_c.sig);
@@ -701,6 +709,7 @@ struct Engine {
     retired: FnCounters,
     reset_base: [AtomicU64; 3],
     stat_compiled: AtomicU64,
+    stat_lift_attempts: AtomicU64,
     stat_fn_meta_allocs: AtomicU64,
     stat_unit_allocs: AtomicU64,
     stat_invalidations: AtomicU64,
@@ -1300,6 +1309,7 @@ fn build_compiled(
     let arch =
         TargetArch::host().map_err(|e| BuildFail::Lift(LiftErr::Structural(e.to_string())))?;
     let _ = ensure_watchers();
+    eng.stat_lift_attempts.fetch_add(1, Ordering::Relaxed);
     let (lifted, sig, art, opt) = compile_to_artifact(
         py,
         f,
@@ -1396,7 +1406,10 @@ fn record_compile_failure(
                 let unhook = auto && r.bump_unsupported_miss(false);
                 (unhook, in_v, None)
             }
-            LiftErr::Retryable(_) => (false, in_v, None),
+            LiftErr::Retryable { watched_epochs, .. } => {
+                r.retry_math_epochs = watched_epochs;
+                (false, in_v, None)
+            }
             LiftErr::UnsupportedGlobal { watched_epochs, .. } => {
                 r.recompiles = r.recompiles.saturating_add(1);
                 if r.recompiles >= MAX_RECOMPILES_PER_FN || watched_epochs.is_empty() {
@@ -1534,6 +1547,11 @@ fn dispatch_slow(
     let paused = eng.disable_depth.load(Ordering::Acquire) != 0;
     let enabled = eng.enabled.load(Ordering::Acquire);
     let no_forced_deopt = (eng.deopt_state.load(Ordering::Acquire) >> 32) == 0;
+    let math_exact = eng
+        .canon
+        .get()
+        .and_then(|c| c.math_mod.as_ref())
+        .is_none_or(|m| island::is_exact_module(m.bind(py)));
     let (found, compile_args, orig_vc, restore) = {
         let mut reg = eng.registry.lock();
         if let Some(rec) = reg.get_mut(&key) {
@@ -1571,6 +1589,9 @@ fn dispatch_slow(
                         || rec.verify_depth > 0;
                     if !warm {
                         (None, None, orig, false)
+                    } else if rec.retry_math_blocked(math_exact) {
+                        rec.counters.inc(C_FALLBACK);
+                        (None, None, orig, false)
                     } else if rec.should_compile_sig(&eng.budget, &s) {
                         if rec
                             .compiling
@@ -1578,6 +1599,7 @@ fn dispatch_slow(
                             .is_ok()
                         {
                             rec.blocked_epochs.clear();
+                            rec.retry_math_epochs.clear();
                             rec.blocked_fuel_epoch = None;
                             rec.remove_size_block(&eng.budget, &s);
                             (
@@ -1630,13 +1652,11 @@ fn dispatch_slow(
         }
     };
 
-    if comp.uses_math_attr
-        && !eng
-            .canon
-            .get()
-            .and_then(|c| c.math_mod.as_ref())
-            .is_some_and(|m| island::is_exact_module(m.bind(py)))
-    {
+    let math_guard_mod = comp
+        .uses_math_attr
+        .then(|| eng.canon.get().and_then(|c| c.math_mod.as_ref()))
+        .flatten();
+    if comp.uses_math_attr && !math_guard_mod.is_some_and(|m| island::is_exact_module(m.bind(py))) {
         counters.inc(C_FALLBACK);
         return cf.call_orig(orig_vc);
     }
@@ -1685,10 +1705,17 @@ fn dispatch_slow(
     let (eb_ptr, clean_val) = eb_snap
         .as_ref()
         .map_or((ptr::null(), 0), |s| (s.ptr(), s.clean()));
+    // `eng.canon` holds a permanent strong ref to `math_mod` across the entire native call.
+    let (guard_ptr, guard_expected) = match math_guard_mod {
+        Some(m) if !is_gil() => island::module_type_guard(m),
+        _ => (ptr::null(), 0),
+    };
     let rt = JitRuntime {
         eval_breaker_ptr: eb_ptr,
         clean_eval_breaker: clean_val,
         libm_table: &raw const eng.libm_table,
+        guard_ptr,
+        guard_expected,
     };
     let mut stack_out = [0u64; 8];
     let mut heap_out;
@@ -1715,7 +1742,8 @@ fn dispatch_slow(
     } else {
         raw_status
     };
-    if status == STATUS_OK {
+    let math_ok = math_guard_mod.is_none_or(|m| island::is_exact_module(m.bind(py)));
+    if status == STATUS_OK && math_ok {
         counters.inc(C_NATIVE);
         let res = box_result(out_slice, &comp.ret_kind);
         drop(smr);
@@ -1723,7 +1751,12 @@ fn dispatch_slow(
     } else {
         // Release `LocalGuard` before invoking arbitrary Python via `orig_vc`.
         drop(smr);
-        finish_non_ok_exit(cf, status, Some(&counters), orig_vc)
+        let exit_status = if status == STATUS_OK {
+            STATUS_SAFEPOINT
+        } else {
+            status
+        };
+        finish_non_ok_exit(cf, exit_status, Some(&counters), orig_vc)
     }
 }
 
@@ -1894,6 +1927,7 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                             Vec::new()
                         };
                         r.blocked_epochs.clear();
+                        r.retry_math_epochs.clear();
                         r.clear_budget_blocks();
                         r.rejected_sigs.clear();
                         r.unsupported_misses = 0;
@@ -2363,6 +2397,7 @@ pub(crate) fn stats<'py>(py: Python<'py>, reset: bool) -> PyResult<Bound<'py, Py
     let unit_reclaims = eng.pool.stats().reclaimed_units;
     Ok(pydict!(py;
         "compiled_functions" => compiled, "compiled_fns" => compiled,
+        "lift_attempts" => rd(&eng.stat_lift_attempts, 0),
         "tracked_functions" => tracked, "fn_meta_allocs" => rd(&eng.stat_fn_meta_allocs, 0),
         "unit_allocs" => rd(&eng.stat_unit_allocs, 0), "unit_reclaims" => unit_reclaims,
         "native_calls" => native,

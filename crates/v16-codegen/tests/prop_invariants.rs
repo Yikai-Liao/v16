@@ -80,6 +80,8 @@ fn run_host_unit(host_art: &CompiledArtifact, args: &[Val], out_len: usize) -> (
         eval_breaker_ptr: &eb,
         clean_eval_breaker: 0,
         libm_table: &tbl,
+        guard_ptr: std::ptr::null(),
+        guard_expected: 0,
     };
     let raw_args: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
     let mut out_bits = vec![0xDEAD_BEEF_CAFE_BABEu64; out_len];

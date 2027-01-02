@@ -1122,17 +1122,47 @@ class TestContractHonesty(unittest.TestCase):
         import math
         import sys
         import threading
+        import time
         import types
 
         is_ft = not getattr(sys, "_is_gil_enabled", lambda: True)()
 
+        def _sub_sqrt(_v: float) -> float:
+            return 123.0
+
+        def _sub_hypot(_a: float, _b: float) -> float:
+            return 124.0
+
+        def _sub_sin(_v: float) -> float:
+            return 125.0
+
+        def _sub_fabs(_v: float) -> float:
+            return 126.0
+
+        def _stop_sin(_v: float) -> float:
+            return -1.0
+
+        _sub_map: dict[str, Any] = {
+            "sqrt": _sub_sqrt,
+            "hypot": _sub_hypot,
+            "sin": _sub_sin,
+            "fabs": _sub_fabs,
+        }
+
         class MathSub(types.ModuleType):
             def __getattribute__(self, name: str) -> Any:
-                if name == "sqrt":
-                    return lambda _v: 123.0
+                fn = _sub_map.get(name)
+                if fn is not None:
+                    return fn
                 return types.ModuleType.__getattribute__(self, name)
 
-        m_ns: dict[str, Any] = {"math": math}
+        class MathStop(types.ModuleType):
+            def __getattribute__(self, name: str) -> Any:
+                if name == "sin":
+                    return _stop_sin
+                return types.ModuleType.__getattribute__(self, name)
+
+        m_ns: dict[str, Any] = {"math": math, "m_alias": math}
         exec(
             "def sub_probe(x):\n"
             "    return math.sqrt(x)\n"
@@ -1141,32 +1171,53 @@ class TestContractHonesty(unittest.TestCase):
             "    for i in range(n):\n"
             "        acc += math.sqrt(i + 1.0) + math.hypot(i, 0.5)\n"
             "    return acc\n"
-            "def pre_sub(x):\n"
-            "    return math.sqrt(x)\n",
+            "def loop_while(limit):\n"
+            "    i = 0\n"
+            "    while math.sin(1.0) > 0.0 and i < limit:\n"
+            "        i += 1\n"
+            "    return i\n"
+            "def pre_sub_1(x):\n"
+            "    return math.sqrt(x)\n"
+            "def pre_sub_3(x):\n"
+            "    return math.hypot(x, 4.0)\n"
+            "def pre_sub_4(x):\n"
+            "    return math.sin(x)\n"
+            "def pre_sub_8(x):\n"
+            "    return m_alias.sqrt(x)\n"
+            "def pre_sub_200(x):\n"
+            "    return math.fabs(x)\n",
             m_ns,
         )
-        sub_probe, loop_probe, pre_sub = m_ns["sub_probe"], m_ns["loop_probe"], m_ns["pre_sub"]
+        sub_probe, loop_probe, loop_while = (
+            m_ns["sub_probe"],
+            m_ns["loop_probe"],
+            m_ns["loop_while"],
+        )
+        cold_cases = [
+            ("pre_sub_1", m_ns["pre_sub_1"], (9.0,), 1, 123.0, 3.0),
+            ("pre_sub_3", m_ns["pre_sub_3"], (3.0,), 3, 124.0, 5.0),
+            ("pre_sub_4", m_ns["pre_sub_4"], (0.0,), 4, 125.0, 0.0),
+            ("pre_sub_8", m_ns["pre_sub_8"], (16.0,), 8, 123.0, 4.0),
+            ("pre_sub_200", m_ns["pre_sub_200"], (-7.0,), 200, 126.0, 7.0),
+        ]
 
         _V16.enable(warmup=1)
+        for _ in range(2):
+            _sub_sqrt(1.0)
+            _sub_hypot(1.0, 2.0)
+            _sub_sin(1.0)
+            _sub_fabs(1.0)
+            _stop_sin(1.0)
         for _ in range(4):
             self.assertEqual(sub_probe(9.0), 3.0)
             self.assertAlmostEqual(
                 loop_probe(8),
                 sum(math.sqrt(i + 1.0) + math.hypot(i, 0.5) for i in range(8)),
             )
+            self.assertEqual(loop_while(4), 4)
         assert_native_witness(self, _V16.inspect(sub_probe), min_calls=2, label="math_sub_probe")
-        if is_ft:
-            lp_info = _V16.inspect(loop_probe)
-            self.assertIs(
-                lp_info["compiled"],
-                False,
-                f"3.15t loop folded math attribute shortcut: {lp_info}",
-            )
-            self.assertEqual(lp_info["native_ok_returns"], 0, lp_info)
-        else:
-            assert_native_witness(
-                self, _V16.inspect(loop_probe), min_calls=2, label="math_loop_probe"
-            )
+        assert_native_witness(self, _V16.inspect(loop_probe), min_calls=2, label="math_loop_probe")
+        assert_native_witness(self, _V16.inspect(loop_while), min_calls=2, label="math_loop_while")
         rc_before = sys.getrefcount(math)
         for _ in range(200):
             self.assertEqual(sub_probe(9.0), 3.0)
@@ -1175,6 +1226,7 @@ class TestContractHonesty(unittest.TestCase):
             sys.getrefcount(math), rc_before, "math module refcount drifted across native calls"
         )
         orig_cls = math.__class__
+        cold_snaps: dict[str, dict[str, Any]] = {}
         try:
             math.__class__ = MathSub
             pre_sub_snap = _V16.inspect(sub_probe)
@@ -1186,7 +1238,7 @@ class TestContractHonesty(unittest.TestCase):
             )
             self.assertAlmostEqual(
                 loop_probe(4),
-                sum(123.0 + math.hypot(i, 0.5) for i in range(4)),
+                sum(123.0 + 124.0 for _ in range(4)),
             )
             assert_counter_deltas(
                 self,
@@ -1197,29 +1249,39 @@ class TestContractHonesty(unittest.TestCase):
                 deopt_exits=0,
                 label="math_sub_fallback",
             )
-            if not is_ft:
-                assert_counter_deltas(
-                    self,
-                    pre_lp,
-                    _V16.inspect(loop_probe),
-                    native_ok_returns=0,
-                    stock_fallbacks=1,
-                    deopt_exits=0,
-                    label="math_loop_fallback",
-                )
-            # First call while math is subclassed must stay retryable once orig_cls returns.
-            for _ in range(3):
-                self.assertEqual(pre_sub(9.0), 123.0)
-            ps_info = _V16.inspect(pre_sub)
-            self.assertIs(
-                ps_info["compiled"],
-                False,
-                f"pre_sub(9.0) compiled while math subclassed: {ps_info}",
+            assert_counter_deltas(
+                self,
+                pre_lp,
+                _V16.inspect(loop_probe),
+                native_ok_returns=0,
+                stock_fallbacks=1,
+                deopt_exits=0,
+                label="math_loop_fallback",
             )
+            # First-seen functions across durations crossing MAX_UNSUPPORTED_MISSES (4) must
+            # stay retryable with bounded lift attempts while MathSub remains installed.
+            for cname, fn, args, reps, sub_want, _ in cold_cases:
+                lifts_before = _V16.stats()["lift_attempts"]
+                for _ in range(reps):
+                    self.assertEqual(fn(*args), sub_want, cname)
+                lifts_delta = _V16.stats()["lift_attempts"] - lifts_before
+                self.assertEqual(
+                    lifts_delta,
+                    1,
+                    f"{cname} repeated lifts under persistent MathSub: {lifts_delta}",
+                )
+                cinfo = _V16.inspect(fn)
+                self.assertIs(
+                    cinfo["compiled"],
+                    False,
+                    f"{cname} compiled while math subclassed: {cinfo}",
+                )
+                cold_snaps[cname] = cinfo
         finally:
             math.__class__ = orig_cls
 
-        # Both warmed and first-seen-under-subclass functions execute natively after restore.
+        # Both warmed and first-seen-under-subclass functions execute natively on first call
+        # after class-only restoration (no dictionary write).
         pre_rec = _V16.inspect(sub_probe)
         self.assertEqual(sub_probe(9.0), 3.0)
         assert_counter_deltas(
@@ -1231,24 +1293,24 @@ class TestContractHonesty(unittest.TestCase):
             deopt_exits=0,
             label="math_sub_recover",
         )
-        for _ in range(3):
-            self.assertEqual(pre_sub(9.0), 3.0)
-        ps_post = _V16.inspect(pre_sub)
-        self.assertIs(ps_post["compiled"], True, f"pre_sub did not recover: {ps_post}")
-        assert_counter_deltas(
-            self,
-            ps_info,
-            ps_post,
-            native_ok_returns=3,
-            stock_fallbacks=0,
-            deopt_exits=0,
-            label="pre_sub_recover",
-        )
+        for cname, fn, args, _, _, nat_want in cold_cases:
+            self.assertEqual(fn(*args), nat_want, cname)
+            cpost = _V16.inspect(fn)
+            self.assertIs(cpost["compiled"], True, f"{cname} did not recover: {cpost}")
+            assert_counter_deltas(
+                self,
+                cold_snaps[cname],
+                cpost,
+                native_ok_returns=1,
+                stock_fallbacks=0,
+                deopt_exits=0,
+                label=f"{cname}_recover",
+            )
 
-        # Mid-call class flip on 3.15t must never credit a skipped MathSub override natively.
+        # Mid-call class flip on 3.15t must observe MathSub via guard_ptr inside SafepointPoll.
         if is_ft:
             lo = sum(math.sqrt(i + 1.0) + math.hypot(i, 0.5) for i in range(32))
-            hi = sum(123.0 + math.hypot(i, 0.5) for i in range(32))
+            hi = sum(123.0 + 124.0 for _ in range(32))
             stop_flip = threading.Event()
 
             def flipper() -> None:
@@ -1266,7 +1328,30 @@ class TestContractHonesty(unittest.TestCase):
                 stop_flip.set()
                 ft.join(timeout=2.0)
                 math.__class__ = orig_cls
-            self.assertEqual(_V16.inspect(loop_probe)["native_ok_returns"], 0)
+
+            lw_pre = _V16.inspect(loop_while)
+            started = threading.Event()
+
+            def stop_math() -> None:
+                started.wait(timeout=2.0)
+                time.sleep(0.005)
+                math.__class__ = MathStop
+
+            st = threading.Thread(target=stop_math)
+            st.start()
+            try:
+                started.set()
+                iters = loop_while(50_000_000)
+                self.assertLess(iters, 50_000_000, "guard_ptr failed to interrupt math while-loop")
+            finally:
+                st.join(timeout=2.0)
+                math.__class__ = orig_cls
+            lw_post = _V16.inspect(loop_while)
+            self.assertGreaterEqual(
+                lw_post["stock_fallbacks"] - lw_pre["stock_fallbacks"],
+                1,
+                f"loop_while did not fall back on MathStop: pre={lw_pre} post={lw_post}",
+            )
 
         # Stock semantics control (5d07f63 does not lower direct `from math import sqrt` aliases;
         # NOT a native-alias dispatch witness).

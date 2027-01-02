@@ -181,9 +181,17 @@ const fn hash_jit_runtime(mut h: u64) -> u64 {
         fnv_mix(h, offset_of!(JitRuntime, clean_eval_breaker)),
         size_of::<usize>(),
     );
-    fnv_mix(
+    h = fnv_mix(
         fnv_mix(h, offset_of!(JitRuntime, libm_table)),
         size_of::<*const LibmTable>(),
+    );
+    h = fnv_mix(
+        fnv_mix(h, offset_of!(JitRuntime, guard_ptr)),
+        size_of::<*const usize>(),
+    );
+    fnv_mix(
+        fnv_mix(h, offset_of!(JitRuntime, guard_expected)),
+        size_of::<usize>(),
     )
 }
 
@@ -890,6 +898,16 @@ pub fn classify_math(obj: &Bound<'_, PyAny>, owner: &pyo3::Py<PyAny>) -> Option<
 #[inline]
 pub fn is_exact_module(obj: &Bound<'_, PyAny>) -> bool {
     obj.is_exact_instance_of::<PyModule>()
+}
+
+#[inline]
+pub fn module_type_guard(obj: &pyo3::Py<PyAny>) -> (*const usize, usize) {
+    // SAFETY: Caller pins `obj` across the native call; `ob_type` is an aligned pointer-sized slot.
+    unsafe {
+        let ob_type_ptr = (&raw const (*obj.as_ptr()).ob_type).cast::<usize>();
+        let module_ty = (&raw mut ffi::PyModule_Type).cast::<usize>() as usize;
+        (ob_type_ptr, module_ty)
+    }
 }
 
 #[inline]

@@ -15,8 +15,8 @@ use v16_ir::{
 
 use crate::abi::{
     F64_I64_MAX_BITS, F64_I64_MIN_BITS, F64Alu, F64Bin, RT_CLEAN_EVAL_BREAKER_OFF,
-    RT_EVAL_BREAKER_PTR_OFF, RT_LIBM_TABLE_OFF, STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT,
-    classify_f64_bin, libm1_offset,
+    RT_EVAL_BREAKER_PTR_OFF, RT_GUARD_EXPECTED_OFF, RT_GUARD_PTR_OFF, RT_LIBM_TABLE_OFF,
+    STATUS_DEOPT, STATUS_OK, STATUS_SAFEPOINT, classify_f64_bin, libm1_offset,
 };
 use crate::isa::{CodegenError, EmitOutput, TargetArch, TargetIsa, finish_emit};
 use crate::ra::{
@@ -403,11 +403,19 @@ impl<'a> A64Emit<'a> {
                 PrimOp::Guard { .. } => unreachable!("lowered via RaInst::Guard"),
                 PrimOp::SafepointPoll {} => {
                     let rt = x(u32::from(RT_REG_HW));
+                    let ok = self.asm.get_label();
                     self.asm.ldr(x16, ptr(rt, RT_EVAL_BREAKER_PTR_OFF));
                     self.asm.ldr(x16, ptr(x16, 0));
                     self.asm.ldr(x17, ptr(rt, RT_CLEAN_EVAL_BREAKER_OFF));
                     self.asm.cmp(x16, x17);
                     self.bcond(CondCode::NE, self.sp_lbl);
+                    self.asm.ldr(x16, ptr(rt, RT_GUARD_PTR_OFF));
+                    self.asm.cbz(x16, ok);
+                    self.asm.ldr(x16, ptr(x16, 0));
+                    self.asm.ldr(x17, ptr(rt, RT_GUARD_EXPECTED_OFF));
+                    self.asm.cmp(x16, x17);
+                    self.bcond(CondCode::NE, self.sp_lbl);
+                    self.asm.bind_label(ok);
                 }
             },
         }

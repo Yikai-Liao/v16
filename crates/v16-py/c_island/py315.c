@@ -171,6 +171,7 @@ uint64_t v16_abi_layout_hash(void) {
         ABI_S(V16JitRuntime),
         ABI_F(V16JitRuntime, eval_breaker_ptr), ABI_F(V16JitRuntime, clean_eval_breaker),
         ABI_F(V16JitRuntime, libm_table),
+        ABI_F(V16JitRuntime, guard_ptr), ABI_F(V16JitRuntime, guard_expected),
         ABI_S(V16DeoptSlot),
         ABI_F(V16DeoptSlot, tag), ABI_F(V16DeoptSlot, a),
         ABI_F(V16DeoptSlot, b), ABI_F(V16DeoptSlot, c),
@@ -511,7 +512,7 @@ static inline PyObject *run_hot_slot(
             uint64_t out_bits[8];
             uint16_t ret_tags = 0u;
             uint8_t ret_arity = 0u;
-            const V16JitRuntime rt = {eb_ptr, (uintptr_t)clean_val, g_libm_table};
+            const V16JitRuntime rt = {eb_ptr, (uintptr_t)clean_val, g_libm_table, NULL, 0u};
             V16HotExecFn exec_fn = atomic_load_explicit(&g_hot_exec, memory_order_acquire);
             if (exec_fn != NULL) {
                 const int32_t st = exec_fn(slot, raw, &rt, out_bits, &ret_tags, &ret_arity);
@@ -541,7 +542,7 @@ static inline PyObject *run_hot_slot(
         uint64_t clean_val = 0u;
         if (!slot->has_safepoint || v16_eval_breaker_snapshot(&eb_ptr, &clean_val)) {
             uint64_t out_bits[8];
-            const V16JitRuntime rt = {eb_ptr, (uintptr_t)clean_val, g_libm_table};
+            const V16JitRuntime rt = {eb_ptr, (uintptr_t)clean_val, g_libm_table, NULL, 0u};
             const int32_t st = slot->entry(raw, &rt, out_bits);
             if (st != 0)
                 return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
