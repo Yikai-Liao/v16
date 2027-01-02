@@ -8,7 +8,7 @@ use v16_ir::{
     eval_reference, gvn, licm, lower_domain_guards, optimize_graph, prune_cfg, verify_graph,
 };
 
-fn assert_eval_eq(a: &PrimGraph, b: &PrimGraph, args: &[Val], limit: usize) {
+fn assert_eval_eq_ctx(ctx: &str, a: &PrimGraph, b: &PrimGraph, args: &[Val], limit: usize) {
     let is_nan = |v: Val| matches!(v, Val::F64(x) if x.is_nan());
     match (
         eval_reference(a, args, limit),
@@ -17,21 +17,29 @@ fn assert_eval_eq(a: &PrimGraph, b: &PrimGraph, args: &[Val], limit: usize) {
         (Ok(EvalVal::Single(x)), Ok(EvalVal::Single(y))) => {
             assert!(
                 x.bit_eq(y) || (is_nan(x) && is_nan(y)),
-                "mismatch for {args:?}: orig={x:?} opt={y:?}"
+                "mismatch [{ctx}] for {args:?}: orig={x:?} opt={y:?}"
             );
         }
         (Ok(EvalVal::Tuple(xs)), Ok(EvalVal::Tuple(ys))) => {
-            assert_eq!(xs.len(), ys.len(), "tuple arity mismatch for {args:?}");
+            assert_eq!(
+                xs.len(),
+                ys.len(),
+                "tuple arity mismatch [{ctx}] for {args:?}"
+            );
             for (i, (x, y)) in xs.iter().zip(ys.iter()).enumerate() {
                 assert!(
                     x.bit_eq(*y) || (is_nan(*x) && is_nan(*y)),
-                    "tuple[{i}] mismatch for {args:?}: orig={x:?} opt={y:?}"
+                    "tuple[{i}] mismatch [{ctx}] for {args:?}: orig={x:?} opt={y:?}"
                 );
             }
         }
-        (Err(e1), Err(e2)) => assert_eq!(e1, e2, "exit mismatch for {args:?}"),
-        (l, r) => panic!("kind mismatch for {args:?}: orig={l:?} opt={r:?}"),
+        (Err(e1), Err(e2)) => assert_eq!(e1, e2, "exit mismatch [{ctx}] for {args:?}"),
+        (l, r) => panic!("kind mismatch [{ctx}] for {args:?}: orig={l:?} opt={r:?}"),
     }
+}
+
+fn assert_eval_eq(a: &PrimGraph, b: &PrimGraph, args: &[Val], limit: usize) {
+    assert_eval_eq_ctx("graph", a, b, args, limit);
 }
 
 #[test]
@@ -782,8 +790,9 @@ fn lower_guards_safe_const_div_linear() {
                 after, before,
                 "unexpected overflow guard blocks for op={op:?} n={n}: before={before} after={after}"
             );
-            assert_eq!(verify_graph(&g), Ok(()));
-            assert_eval_eq(&orig, &g, &[Val::I64(100)], 512);
+            let label = format!("op={op:?} n={n}");
+            assert_eq!(verify_graph(&g), Ok(()), "verify_graph failed for {label}");
+            assert_eval_eq_ctx(&label, &orig, &g, &[Val::I64(100)], 512);
         }
 
         let mut dyn_g = PrimGraph::new_i64(2);
@@ -794,11 +803,17 @@ fn lower_guards_safe_const_div_linear() {
         let orig = dyn_g.clone();
         let before = dyn_g.blocks.len();
         lower_domain_guards(&mut dyn_g);
+        let after = dyn_g.blocks.len();
+        let dyn_label = format!("dynamic op={op:?}");
         assert!(
-            dyn_g.blocks.len() > before,
-            "dynamic op={op:?} must emit overflow guard blocks"
+            after > before,
+            "{dyn_label} must emit overflow guard blocks: before={before} after={after}"
         );
-        assert_eq!(verify_graph(&dyn_g), Ok(()));
+        assert_eq!(
+            verify_graph(&dyn_g),
+            Ok(()),
+            "verify_graph failed for {dyn_label}"
+        );
         for bad in [
             [Val::I64(7), Val::I64(0)],
             [Val::I64(i64::MIN), Val::I64(-1)],
@@ -806,9 +821,9 @@ fn lower_guards_safe_const_div_linear() {
             let got = eval_reference(&dyn_g, &bad, 64);
             assert!(
                 matches!(got, Err(EvalExit::Deopt(_))),
-                "dynamic op={op:?} args={bad:?} got={got:?}, expected Deopt"
+                "{dyn_label} args={bad:?} got={got:?}, expected Deopt"
             );
         }
-        assert_eval_eq(&orig, &dyn_g, &[Val::I64(7), Val::I64(3)], 64);
+        assert_eval_eq_ctx(&dyn_label, &orig, &dyn_g, &[Val::I64(7), Val::I64(3)], 64);
     }
 }
