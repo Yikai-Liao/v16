@@ -1637,6 +1637,20 @@ def _assert_sloc_council_decision(
         )
 
 
+def _assert_detector_rejects(
+    label: str,
+    detail: str,
+    accepted: bool,
+    *,
+    expected_desc: str,
+    got_desc: str,
+) -> None:
+    if accepted:
+        raise AssertionError(
+            f"MISS [{label}]: expected {expected_desc}, got={got_desc} input={detail}"
+        )
+
+
 def _find_unused_locals(fn_node) -> list[str]:
     import ast
 
@@ -1736,10 +1750,15 @@ def _find_unused_locals(fn_node) -> list[str]:
 
     assigned: set[str] = set()
     loaded: set[str] = set()
+    nested_unused: list[str] = []
     stack: list[ast.AST] = list(fn_node.body)
     while stack:
         cur = stack.pop()
-        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            assigned.add(cur.name)
+            nested_unused.extend(f"{cur.name}.{u}" for u in _find_unused_locals(cur))
+            continue
+        if isinstance(cur, ast.ClassDef):
             assigned.add(cur.name)
             continue
         if isinstance(cur, ast.Assign):
@@ -1752,7 +1771,7 @@ def _find_unused_locals(fn_node) -> list[str]:
         stack.extend(ast.iter_child_nodes(cur))
     for stmt in fn_node.body:
         collect_reads(stmt, frozenset(), loaded)
-    return sorted(assigned - loaded)
+    return sorted((assigned - loaded) | set(nested_unused))
 
 
 def _check_guard_unused_locals() -> int:
@@ -1777,17 +1796,37 @@ def _check_guard_unused_locals() -> int:
             "underscore-prefixed-unused",
             "def classify_diff(entries):\n    _non_gov_p = sorted(entries)\n    return {'paths': entries}\n",
         ),
+        (
+            "nested-helper-unused",
+            "def check_diff(eng_p, bench_p):\n    def show():\n        stale_non_gov = sorted(set(eng_p) | set(bench_p))\n        return eng_p\n    return show()\n",
+        ),
+        (
+            "nested-helper-renamed-unused",
+            "def check_diff(eng_p, bench_p):\n    def show():\n        renamed_dup = sorted(set(eng_p) | set(bench_p))\n        return eng_p\n    return show()\n",
+        ),
+        (
+            "nested-helper-comp-shadowed",
+            "def check_diff(eng_p):\n    def show():\n        p = len(eng_p)\n        return [p for p in eng_p]\n    return show()\n",
+        ),
     )
     for label, snippet in cases:
         m_fn = ast.parse(snippet).body[0]
         got = _find_unused_locals(m_fn)
-        if not got:
-            raise AssertionError(
-                f"MISS [guard-unused-local/{label}]: expected non-empty unused locals, got={got!r} "
-                f"snippet={snippet!r}"
-            )
-    print("PASS [guard-unused-locals] -> classify_diff & check_diff clean; unused/shadowed/_-prefixed caught")
-    return 2 + len(cases)
+        _assert_detector_rejects(
+            f"guard-unused-local/{label}",
+            f"snippet={snippet!r}",
+            not got,
+            expected_desc="non-empty unused locals",
+            got_desc=repr(got),
+        )
+    ok_helper = ast.parse(
+        "def check_diff(eng_p, bench_p):\n    def show():\n        val = sorted(set(eng_p) | set(bench_p))\n        return val\n    return show()\n"
+    ).body[0]
+    ok_got = _find_unused_locals(ok_helper)
+    if ok_got:
+        raise AssertionError(f"false positive on helper returning computed value: {ok_got!r}")
+    print("PASS [guard-unused-locals] -> classify_diff & check_diff clean; unused/shadowed/_-prefixed/nested caught")
+    return 3 + len(cases)
 
 
 def _check_approval_help_contract() -> int:
@@ -1815,15 +1854,20 @@ def _check_approval_help_contract() -> int:
         ("post-negated-council", "Waive [trusted-files] notices; council-approved SLOC raises are not permitted"),
     )
     for label, bad_text in bad_wordings:
+        accepted = False
         try:
             assert_approval_help_text(label, bad_text)
         except AssertionError:
             pass
         else:
-            raise AssertionError(
-                f"MISS [approval-help-contract/{label}]: expected AssertionError rejecting wording, "
-                f"got=accepted text={bad_text!r}"
-            )
+            accepted = True
+        _assert_detector_rejects(
+            f"approval-help-contract/{label}",
+            f"text={bad_text!r}",
+            accepted,
+            expected_desc="AssertionError rejecting wording",
+            got_desc="accepted",
+        )
     assert_approval_help_text(
         "positive-both-effects",
         "Waive [trusted-files] notices and permit council-approved SLOC ratchet raises; malformed records are never waived.",
@@ -1852,6 +1896,7 @@ def _check_sloc_council_diagnostics() -> int:
         ),
     ]
     for name, edits, approval, veto, (rc, report), expected_parts in bad_cases:
+        accepted = False
         try:
             _assert_sloc_council_decision(name, edits, approval, veto, rc, report)
         except AssertionError as exc:
@@ -1860,12 +1905,50 @@ def _check_sloc_council_diagnostics() -> int:
             if missing:
                 raise AssertionError(f"incomplete sloc_council diagnostic for {name}: missing={missing} msg={msg!r}") from exc
         else:
-            raise AssertionError(
-                f"MISS [sloc-council-diag/{name}/{approval}]: expected AssertionError for veto={veto!r}, "
-                f"got=accepted input={edits.get('bench/ratchet.json')!r} rc={rc} report={report!r}"
-            )
-    print("PASS [sloc-council-diagnostics] -> stale bounds, dissenting reviewer, and rc/report exposed")
-    return len(bad_cases)
+            accepted = True
+        _assert_detector_rejects(
+            f"sloc-council-diag/{name}/{approval}",
+            f"input={edits.get('bench/ratchet.json')!r} rc={rc} report={report!r}",
+            accepted,
+            expected_desc=f"AssertionError for veto={veto!r}",
+            got_desc="accepted",
+        )
+    # Table-driven self-check exercising unexpected-acceptance miss diagnostics across all 3 detectors.
+    miss_cases = (
+        (
+            "guard-unused-local/planted",
+            "snippet='def f():\\n    stale = 1\\n'",
+            "non-empty unused locals",
+            "[]",
+            ("guard-unused-local/planted", "stale = 1", "non-empty unused locals", "got=[]"),
+        ),
+        (
+            "approval-help-contract/planted",
+            "text='Waive ONLY [trusted-files] label notices'",
+            "AssertionError rejecting wording",
+            "accepted",
+            ("approval-help-contract/planted", "Waive ONLY [trusted-files]", "AssertionError", "got=accepted"),
+        ),
+        (
+            "sloc-council-diag/dissent/approved",
+            "input='{\"verdict\": \"changes_requested\", \"family\": \"anthropic\"}' rc=0 report={'ok': True}",
+            "AssertionError for veto='[ratchet]'",
+            "accepted",
+            ("changes_requested", "anthropic", "[ratchet]", "rc=0", "got=accepted"),
+        ),
+    )
+    for label, detail, exp_desc, got_desc, required in miss_cases:
+        try:
+            _assert_detector_rejects(label, detail, True, expected_desc=exp_desc, got_desc=got_desc)
+        except AssertionError as exc:
+            msg = str(exc)
+            missing = [p for p in required if p not in msg]
+            if missing:
+                raise AssertionError(f"incomplete miss diagnostic for {label}: missing={missing} msg={msg!r}") from exc
+        else:
+            raise AssertionError(f"MISS [miss-diag-self-check/{label}]: helper failed to raise")
+    print("PASS [sloc-council-diagnostics] -> stale bounds, dissenting reviewer, and detector-miss inputs exposed")
+    return len(bad_cases) + len(miss_cases)
 
 
 def _check_sloc_council(tmp: Path) -> int:
