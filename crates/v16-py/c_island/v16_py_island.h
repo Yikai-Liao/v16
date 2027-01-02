@@ -153,7 +153,7 @@ int v16_fn_snapshot(PyObject *fn, V16FnInfo *out);
 int v16_register_watchers(V16FuncEventCb fcb, V16DictEventCb dcb, int *func_id, int *dict_id);
 int v16_watch_dict(int watcher_id, PyObject *dict);
 uint32_t v16_dict_key_ascii(PyObject *key, const uint8_t **ptr, size_t *len);
-PyObject *v16_dict_get_item_ref(PyObject *dict, PyObject *key);
+int v16_dict_lookup(PyObject *dict, PyObject *key, PyObject **out);
 PyObject *v16_collect_live_functions(PyObject *caller_globals);
 
 #ifdef __cplusplus

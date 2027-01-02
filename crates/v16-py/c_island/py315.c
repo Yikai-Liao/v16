@@ -732,19 +732,38 @@ uint32_t v16_dict_key_ascii(PyObject *key, const uint8_t **ptr, size_t *len) {
 }
 
 int v16_watch_dict(int watcher_id, PyObject *dict) {
-    if (watcher_id < 0 || dict == NULL || !PyDict_Check(dict)) return -1;
+    if (watcher_id < 0 || dict == NULL || !PyDict_CheckExact(dict)) return -1;
     if (PyDict_Watch(watcher_id, dict) == 0) return 0;
     PyErr_Clear();
     return -1;
 }
 
-PyObject *v16_dict_get_item_ref(PyObject *dict, PyObject *key) {
-    if (dict == NULL || key == NULL || !PyDict_Check(dict) || !PyUnicode_CheckExact(key))
-        return NULL;
+// Returns 1 with a new reference in *out, 0 for an exact-dict miss, or -1 when the
+// mapping, key, or table kind could invoke Python code or cannot be watched safely.
+int v16_dict_lookup(PyObject *dict, PyObject *key, PyObject **out) {
+    if (out == NULL) return -1;
+    *out = NULL;
+    if (dict == NULL || key == NULL || !PyDict_CheckExact(dict) || !PyUnicode_CheckExact(key))
+        return -1;
+    const Py_hash_t hash = PyObject_Hash(key);
+    if (hash == -1) {
+        PyErr_Clear();
+        return -1;
+    }
+    PyDictObject *mp = (PyDictObject *)dict;
     PyObject *val = NULL;
-    const int rc = PyDict_GetItemRef(dict, key, &val);
-    if (rc < 0) PyErr_Clear();
-    return rc > 0 ? val : NULL;
+    int rc = -1;
+    Py_BEGIN_CRITICAL_SECTION(dict);
+    if (mp->ma_keys != NULL && DK_IS_UNICODE(mp->ma_keys))
+        rc = _PyDict_GetItemRef_KnownHash_LockHeld(mp, key, hash, &val);
+    Py_END_CRITICAL_SECTION();
+    if (rc < 0) {
+        PyErr_Clear();
+        return -1;
+    }
+    if (rc == 0) return 0;
+    *out = val;
+    return 1;
 }
 
 static int append_dict_values(PyObject *dict, PyObject *dst, int want_modules) {

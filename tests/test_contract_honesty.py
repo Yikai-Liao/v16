@@ -318,6 +318,231 @@ class TestContractHonesty(unittest.TestCase):
             f"expected guard-free loop compile_metrics.guards_in_loop == 0: {free_info}",
         )
 
+    def test_globals_subclass_lookup_honored(self) -> None:
+        import builtins
+        import types
+
+        class GetGlobals(dict):
+            def __getitem__(self, key: Any) -> Any:
+                if key == "A":
+                    return 100
+                if key == "abs":
+                    return lambda x: x + 50
+                return dict.__getitem__(self, key)
+
+        class MissingGlobals(dict):
+            def __missing__(self, key: Any) -> Any:
+                if key == "abs":
+                    return lambda x: x + 50
+                raise KeyError(key)
+
+        class PlainSub(dict):
+            pass
+
+        def code(src: str, name: str) -> types.CodeType:
+            return next(
+                c
+                for c in compile(src, "<mapping>", "exec").co_consts
+                if isinstance(c, types.CodeType) and c.co_name == name
+            )
+
+        call_fn = getattr(_V16, "call", None) or getattr(
+            getattr(_V16, "_v16", None), "call", None
+        )
+        v16_debug = importlib.import_module("v16.debug")
+        cases = (
+            (
+                code("def f(x):\n    return x + A + abs(x)\n", "f"),
+                lambda: GetGlobals({"A": 1, "__builtins__": builtins}),
+                (3,),
+                156,
+            ),
+            (
+                code("def g(x):\n    return abs(x)\n", "g"),
+                lambda: MissingGlobals({"__builtins__": builtins}),
+                (3,),
+                53,
+            ),
+            (
+                code("def h(x):\n    return x + A\n", "h"),
+                lambda: PlainSub({"A": 9, "__builtins__": builtins}),
+                (3,),
+                12,
+            ),
+        )
+        for fn_code, make_globals, args, want in cases:
+            for explicit in (False, True):
+                fn = types.FunctionType(fn_code, make_globals())
+                dr = v16_debug.dry_run(fn, args)
+                self.assertIs(dr["ok"], False, dr)
+                self.assertIn("globals mapping", dr["error"].lower(), dr)
+                for _ in range(4):
+                    got = call_fn(fn, *args) if explicit and call_fn else fn(*args)
+                    self.assertEqual(got, want)
+                # INTENTIONALLY_UNCOMPILABLE: custom globals lookup cannot be constant-folded
+                self.assertFalse(_V16.inspect(fn)["compiled"])
+
+    def test_builtins_mapping_lookup_honored(self) -> None:
+        import builtins
+        import types
+
+        class SubGet(dict):
+            def __getitem__(self, key: Any) -> Any:
+                if key == "abs":
+                    return lambda x: x + 20
+                return dict.__getitem__(self, key)
+
+        class SubMissing(dict):
+            def __missing__(self, key: Any) -> Any:
+                if key == "abs":
+                    return lambda x: x + 30
+                raise KeyError(key)
+
+        class Mapping:
+            def __getitem__(self, key: Any) -> Any:
+                if key == "abs":
+                    return lambda x: x + 40
+                raise KeyError(key)
+
+        fn_code = next(
+            c
+            for c in compile("def f(x):\n    return abs(x)\n", "<mapping>", "exec").co_consts
+            if isinstance(c, types.CodeType) and c.co_name == "f"
+        )
+        call_fn = getattr(_V16, "call", None) or getattr(
+            getattr(_V16, "_v16", None), "call", None
+        )
+        v16_debug = importlib.import_module("v16.debug")
+        cases = (
+            (lambda: SubGet(vars(builtins)), 23),
+            (lambda: SubMissing(), 33),
+            (lambda: Mapping(), 43),
+        )
+        for make_builtins, want in cases:
+            for explicit in (False, True):
+                fn = types.FunctionType(fn_code, {"__builtins__": make_builtins()})
+                dr = v16_debug.dry_run(fn, (3,))
+                self.assertIs(dr["ok"], False, dr)
+                self.assertIn("builtins mapping", dr["error"].lower(), dr)
+                for _ in range(4):
+                    got = call_fn(fn, 3) if explicit and call_fn else fn(3)
+                    self.assertEqual(got, want)
+                # INTENTIONALLY_UNCOMPILABLE: custom builtins lookup cannot be constant-folded
+                self.assertFalse(_V16.inspect(fn)["compiled"])
+
+    def test_exact_dict_custom_key_no_snapshot(self) -> None:
+        import builtins
+        import types
+
+        class Key:
+            def __init__(self, target: str) -> None:
+                self.target = target
+                self.strict = False
+                self.eq_calls = 0
+
+            def __hash__(self) -> int:
+                return hash(self.target)
+
+            def __eq__(self, other: object) -> bool:
+                self.eq_calls += 1
+                if self.strict:
+                    raise RuntimeError("key eq")
+                return other == self.target
+
+        class StrSub(str):
+            eq_calls = 0
+            strict = False
+
+            def __hash__(self) -> int:
+                return str.__hash__(self)
+
+            def __eq__(self, other: object) -> bool:
+                self.eq_calls += 1
+                if self.strict:
+                    raise RuntimeError("str sub eq")
+                return str.__eq__(self, other)
+
+        fn_code = next(
+            c
+            for c in compile("def f(x):\n    return x + A\n", "<key>", "exec").co_consts
+            if isinstance(c, types.CodeType) and c.co_name == "f"
+        )
+        v16_debug = importlib.import_module("v16.debug")
+        call_fn = getattr(_V16, "call", None) or getattr(
+            getattr(_V16, "_v16", None), "call", None
+        )
+        for make_key in (lambda: Key("A"), lambda: StrSub("A")):
+            for explicit in (False, True):
+                key = make_key()
+                fn = types.FunctionType(fn_code, {key: 5, "__builtins__": builtins})
+                key.strict = True
+                dr = v16_debug.dry_run(fn, (1,))
+                self.assertIs(dr["ok"], False, dr)
+                self.assertIn("globals mapping", dr["error"].lower(), dr)
+                self.assertEqual(key.eq_calls, 0, "compile invoked custom key __eq__")
+                key.strict = False
+                got = call_fn(fn, 1) if explicit and call_fn else fn(1)
+                self.assertEqual(got, 6)
+                # INTENTIONALLY_UNCOMPILABLE: non-unicode dict table cannot be snapshotted
+                self.assertFalse(_V16.inspect(fn)["compiled"])
+                key.strict = True
+                with self.assertRaises(RuntimeError):
+                    if explicit and call_fn:
+                        call_fn(fn, 1)
+                    else:
+                        fn(1)
+
+    def test_math_dict_custom_key_rejected(self) -> None:
+        """Non-unicode keys in math.__dict__ fail closed in an isolated process."""
+        import subprocess
+        import sys
+        import textwrap
+
+        script = textwrap.dedent("""
+            import importlib, math, sys
+            v16 = importlib.import_module(sys.argv[1])
+            v16_debug = importlib.import_module("v16.debug")
+            v16.enable(warmup=1)
+            class Key:
+                def __init__(self, target):
+                    self.target = target
+                    self.strict = False
+                    self.eq_calls = 0
+                def __hash__(self):
+                    return hash(self.target)
+                def __eq__(self, other):
+                    self.eq_calls += 1
+                    if self.strict:
+                        raise RuntimeError("math key eq")
+                    return other == self.target
+            del math.__dict__["sin"]
+            key = Key("sin")
+            math.__dict__[key] = lambda x: 999.0
+            key.strict = True
+            key.eq_calls = 0
+            def f_msin(x):
+                return math.sin(x)
+            dr = v16_debug.dry_run(f_msin, (0.0,))
+            assert dr["ok"] is False, dr
+            assert "math mapping" in dr["error"].lower(), dr
+            assert key.eq_calls == 0, key.eq_calls
+            try:
+                f_msin(0.0)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("expected RuntimeError from custom math key")
+            # INTENTIONALLY_UNCOMPILABLE: non-unicode math.__dict__ cannot be snapshotted
+            assert v16.inspect(f_msin)["compiled"] is False
+        """)
+        completed = subprocess.run(
+            [sys.executable, "-c", script, _V16.__name__],
+            env={**os.environ, "V16": "0"},
+            check=True,
+            timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0)
+
     def test_non_ascii_global_mutation_invalidates(self) -> None:
         ns: dict[str, Any] = {"é": 2}
         exec("def add_non_ascii(x):\n    return x + é\n", ns)
