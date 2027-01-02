@@ -1,6 +1,6 @@
 # Agent-First Observability, Debug & Profiling Workbench
 
-> Synthesized from 4 independent zero-anchor reviews (`gpt-6.2-sol:high`, `gpt-6.3-astra:high`, `gemini-4-neon-xhigh`, `gemini-4-carbon-high`) + founder requirement: **Run heavy workloads ONCE, persist full lossless bundle, query offline with O(1) tokens and ZERO hot-path distortion.**
+> Founder requirement: **run heavy workloads once, persist the lossless bundle, and query offline with O(1) tokens and zero hot-path distortion.**
 
 ## 1. Audited Bugs & Blind Spots in Today's Stack
 
@@ -45,7 +45,7 @@
 - Expose `inst_bc_offsets`, real byte offsets + `ssa_id` from `disassemble()`, `CodegenStats` (`spill_slots`, reg/spill/reload/stack moves, `callee_saves`, `libm_calls`), `format_ir()`, and `eval_reference()`.
 - Add `V16_ONLY_SEQ` solo culprit confirmation (building on `S1`'s landed 1:1 `compile_fuel` <-> `V16_TRACE_COMPILES` install bijection); remove no-op `enable_crash_diagnostics` and dead C++ `_lldb.py` ABI.
 
-### C. Explicitly Rejected (4/4 Consensus)
+### C. Explicitly Rejected
 - Hot-path `rdtsc`/`clock_gettime` timers, always-on Rust flight-recorder ring buffers, per-instruction deopt stubs, hand-rolled DWARF `.debug_line` emitters, adding `serde`/`tracing` crates, in-repo HTML/TUI dashboards.
 
 ## 3. Concrete TODO Slices

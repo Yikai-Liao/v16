@@ -15,12 +15,12 @@
 1. **V8 Maglev `BytecodeAnalysis` + `LoopInfo` → Single-Pass Forward SSA** *(beats raw Braun et al., CC 2013 on structured bytecode)*:
    - Single backward sweep + `LoopInfo.assignments` bitset (dynamic `Vec<u64>` / `cranelift-bitset`, zero 64-local cap, checked `MAX_LIVENESS_BYTES` DoS budget) + reverse-CFG delta worklist for nested backedges.
    - Pin loop-invariant live locals (`!lp.is_assigned(i)`) at single-entry loop headers to avoid unnecessary loop block params.
-   - Red-team condition: strictly reject irreducible multi-entry loops (or switch to TPDE's Wei 2007 + Kohn 2018 loop-forest if irreducible bytecode ever matters).
+   - Constraint: strictly reject irreducible multi-entry loops (or switch to TPDE's Wei 2007 + Kohn 2018 loop-forest if irreducible bytecode ever matters).
 2. **Inline `Guard` Ops + `FrameState` Side-Exits** *(V8 Maglev `Check*` + ZJIT `hir.rs`/`state.rs`)*:
    - Represent guards as inline `MayDeopt` ops inside straight-line basic blocks; lower cold exit stubs out-of-line in codegen with compact PC-indexed `StackMap` / `FrameState` descriptors (`bc_offset`, live locals, stack slots) to reconstruct CPython frames mid-function.
-   - Note red-team attribution fix: `CompactInterpreterFrameState` is **V8 Maglev** (`maglev-ir.h`); **ZJIT** uses `FrameState` + side exits + `PatchPoint` (`zjit/src/{hir,state}.rs`, VMIL '26, `arXiv:2609.01502`).
+   - Attribution: `CompactInterpreterFrameState` is **V8 Maglev** (`maglev-ir.h`); **ZJIT** uses `FrameState` + side exits + `PatchPoint` (`zjit/src/{hir,state}.rs`, VMIL '26, `arXiv:2609.01502`).
 3. **PEP 659 Feedback Ingestion (3.15t-Safe `co_tlbc` Path)**:
-   - **Critical 3.15t red-team catch**: under `Py_GIL_DISABLED`, CPython 3.14–3.15 specializes **thread-local bytecode copies (`co_tlbc`, via `_PyCode_GetTLBCFast`)**, NOT shared `co_code_adaptive`! Reading `co_code_adaptive` misses thread-local specializations, and multi-word `CACHE` entries (`tp_version_tag` + offset) can tear under concurrent writes.
+   - **3.15t constraint**: under `Py_GIL_DISABLED`, CPython 3.14–3.15 specializes **thread-local bytecode copies (`co_tlbc`, via `_PyCode_GetTLBCFast`)**, NOT shared `co_code_adaptive`! Reading `co_code_adaptive` misses thread-local specializations, and multi-word `CACHE` entries (`tp_version_tag` + offset) can tear under concurrent writes.
    - **Design**: Inside `crates/v16-py/c_island/py315.c` only (keeping zero `pycore_*` leakage into Rust), read the calling thread's own `co_tlbc` atomically and treat every `CACHE` value strictly as a **guarded prior** (never an unchecked type assumption).
    - Do **not** copy CPython 3.15's Tier-2 trace-only copy-and-patch backend (stuck around 1.07–1.12× geomean and frozen/removed from trunk in 2026); keep V16's whole-method SSA CFG + ZJIT-style `hir_type` lattice.
 
