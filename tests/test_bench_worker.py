@@ -501,6 +501,8 @@ class TestBenchWorker(unittest.TestCase):
                         def __init__(self, *a: object, **kw: object) -> None:
                             super().__init__(*a, **kw)
                             last_thread[0] = self
+                            state["attempt_hit"] = False
+                            state["alive_at_en"] = False
 
                     def spy_reg(tid: int, ev: int, cb: object) -> None:
                         if cb is None:
@@ -508,7 +510,11 @@ class TestBenchWorker(unittest.TestCase):
                             return
 
                         def wrapped(code: object, line: int) -> object:
-                            state["attempt_hit"] = True
+                            if (
+                                code is fn.__code__
+                                and audit_conformance.threading.current_thread() is last_thread[0]
+                            ):
+                                state["attempt_hit"] = True
                             return cb(code, line)  # type: ignore[operator]
 
                         real_reg(tid, ev, wrapped)
@@ -516,7 +522,6 @@ class TestBenchWorker(unittest.TestCase):
                     def spy_set(tid: int, ev: int) -> None:
                         if ev != 0:
                             state["attempts"] += 1
-                            state["attempt_hit"] = False
                             t = last_thread[0]
                             state["alive_at_en"] = bool(t is not None and t.is_alive())  # type: ignore[attr-defined]
                         elif state["attempt_hit"] or state["alive_at_en"] or state["attempts"] >= 4:
@@ -547,7 +552,9 @@ class TestBenchWorker(unittest.TestCase):
                     bad_after = snap(3, 1, 0, 1)
                     bad_after.pop(drop_key)
                     with self.subTest(loop=label, missing_key=drop_key):
-                        with self.assertRaisesRegex(AssertionError, f"missing counter key '{drop_key}'"):
+                        with self.assertRaisesRegex(
+                            AssertionError, rf"{label}\.after: missing counter key '{drop_key}'"
+                        ):
                             run_with_retry_inspect(snap(3, 0, 0, 0), [bad_after])
                 # Swallowed _StopSpin returning normally must fail deterministically even with >=64 LINE hits.
                 saved_cb: list[object] = [None]
@@ -651,6 +658,7 @@ class TestBenchWorker(unittest.TestCase):
             *,
             run_n: int = 80_000_000,
             out_seen: list[int] | None = None,
+            controller_line_on_1: bool = False,
         ) -> list[int]:
             # Each entry: (alive_at_enable, outcome) with outcome in {"miss", "hit", "hang"}.
             real_fn = make_probe_fn(label)
@@ -680,6 +688,9 @@ class TestBenchWorker(unittest.TestCase):
 
             driver = _Driver()
 
+            in_worker = [False]
+            real_get_ident = audit_conformance.threading.get_ident
+
             class _FakeThread:
                 def __init__(self, target: object, daemon: bool = True) -> None:
                     self._target = target
@@ -687,14 +698,21 @@ class TestBenchWorker(unittest.TestCase):
                     idx[0] += 1
                     self._joined = False
 
+                def _run_as_worker(self) -> None:
+                    in_worker[0] = True
+                    try:
+                        self._target()  # type: ignore[operator]
+                    finally:
+                        in_worker[0] = False
+
                 def start(self) -> None:
                     if self._entry[1] == "miss":
-                        self._target()  # type: ignore[operator]
+                        self._run_as_worker()
 
                 def join(self, timeout: float | None = None) -> None:
                     self._joined = True
                     if self._entry[1] == "hit":
-                        self._target()  # type: ignore[operator]
+                        self._run_as_worker()
 
                 def is_alive(self) -> bool:
                     return self._entry[0] if not self._joined else (self._entry[1] == "hang")
@@ -709,9 +727,15 @@ class TestBenchWorker(unittest.TestCase):
             def capture_cb(_tid: int, _ev: int, cb: object) -> None:
                 saved_cb[0] = cb
 
+            def fake_get_ident() -> int:
+                return 1111 if in_worker[0] else 2222 if controller_line_on_1 else real_get_ident()
+
             def noop_events(tid: int, events: int) -> None:
                 if events == 0:
                     real_set_events(tid, 0)
+                elif controller_line_on_1 and idx[0] == 1 and saved_cb[0] is not None:
+                    # Fire a stray controller-thread LINE event on attempt 1; must not count as worker hit.
+                    saved_cb[0](real_fn.__code__, 1)  # type: ignore[operator]
 
             with (
                 mock.patch.object(v16, "inspect", side_effect=inspect_seq),
@@ -719,6 +743,7 @@ class TestBenchWorker(unittest.TestCase):
                 mock.patch.object(audit_conformance, "verify_hot_loop_zero_c_calls", return_value=None),
                 mock.patch.object(audit_conformance.threading, "Thread", _FakeThread),
                 mock.patch.object(audit_conformance.threading, "Event", _FakeStarted),
+                mock.patch.object(audit_conformance.threading, "get_ident", side_effect=fake_get_ident),
                 mock.patch.object(audit_conformance.time, "sleep", return_value=None),
                 mock.patch.object(sys.monitoring, "register_callback", side_effect=capture_cb),
                 mock.patch.object(sys.monitoring, "set_events", side_effect=noop_events),
@@ -755,6 +780,22 @@ class TestBenchWorker(unittest.TestCase):
                     ],
                 )
                 self.assertEqual(seen, [80_000_000, 160_000_000, 32, 32], f"{label}: seen={seen!r}")
+            # 2b. Stray controller-thread LINE event on attempt 1 early exit must not suppress retry.
+            with self.subTest(loop=label, case="early_retry_ctrl_line"):
+                seen_ctrl = run_case(
+                    label,
+                    [(False, "miss"), (True, "hit")],
+                    [
+                        snap(3, 0, 0, 0),
+                        snap(3, 0, 0, 0),
+                        snap(4, 0, 0, 5),
+                        snap(4, 1, 0, 6),
+                        snap(4, 1, 0, 6),
+                        snap(5, 1, 0, 6),
+                    ],
+                    controller_line_on_1=True,
+                )
+                self.assertEqual(seen_ctrl, [80_000_000, 160_000_000, 32, 32], f"{label}: seen_ctrl={seen_ctrl!r}")
             # 3. Early exit followed by bad final accounting still fails on the exact delta error.
             with self.subTest(loop=label, case="early_retry_bad_delta"):
                 with self.assertRaisesRegex(AssertionError, r"stock_fallbacks delta=0.*cutpoint_hits delta=1"):
