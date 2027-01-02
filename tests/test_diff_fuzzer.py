@@ -2314,8 +2314,8 @@ class DiffFuzzerTests(unittest.TestCase):
 
             return f
 
-        # 1. Split/merge of mutable wrappers (list, bytearray, non-empty tuple) fails on return & exc.
-        for kind in ("list", "bytearray", "tuple"):
+        # 1. Split/merge of ownership-bearing wrappers fails on return & exc.
+        for kind in ("list", "bytearray", "tuple", "frozenset"):
             for mode in ("ret", "exc"):
                 for case in ("split", "merge"):
                     calls = [0]
@@ -2330,6 +2330,9 @@ class DiffFuzzerTests(unittest.TestCase):
                         elif _kind == "bytearray":
                             box = bytearray(b"xy")
                             other = box.copy()
+                        elif _kind == "frozenset":
+                            box = frozenset([a])
+                            other = frozenset([a])
                         else:
                             box = (a,)
                             other = (a,)
@@ -2342,8 +2345,9 @@ class DiffFuzzerTests(unittest.TestCase):
                         return pair
 
                     with self.subTest(wrapper_kind=kind, wrapper_mode=mode, case=case):
+                        arg = int("10" * 30) + 7 if kind == "frozenset" else [1]
                         with self.assertRaisesRegex(AssertionError, r"Differential mismatch"):
-                            pkg_v16.verify(wrapper_fn, ([1],), runs=3)
+                            pkg_v16.verify(wrapper_fn, (arg,), runs=3)
 
         # Matching shared, separate, and cyclic wrappers pass.
         def shared_ret(a: Any) -> Any:
@@ -2365,9 +2369,20 @@ class DiffFuzzerTests(unittest.TestCase):
         def separate_ba(_a: Any) -> Any:
             return (bytearray(b"xy"), bytearray(b"xy"))
 
+        def shared_fs(a: Any) -> Any:
+            fs = frozenset([a])
+            return (fs, fs)
+
+        def separate_fs(a: Any) -> Any:
+            return (frozenset([a]), frozenset([a]))
+
         for ok_fn in (shared_ret, separate_ret, cyclic_ret, shared_ba, separate_ba):
             rep = pkg_v16.verify(ok_fn, ([1],), runs=3)
             self.assertTrue(rep["ok"], f"{ok_fn.__name__} failed: {rep!r}")
+        heap_int = int("10" * 30) + 7
+        for ok_fs in (shared_fs, separate_fs):
+            rep = pkg_v16.verify(ok_fs, (heap_int,), runs=3)
+            self.assertTrue(rep["ok"], f"{ok_fs.__name__} failed: {rep!r}")
 
         # 2. KeyboardInterrupt propagates immediately from stock (call 1) or checked (call 2) call.
         for raise_at in (1, 2):
@@ -2451,22 +2466,77 @@ class DiffFuzzerTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, r"missing=\[63<int>\].*extra=\[64<int>\]"):
                 pkg_v16.verify(make_seq([s64_a, s64_b]), (0,), runs=3)
 
-        # 3. Exact float/None/complex set/frozenset equality is expected-linear; signed zero & NaN enforced.
+        # 3. Exact float/None/complex set/frozenset equality (including mixed w/ tuple) is linear.
         for cls in (set, frozenset):
-            f_a = cls(float(i) for i in range(20000)) | cls([None, complex(1.0, 0.0)])
-            f_b = cls(float(i) for i in range(20000)) | cls([None, complex(1.0, 0.0)])
+            f_a = cls(float(i) for i in range(20000)) | cls([None, complex(1.0, 2.0)])
+            f_b = cls(float(i) for i in range(20000)) | cls([None, complex(1.0, 2.0)])
+            self.assertIn(complex(1.0, 2.0), f_a, f"{cls.__name__} dropped complex member")
+            self.assertTrue(
+                any(type(x) is complex for x in f_a),
+                f"{cls.__name__} deduplicated complex into float",
+            )
             t0 = time.perf_counter()
             self.assertTrue(oracle_mod.values_equal(f_a, f_b), f"equal {cls.__name__} mixed scalar set rejected")
             self.assertLess(time.perf_counter() - t0, 1.0, f"mixed scalar {cls.__name__} regressed to quadratic")
+            c_a = cls(complex(float(i), 1.0) for i in range(10000))
+            c_b = cls(complex(float(i), 1.0) for i in range(10000))
+            t_c = time.perf_counter()
+            self.assertTrue(oracle_mod.values_equal(c_a, c_b), f"equal {cls.__name__} complex set rejected")
+            self.assertLess(time.perf_counter() - t_c, 1.0, f"complex {cls.__name__} regressed to quadratic")
+            mixed_a = cls(float(i) for i in range(20000)) | cls([(1,)])
+            mixed_b = cls(float(i) for i in range(20000)) | cls([(1,)])
+            mixed_bad_tup = cls(float(i) for i in range(20000)) | cls([(2,)])
+            mixed_bad_zero = cls(float(i) for i in range(1, 20000)) | cls([-0.0, (1,)])
+            t_m = time.perf_counter()
+            self.assertTrue(oracle_mod.values_equal(mixed_a, mixed_b), f"mixed {cls.__name__} w/ tuple rejected")
+            self.assertLess(time.perf_counter() - t_m, 1.0, f"mixed {cls.__name__} w/ tuple regressed to quadratic")
+            self.assertFalse(oracle_mod.values_equal(mixed_a, mixed_bad_tup), f"mixed {cls.__name__} ignored tuple change")
+            self.assertFalse(oracle_mod.values_equal(mixed_a, mixed_bad_zero), f"mixed {cls.__name__} ignored -0.0")
             self.assertFalse(oracle_mod.values_equal(cls([0.0]), cls([-0.0])), f"{cls.__name__} conflated -0.0/0.0")
             self.assertFalse(
                 oracle_mod.values_equal(cls([complex(1.0, 0.0)]), cls([complex(1.0, -0.0)])),
                 f"{cls.__name__} conflated complex -0.0/+0.0",
             )
-            self.assertFalse(oracle_mod.values_equal(f_a, (f_b - {None}) | {0}), f"{cls.__name__} ignored None->0")
+            self.assertFalse(
+                oracle_mod.values_equal(cls([None, 1]), cls([0, 1])),
+                f"{cls.__name__} conflated None/0",
+            )
+            self.assertFalse(
+                oracle_mod.values_equal(cls([None]), cls([0])),
+                f"{cls.__name__} conflated singleton None/0",
+            )
             n1, n2, n3, n4 = float("nan"), float("nan"), float("nan"), float("nan")
             self.assertTrue(oracle_mod.values_equal(cls([n1, n2]), cls([n3, n4])), f"{cls.__name__} matching NaNs failed")
             self.assertFalse(oracle_mod.values_equal(cls([n1]), cls([n3, n4])), f"{cls.__name__} NaN multiplicity ignored")
+
+        # 3b. Formatting a set mismatch must not invoke unrelated cross-key __eq__.
+        cross_eq_calls: list[tuple[str, str]] = []
+
+        class _StrictKey:
+            def __init__(self, name: str, h: int) -> None:
+                self.name = name
+                self._h = h
+
+            def __hash__(self) -> int:
+                return self._h
+
+            def __eq__(self, other: object) -> bool:
+                if self is other:
+                    return True
+                if isinstance(other, _StrictKey):
+                    cross_eq_calls.append((self.name, other.name))
+                    raise ValueError(f"unexpected cross-key eq: {self.name} vs {other.name}")
+                return False
+
+            def __repr__(self) -> str:
+                return f"Key({self.name})"
+
+        ka, kb = _StrictKey("a", 1), _StrictKey("b", 0)
+        for cls in (set, frozenset):
+            cross_eq_calls.clear()
+            with self.assertRaisesRegex(AssertionError, r"missing=\[2<int>\].*extra=\[Key\(b\)<_StrictKey>\]"):
+                pkg_v16.verify(make_seq([cls([ka, 2]), cls([kb, ka])]), (0,), runs=3)
+            self.assertEqual(cross_eq_calls, [], f"{cls.__name__} invoked cross-key __eq__: {cross_eq_calls!r}")
 
         # 4. Colliding set candidate rollback (immutable & mutable) and same-object reversed order.
         ta, tb = (-1,), (-2,)
@@ -2490,31 +2560,70 @@ class DiffFuzzerTests(unittest.TestCase):
             oracle_mod.values_equal(({mx1, mx2}, mx1), ({my1, my2}, my2)),
             "colliding mutable set rollback failed to recover matching correspondence",
         )
+        for sy_m in ({my1, my2}, {my2, my1}):
+            self.assertFalse(
+                oracle_mod.values_equal(({mx1, mx2}, mx1), (sy_m, my1)),
+                "colliding mutable set accepted previously rejected pair",
+            )
         self.assertFalse(
             oracle_mod.values_equal({mx1, mx2}, {_ColList([1]), _ColList([3])}),
             "colliding mutable set accepted changed member",
         )
         bx, by, bz = _ColList([1]), _ColList([1]), _ColList([1])
+        a1, a2, b1, b2 = _ColList([1]), _ColList([1]), _ColList([1]), _ColList([1])
         for cls in (set, frozenset):
             self.assertTrue(
                 oracle_mod.values_equal((cls([bx, by]), bx), (cls([by, bx]), bx)),
                 f"reversed identical {cls.__name__} rejected same shared reference",
+            )
+            self.assertTrue(
+                oracle_mod.values_equal((cls([bx, by]), bx), (cls([by, bx]), by)),
+                f"reversed identical {cls.__name__} rejected isomorphic swapped reference",
+            )
+            self.assertTrue(
+                oracle_mod.values_equal((cls([a1, a2]), a1), (cls([b2, b1]), b1)),
+                f"ambiguous fresh {cls.__name__} failed whole-observation consistency",
             )
             self.assertFalse(
                 oracle_mod.values_equal((cls([bx, by]), bx), (cls([by, bx]), bz)),
                 f"reversed {cls.__name__} accepted unrelated third box",
             )
 
-        # 5. Distinct cyclic containers and lazy `import v16` without `_oracle`.
+        # 5. Distinct cyclic containers (list, dict, self-set) and lazy `import v16` without `_oracle`.
         def make_cyc(val: int) -> list[object]:
             xs: list[object] = []
             xs.append(xs)
             xs.append(val)
             return xs
 
+        def make_cyc_dict(val: int) -> dict[str, object]:
+            d: dict[str, object] = {}
+            d["self"] = d
+            d["k"] = val
+            return d
+
+        class _SelfSet(set):
+            def __hash__(self) -> int:
+                return 0
+
+        ss_a = _SelfSet()
+        ss_a.add(ss_a)
+        ss_b = _SelfSet()
+        ss_b.add(ss_b)
+        ss_b.add(1)
+        ss_c = _SelfSet()
+        ss_c.add(ss_c)
+        ss_c.add(2)
+
         self.assertTrue(pkg_v16.verify(lambda: make_cyc(1), (), runs=3)["ok"])
         with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
             pkg_v16.verify(make_seq([make_cyc(1), make_cyc(2)]), (0,), runs=3)
+        self.assertTrue(pkg_v16.verify(lambda: make_cyc_dict(1), (), runs=3)["ok"])
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_seq([make_cyc_dict(1), make_cyc_dict(2)]), (0,), runs=3)
+        self.assertTrue(pkg_v16.verify(lambda: ss_a, (), runs=3)["ok"])
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            pkg_v16.verify(make_seq([ss_b, ss_c]), (0,), runs=3)
         lazy_chk = subprocess.run(
             [sys.executable, "-c", "import sys, v16; assert 'v16._oracle' not in sys.modules, list(sys.modules)"],
             capture_output=True,
