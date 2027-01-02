@@ -1045,6 +1045,60 @@ class TestContractHonesty(unittest.TestCase):
             assert_native_witness(self, info, min_calls=len(args_list), label=fn.__name__)
             self.assertEqual(info["op_names"].count("SafepointPoll"), exp_sp, info["op_names"])
 
+    def test_leaf_profile_and_trace_observed(self) -> None:
+        """Per-thread setprofile/settrace must observe compiled narrow and wide leaf functions."""
+        import sys
+
+        def leaf(a: int, b: int) -> int:
+            return a + b * 2
+
+        def leaf_wide(
+            a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int
+        ) -> int:
+            return a + b + c + d + e + f + g + h + i
+
+        cases = (
+            (leaf, (3, 4), 11),
+            (leaf_wide, (1, 2, 3, 4, 5, 6, 7, 8, 9), 45),
+        )
+        for fn, args, want in cases:
+            for _ in range(4):
+                self.assertEqual(fn(*args), want)
+            assert_native_witness(self, _V16.inspect(fn), min_calls=4, label=fn.__name__)
+
+        for installer, setter_name in (
+            (sys.setprofile, "setprofile"),
+            (sys.settrace, "settrace"),
+        ):
+            for fn, args, want in cases:
+                events: list[str] = []
+                code = fn.__code__
+
+                def hook(frame: Any, event: str, _arg: Any, _c: Any = code, _ev: list[str] = events) -> Any:
+                    if frame.f_code is _c:
+                        _ev.append(event)
+                    return hook if setter_name == "settrace" else None
+
+                before = _V16.inspect(fn)
+                installer(hook)
+                try:
+                    self.assertEqual(fn(*args), want)
+                finally:
+                    installer(None)
+                after_obs = _V16.inspect(fn)
+                self.assertIn("call", events, f"{setter_name}/{fn.__name__}: {events}")
+                self.assertIn("return", events, f"{setter_name}/{fn.__name__}: {events}")
+                assert_counter_deltas(
+                    self, before, after_obs, native_ok_returns=0, stock_fallbacks=1, deopt_exits=0,
+                    label=f"{setter_name}/{fn.__name__}/obs",
+                )
+                for _ in range(4):
+                    self.assertEqual(fn(*args), want)
+                assert_counter_deltas(
+                    self, after_obs, _V16.inspect(fn), native_ok_returns=4, stock_fallbacks=0, deopt_exits=0,
+                    label=f"{setter_name}/{fn.__name__}/post",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

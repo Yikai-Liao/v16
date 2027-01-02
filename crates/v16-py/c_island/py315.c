@@ -406,9 +406,15 @@ static inline size_t hot_slot_idx(uintptr_t key, uint64_t sig, uint8_t arity) {
 static inline PyObject *box_hot_scalar(uint64_t bits, uint8_t tag) {
     if (tag == V16_SCALAR_I64) {
         int64_t iv = (int64_t)bits;
-        return (g_small_ints != NULL && _PY_IS_SMALL_INT(iv))
-            ? (PyObject *)&g_small_ints[iv]
-            : PyLong_FromLongLong((long long)iv);
+        if (g_small_ints != NULL && _PY_IS_SMALL_INT(iv)) {
+            PyObject *obj = (PyObject *)&g_small_ints[iv];
+#ifdef Py_REF_DEBUG
+            return Py_NewRef(obj);
+#else
+            return obj;
+#endif
+        }
+        return PyLong_FromLongLong((long long)iv);
     }
     if (tag == V16_SCALAR_F64) {
         double dv;
@@ -472,40 +478,43 @@ static PyObject *vectorcall_trampoline(
 ) {
 #ifndef Py_GIL_DISABLED
     const size_t nargs = PyVectorcall_NARGS(nargsf);
-    if (kwnames == NULL && nargs <= 8u && !has_interp_observer(g_main_interp)) {
-        uint64_t raw[8];
-        uint64_t out_bits[8];
-        uint64_t sig = 0u;
-        if (enter_unbox(func, args, nargs, raw, &sig, 8u, 0) == V16_ENTER_OK) {
-            const uintptr_t key = (uintptr_t)func;
-            const V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig, (uint8_t)nargs)];
-            if (slot->epoch == g_hot_epoch && slot->func_key == key && slot->arity == (uint8_t)nargs && slot->sig_bits == sig) {
-                const uintptr_t *eb_ptr = NULL;
-                uint64_t clean_val = 0u;
-                if (!slot->has_safepoint || v16_eval_breaker_snapshot(&eb_ptr, &clean_val)) {
-                    const V16JitRuntime rt = {eb_ptr, (uintptr_t)clean_val, g_libm_table};
-                    const int32_t st = slot->entry(raw, &rt, out_bits);
-                    if (st != 0)
-                        return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
-                            func, args, nargsf, kwnames, st
+    PyThreadState *ts = current_tstate();
+    if (kwnames == NULL && ts != NULL && ts->interp == g_main_interp && !has_thread_observer(ts)) {
+        if (nargs <= 8u) {
+            uint64_t raw[8];
+            uint64_t out_bits[8];
+            uint64_t sig = 0u;
+            if (enter_unbox(func, args, nargs, raw, &sig, 8u, 0) == V16_ENTER_OK) {
+                const uintptr_t key = (uintptr_t)func;
+                const V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig, (uint8_t)nargs)];
+                if (slot->epoch == g_hot_epoch && slot->func_key == key &&
+                    slot->arity == (uint8_t)nargs && slot->sig_bits == sig) {
+                    const uintptr_t *eb_ptr = NULL;
+                    uint64_t clean_val = 0u;
+                    if (!slot->has_safepoint || v16_eval_breaker_snapshot(&eb_ptr, &clean_val)) {
+                        const V16JitRuntime rt = {eb_ptr, (uintptr_t)clean_val, g_libm_table};
+                        const int32_t st = slot->entry(raw, &rt, out_bits);
+                        if (st != 0)
+                            return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
+                                func, args, nargsf, kwnames, st
+                            );
+                        /* GIL-serialized single writer (#ifndef Py_GIL_DISABLED): relaxed atomic R/W
+                         * avoids C11/Rust data-race UB with AtomicU64 readers without hot LOCK XADD. */
+                        atomic_store_explicit(
+                            &slot->counters[0],
+                            atomic_load_explicit(&slot->counters[0], memory_order_relaxed) + 1u,
+                            memory_order_relaxed
                         );
-                    /* GIL-serialized single writer (#ifndef Py_GIL_DISABLED): relaxed atomic R/W
-                     * avoids C11/Rust data-race UB with AtomicU64 readers without hot LOCK XADD. */
-                    atomic_store_explicit(
-                        &slot->counters[0],
-                        atomic_load_explicit(&slot->counters[0], memory_order_relaxed) + 1u,
-                        memory_order_relaxed
-                    );
-                    if (slot->ret_arity == 1u)
-                        return box_hot_scalar(out_bits[0], (uint8_t)(slot->ret_tags & 3u));
-                    return box_hot_tuple(out_bits, slot->ret_tags, slot->ret_arity);
+                        if (slot->ret_arity == 1u)
+                            return box_hot_scalar(out_bits[0], (uint8_t)(slot->ret_tags & 3u));
+                        return box_hot_tuple(out_bits, slot->ret_tags, slot->ret_arity);
+                    }
                 }
             }
+        } else if (nargs <= 32u) {
+            return trampoline_wide(func, args, nargsf, nargs);
         }
     }
-    if (kwnames == NULL && nargs > 8u && nargs <= 32u &&
-        !has_interp_observer(g_main_interp))
-        return trampoline_wide(func, args, nargsf, nargs);
 #endif
     return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(func, args, nargsf, kwnames, 0);
 }
@@ -646,12 +655,7 @@ vectorcallfunc v16_fn_stock_vectorcall(void) { return PyFunction_Type.tp_vectorc
 
 void v16_fn_set_vectorcall(PyObject *fn, vectorcallfunc vc) {
     if (fn == NULL || !PyFunction_Check(fn)) return;
-    PyFunctionObject *fo = (PyFunctionObject *)fn;
-#ifdef Py_GIL_DISABLED
-    _Py_atomic_store_ptr_release((void *)&fo->vectorcall, (void *)vc);
-#else
-    PyFunction_SetVectorcall(fo, vc);
-#endif
+    PyFunction_SetVectorcall((PyFunctionObject *)fn, vc);
 }
 
 int v16_fn_snapshot(PyObject *fn, V16FnInfo *out) {
