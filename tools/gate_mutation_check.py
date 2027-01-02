@@ -755,6 +755,18 @@ def _check_static_mutations(tmp: Path) -> int:
             raise AssertionError(f"MISS [{name}]: expected {expected!r} in errs={errs!r} (rc={rc})")
         print(f"PASS [{name}] -> caught by {expected}")
         passed += 1
+    # Pointer naming both schema fields without policy obligations must pass check_markdown (LWBIt).
+    d_ptr = tmp / "static_docs_council_pointer_ok"
+    ptr_files = dict(CLEAN_FILES)
+    ptr_files["docs/todo/README.md"] = (
+        "See [Iron Laws](../../AGENTS.md#iron-laws) for `sloc_council` and `module_caps`.\n"
+    )
+    _write_tree(d_ptr, ptr_files)
+    rc_ptr, rep_ptr = _run_guard_root(d_ptr)
+    if rc_ptr != 0 or rep_ptr.get("errors"):
+        raise AssertionError(f"FALSE POSITIVE [docs-council-pointer-ok]: rc={rc_ptr} rep={rep_ptr}")
+    print("PASS [docs-council-pointer-ok] -> pointer mentioning sloc_council & module_caps allowed")
+    passed += 1
     return passed
 
 
@@ -2107,7 +2119,7 @@ def _check_sloc_council_diagnostics() -> int:
             accepted = True
         _assert_detector_rejects(
             f"sloc-council-diag/{name}/{approval}",
-            f"input={edits.get('bench/ratchet.json')!r} rc={rc} report={report!r}",
+            f"input={(edits.get('bench/ratchet.json') if 'bench/ratchet.json' in edits else edits)!r} rc={rc} report={report!r}",
             accepted,
             expected_desc=f"AssertionError for veto={veto!r}",
             got_desc="accepted",
@@ -2641,7 +2653,12 @@ def _check_sloc_council(tmp: Path) -> int:
         print(f"PASS [{p1a_name}] -> {want_err}")
         passed += 1
 
-    # Nested stdlib_*.rs inside a subdir must be owned by its crate (v16-ir), not stdlib_math (LV5Ba).
+    # Nested stdlib_*.rs inside a subdir must be owned by its crate (v16-ir), not stdlib_math (LV5Ba/LWBI3).
+    b_ns_proc = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT), "--git-dir", str(repo), "--measure-git-sloc", "--head", base],
+        capture_output=True, text=True, check=False,
+    )
+    b_ns_mods = json.loads(b_ns_proc.stdout) if b_ns_proc.returncode == 0 else {}
     _git(repo, "checkout", "-q", "-B", "nested-stdlib-name", base)
     _write_tree(repo, {"crates/v16-ir/src/sub/stdlib_ops.rs": "pub fn s1() -> u32 { 1 }\npub fn s2() -> u32 { 2 }\n"})
     _git(repo, "add", "-A")
@@ -2652,9 +2669,12 @@ def _check_sloc_council(tmp: Path) -> int:
         capture_output=True, text=True, check=False,
     )
     ns_mods = json.loads(ns_proc.stdout) if ns_proc.returncode == 0 else {}
-    if ns_proc.returncode != 0 or ns_mods.get("stdlib_math") != 0 or ns_mods.get("v16-ir", 0) < 2:
-        raise AssertionError(f"MISS [nested-stdlib-name]: rc={ns_proc.returncode} out={ns_proc.stdout!r}")
-    print("PASS [nested-stdlib-name] -> attributed to v16-ir, not stdlib_math")
+    want_ir = b_ns_mods.get("v16-ir", -1) + 2
+    if b_ns_proc.returncode != 0 or ns_proc.returncode != 0 or ns_mods.get("stdlib_math") != 0 or ns_mods.get("v16-ir") != want_ir:
+        raise AssertionError(
+            f"MISS [nested-stdlib-name]: base={b_ns_mods} got={ns_mods} want_ir={want_ir}"
+        )
+    print(f"PASS [nested-stdlib-name] -> v16-ir={want_ir} (+2), stdlib_math=0")
     passed += 1
 
     # LV5BU: divergent 340 + 8 (PR) + 5 (main) = 353 > 350 must require Stage-2 outcome approval.
@@ -2828,6 +2848,26 @@ def _check_sloc_council(tmp: Path) -> int:
         }
         st.update(st_over)
         return ratchet({"sloc_council": None, "settlement": st}, caps_delta={"v16-py/rust": cap_val})
+
+    # LWBIl: unused Grant on below-cap headroom-ordinary settles cleanly; over-cap+IR-growth fails settlement.
+    _git(repo, "checkout", "-q", "-B", "settle-hr-ord", hr_ord)
+    _write_tree(repo, settle_doc(350, 345, hr_ord))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: settle unused Grant on headroom-ordinary")
+    sh_ord_head = _git(repo, "rev-parse", "HEAD")
+    rc_sho, rep_sho = _run_guard_diff(repo, hr_ord, sh_ord_head, approval="approved")
+    if rc_sho != 0 or not rep_sho.get("ok"):
+        raise AssertionError(f"FALSE POSITIVE [settle-headroom-ordinary-ok]: rc={rc_sho} rep={rep_sho}")
+    _git(repo, "checkout", "-q", "-B", "settle-hr-bad", hr_bad)
+    _write_tree(repo, settle_doc(410, 410, hr_bad))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: settle over-cap consumer that grew IR")
+    sh_bad_head = _git(repo, "rev-parse", "HEAD")
+    rc_shb, rep_shb = _run_guard_diff(repo, hr_bad, sh_bad_head, approval="approved")
+    if rc_shb == 0 or not any("grew ungranted module v16-ir" in str(x) for x in rep_shb.get("violations", [])):
+        raise AssertionError(f"MISS [settle-headroom-overcap-rejected]: rc={rc_shb} rep={rep_shb}")
+    print("PASS [settle-headroom-unused-and-overcap] -> below-cap settles, over-cap+IR-growth blocked")
+    passed += 1
 
     # Ancestral ordering tests for min(actual_sloc, mb_sloc) (LV5Bp).
     _git(repo, "checkout", "-q", "-B", "consumer-410-then-340", consumer_410)

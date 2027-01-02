@@ -929,7 +929,8 @@ def _validate_grant_settlement(
         )
         if p_chk.returncode == 0 and p_chk.stdout.strip():
             par_measured, par_errs = _measure_module_sloc_from_git(git_dir, p_chk.stdout.strip())
-            if not par_errs:
+            over_perm_at_merge = any(measured[m] > oj_caps[m] for m in ALL_MODULES)
+            if not par_errs and over_perm_at_merge:
                 for mod in ALL_MODULES:
                     if mod not in changes and measured[mod] > par_measured[mod]:
                         return (
@@ -1271,11 +1272,11 @@ def check_markdown(root: str, files: list[str], cache: dict[str, str]) -> list[s
                 "sloc_council" in low
                 and any(
                     t in low
-                    for t in ("reviewers", "verdict", "pure-governance", "distinct", "expected_outcomes", "module_caps")
+                    for t in ("reviewers", "verdict", "pure-governance", "distinct", "expected_outcomes")
                 )
             ) or (
                 "trusted-bench-governance" in low
-                and any(t in low for t in ("max_core_sloc", "max_stdlib_sloc", "ceiling", "sloc_council", "module_caps"))
+                and any(t in low for t in ("max_core_sloc", "max_stdlib_sloc", "ceiling", "sloc_council"))
             )
             if has_dup_council:
                 errs.append(f"markdown {rel}: duplicates SLOC council policy (link AGENTS.md#iron-laws instead)")

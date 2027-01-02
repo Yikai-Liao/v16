@@ -55,6 +55,7 @@ class LandResult:
     base_sha: str
     head_sha: str
     pushed: bool
+    pending_audit: bool = False
 
 
 def _is_system_tmp(path_str: str) -> bool:
@@ -153,6 +154,12 @@ def _check_base_authority_diff(
     clean_env.pop("PYTHONSTARTUP", None)
     clean_env["TMPDIR"] = str(scratch)
     approval = "approved" if allow_trusted_governance else "unapproved"
+    stage2_requested = pr_number is not None or council_outcome_head is not None
+    supports_stage2 = b"--council-outcome" in guard_bytes
+    if stage2_requested and not supports_stage2:
+        raise LandQueueError(
+            f"[base-guard-too-old] base {base_sha[:12]}:tools/repo_guard.py lacks --council-outcome for Stage-2 check"
+        )
     outcome_ok = bool(council_outcome_head) and head_sha == council_outcome_head
     outcome_arg = "approved" if outcome_ok else "unapproved"
     with tempfile.TemporaryDirectory(prefix="v16_base_guard_", dir=str(scratch)) as tmp_dir:
@@ -161,10 +168,12 @@ def _check_base_authority_diff(
         cmd = [
             sys.executable, "-I", str(guard_file), "--git-dir", str(wt), "--check-diff",
             "--base", base_sha, "--head", head_sha, "--trusted-governance", approval,
-            "--council-outcome", outcome_arg, "--json",
         ]
+        if supports_stage2:
+            cmd.extend(["--council-outcome", outcome_arg])
         if pr_number is not None:
             cmd.extend(["--pr-number", str(pr_number)])
+        cmd.append("--json")
         proc = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, check=False)
     if proc.returncode not in (0, 1) or not proc.stdout.strip():
         raise LandQueueError(f"check BASE repo_guard version (rc={proc.returncode}): {proc.stderr.strip()}")
@@ -235,6 +244,8 @@ def land_one_worktree(
 ) -> LandResult:
     """Rebase, governance-check, and verify a single candidate worktree (batch_size = 1)."""
     wt = wt.resolve()
+    if push_pr and push_for_audit:
+        raise LandQueueError("[conflicting-push-flags] --push-pr and --push-for-audit are mutually exclusive")
     if push_pr and is_custom_or_skipped_gate:
         raise LandQueueError("[unsafe-publish-flags] --push-pr forbids --skip-bench, --skip-wheel, or --gate-cmd")
     if _common_git_dir(wt) != lock_token.common_git_dir:
@@ -257,10 +268,11 @@ def land_one_worktree(
     lease_key = f"{remote}:{branch}"
     expected_remote_tip = ""
     remote_authorized = False
-    if push_pr or fetch:
+    any_push = push_pr or push_for_audit
+    if any_push or fetch:
         ls_rem = _git_run(wt, "ls-remote", "--heads", remote, f"refs/heads/{branch}", env=git_env)
         if ls_rem.returncode != 0:
-            if push_pr:
+            if any_push:
                 raise LandQueueError(f"git ls-remote failed for {remote}/{branch}: {ls_rem.stderr.strip()}")
         else:
             rem_tips = [ln.split()[0] for ln in ls_rem.stdout.splitlines() if ln.strip()]
@@ -277,10 +289,11 @@ def land_one_worktree(
                     and _git_run(wt, "merge-base", "--is-ancestor", saved["rebased_sha"], orig_sha, env=git_env).returncode == 0
                 ):
                     remote_authorized = True
-            if push_pr and not remote_authorized:
+            if any_push and not remote_authorized:
+                flag_name = "--push-pr" if push_pr else "--push-for-audit"
                 raise LandQueueError(
                     f"[remote-branch-ahead] {remote}/{branch} ({expected_remote_tip[:12]}) is not an ancestor of "
-                    f"local HEAD ({orig_sha[:12]}); integrate remote commits before --push-pr"
+                    f"local HEAD ({orig_sha[:12]}); integrate remote commits before {flag_name}"
                 )
     tracking_ref = f"refs/remotes/{remote}/{base_branch}"
     if fetch:
@@ -335,7 +348,9 @@ def land_one_worktree(
         run_env["TMPDIR"] = str(scratch_dir)
         _git_capture(wt, "push", lease_arg, remote, f"{rebased_sha}:refs/heads/{branch}", env=git_env)
         _save_lease(lock_token.common_git_dir, lease_key, None)
-        return LandResult(worktree=str(wt), branch=branch, base_sha=base_sha, head_sha=rebased_sha, pushed=True)
+        return LandResult(
+            worktree=str(wt), branch=branch, base_sha=base_sha, head_sha=rebased_sha, pushed=True, pending_audit=True
+        )
 
     run_env = dict(git_env if git_env is not None else os.environ)
     run_env.pop("PYTHONPATH", None)
@@ -594,8 +609,62 @@ def run_self_test(scratch_root: Path | None = None) -> int:
                     pr_number=42, council_outcome_head=s2_sha, push_for_audit=True,
                 )
                 eq("s2 push_for_audit pushed", res_ra.pushed, True)
+                eq("s2 push_for_audit pending_audit", res_ra.pending_audit, True)
                 eq("s2 push_for_audit new sha", res_ra.head_sha != s2_sha, True)
-    return 17
+                # Verify remote ref actually moved to the exact rebased SHA (LWBIz).
+                rem_s2 = _git_capture(s2_wt, "ls-remote", "--heads", "origin", "refs/heads/feat/s2-consumer", env=push_env).split()[0]
+                eq("origin/feat/s2-consumer", rem_s2, res_ra.head_sha)
+                # Reject conflicting --push-pr + --push-for-audit (LWBIn).
+                _expect_queue_err(
+                    "[conflicting-push-flags]",
+                    lambda: land_one_worktree(
+                        s2_wt, lock_token=s2_tok, gate_commands=noop, scratch=tmp, git_env=push_env,
+                        pr_number=42, council_outcome_head=s2_sha, push_pr=True, push_for_audit=True,
+                    ),
+                )
+                # Collaborator commit on remote must block --push-for-audit without --push-pr (LWBIf).
+                s2_collab = tmp / "s2_collab"
+                subprocess.run(["git", "clone", "-q", "-b", "feat/s2-consumer", str(s2_origin), str(s2_collab)], env=push_env, check=True)
+                s2_collab_sha = commit_file(s2_collab, "docs/s2_collab.md", "collab\n", "docs: collab on s2")
+                _git_capture(s2_collab, "push", "-q", "origin", "HEAD:refs/heads/feat/s2-consumer", env=push_env)
+                _expect_queue_err(
+                    "[remote-branch-ahead]",
+                    lambda: land_one_worktree(
+                        s2_wt, lock_token=s2_tok, gate_commands=noop, scratch=tmp, git_env=push_env,
+                        pr_number=42, council_outcome_head=s2_sha, push_for_audit=True,
+                    ),
+                )
+                rem_after_block = _git_capture(s2_wt, "ls-remote", "--heads", "origin", "refs/heads/feat/s2-consumer", env=push_env).split()[0]
+                eq("origin/feat/s2-consumer preserved", rem_after_block, s2_collab_sha)
+            # Legacy pre-v2 BASE repo_guard.py compatibility (LWBIr): ordinary passes, Stage-2 fails closed.
+            leg_origin = tmp / "leg_origin.git"
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(leg_origin)], env=push_env, check=True)
+            leg_seed = tmp / "leg_seed"
+            subprocess.run(["git", "clone", "-q", str(leg_origin), str(leg_seed)], env=push_env, check=True)
+            leg_guard = (
+                "import json, sys\n"
+                "if ('--council-' + 'outcome') in sys.argv: raise SystemExit(2)\n"
+                "print(json.dumps({'ok': True, 'violations': [], 'trusted_governance': 'unapproved'}))\n"
+            )
+            commit_file(leg_seed, "tools/repo_guard.py", leg_guard, "seed: legacy guard")
+            _git_capture(leg_seed, "push", "-q", "origin", "main", env=push_env)
+            leg_wt = tmp / "leg_wt"
+            subprocess.run(["git", "clone", "-q", "-b", "main", str(leg_origin), str(leg_wt)], env=push_env, check=True)
+            _git_capture(leg_wt, "checkout", "-q", "-b", "feat/leg", env=push_env)
+            leg_sha = commit_file(leg_wt, "README.md", "ok\n", "docs: ok")
+            with acquire_queue_lock(leg_wt, non_blocking=True) as leg_tok:
+                eq(
+                    "legacy ordinary ok",
+                    land_one_worktree(leg_wt, lock_token=leg_tok, gate_commands=noop, scratch=tmp, git_env=push_env).head_sha,
+                    leg_sha,
+                )
+                _expect_queue_err(
+                    "[base-guard-too-old]",
+                    lambda: land_one_worktree(
+                        leg_wt, lock_token=leg_tok, gate_commands=noop, scratch=tmp, git_env=push_env, pr_number=42,
+                    ),
+                )
+    return 22
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -665,7 +734,12 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"ERROR: {exc}\n")
         return 1
 
-    print(json.dumps({"ok": True, "landed": [r.__dict__ for r in results]}, indent=2))
+    landed = [r.__dict__ for r in results if not r.pending_audit]
+    pending = [r.__dict__ for r in results if r.pending_audit]
+    payload: dict[str, object] = {"ok": True, "landed": landed}
+    if pending:
+        payload["pending_audit"] = pending
+    print(json.dumps(payload, indent=2))
     return 0
 
 
