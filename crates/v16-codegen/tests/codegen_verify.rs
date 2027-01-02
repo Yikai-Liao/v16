@@ -1584,7 +1584,9 @@ proptest! {
 #[test]
 fn opt_pos_zero_loop_parity() {
     let (fg, fa) = build_cfg_graph(vec![BinaryOp::Add], vec![BinaryOp::Add], 1, 1, 2, 0.0, 0.0);
-    check_opt_parity(fg, fa, false).expect("fixed +0.0 Add loop opt parity");
+    check_opt_parity(fg, fa, false).expect(
+        "fixed (ops=[Add], body=[Add], iters=1, param=1, trip=2, a=+0.0, b=+0.0) opt parity",
+    );
 }
 
 #[test]
