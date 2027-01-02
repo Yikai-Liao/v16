@@ -122,9 +122,9 @@ def _unlabeled_param_exc_asserts(src: str, label: str) -> list[str]:
             inner_msg = sub_msg
             for item in node.items:
                 ctx = item.context_expr
-                visit(ctx, bindings, required_scopes, sub_kw, sub_msg)
+                visit(ctx, bindings, required_scopes, inner_kw, inner_msg)
                 if item.optional_vars is not None:
-                    visit(item.optional_vars, bindings, required_scopes, sub_kw, sub_msg)
+                    visit(item.optional_vars, bindings, required_scopes, inner_kw, inner_msg)
                 if (
                     isinstance(ctx, ast.Call)
                     and isinstance(ctx.func, ast.Attribute)
@@ -790,6 +790,10 @@ class TestZ3PrimIrRules(unittest.TestCase):
             "                with t.subTest(**{'case': mode}):\n"
             '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
             "                        pass\n"
+            "    for name in rows:\n"
+            "        with t.subTest(msg=name):\n"
+            '            with t.subTest(fixture="cfg_pair"), t.assertRaisesRegex(AssertionError, "err"):\n'
+            "                pass\n"
         )
         self.assertEqual(
             _unlabeled_param_exc_asserts(bad_param_src, "bad_param.py"),
@@ -805,6 +809,7 @@ class TestZ3PrimIrRules(unittest.TestCase):
                 "bad_param.py:41: assertRaisesRegex missing loop-row label",
                 "bad_param.py:47: assertRaisesRegex missing loop-row label",
                 "bad_param.py:53: assertRaisesRegex missing loop-row label",
+                "bad_param.py:57: assertRaisesRegex missing loop-row label",
             ],
         )
         ok_param_src = (
@@ -838,6 +843,14 @@ class TestZ3PrimIrRules(unittest.TestCase):
             "                with t.subTest(case=mode):\n"
             '                    with t.assertRaisesRegex(AssertionError, "err", msg=f"{name}"):\n'
             "                        pass\n"
+            "    for name in rows:\n"
+            "        with t.subTest(name=name):\n"
+            '            with t.subTest(fixture="cfg_pair"), t.assertRaisesRegex(AssertionError, "err"):\n'
+            "                pass\n"
+            "    for name in rows:\n"
+            "        with t.subTest(msg=name):\n"
+            '            with t.subTest(fixture="cfg_pair"), t.assertRaisesRegex(AssertionError, "err", msg=f"{name}"):\n'
+            "                pass\n"
         )
         self.assertEqual(_unlabeled_param_exc_asserts(ok_param_src, "ok_param.py"), [])
 
