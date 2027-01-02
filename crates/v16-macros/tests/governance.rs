@@ -1863,21 +1863,49 @@ fn rust_test_naming_rules() {
         );
     }
     // Verify `walk_rs` scans nested `src/target/` directories (never skipped like Cargo's top-level target/).
-    let nonce = std::process::id();
-    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("repo root")
-        .join("target")
-        .join(format!("gov_walk_target_{nonce}"));
+    struct CleanupDir {
+        dir: PathBuf,
+        created_parent: Option<PathBuf>,
+    }
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+            if let Some(parent) = &self.created_parent {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+    let parent = std::env::var_os("CARGO_TARGET_DIR")
+        .or_else(|| std::env::var_os("TMPDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .expect("repo root")
+                .join("target")
+        });
+    let created_parent = (!parent.exists()).then(|| parent.clone());
+    let base = parent.join(format!("gov_walk_target_{}", std::process::id()));
+    let _guard = CleanupDir {
+        dir: base.clone(),
+        created_parent,
+    };
     let nested = base.join("crates/v16-codegen/src/target");
     fs::create_dir_all(&nested).expect("mkdir nested target");
     let bad_rs = nested.join("mod.rs");
-    fs::write(&bad_rs, "// SPDX-License-Identifier: MIT\n#[test]\nfn smoke() {}\n").expect("write");
+    fs::write(
+        &bad_rs,
+        "// SPDX-License-Identifier: MIT\n#[test]\nfn smoke() {}\n",
+    )
+    .expect("write");
     let mut found = Vec::new();
     walk_rs(&base.join("crates/v16-codegen"), &base, &mut found);
-    let _ = fs::remove_dir_all(&base);
-    assert_eq!(found.len(), 1, "walk_rs skipped nested src/target/mod.rs: {found:?}");
+    assert_eq!(
+        found.len(),
+        1,
+        "walk_rs skipped nested src/target/mod.rs: {found:?}"
+    );
 }
 
 #[test]
