@@ -190,19 +190,16 @@ def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str
         txt = _read(root, rel, cache)
         clean_all = stripped[rel] = _strip_comments(txt, rel.endswith(".rs"))
         phys = len(txt.splitlines())
-        code_all = sum(1 for ln in clean_all.splitlines() if ln.strip())
         excl = 0
         if rel.endswith(".rs"):
-            prod_txt, p_errs = _strip_rust_cfg_test_mods(txt, rel)
+            code_all, code, p_errs = _count_rust_prod_sloc(txt, rel)
             if p_errs:
                 parse_errs.extend(p_errs)
                 code = code_all
             else:
-                prod_clean = _strip_comments(prod_txt, True)
-                code = sum(1 for ln in prod_clean.splitlines() if ln.strip())
                 excl = code_all - code
         else:
-            code = code_all
+            code = sum(1 for ln in clean_all.splitlines() if ln.strip())
         if is_std:
             std["files"] += 1
             std["code"] += code
@@ -551,9 +548,10 @@ def _audit_test_name(rel: str, ln: int, name: str, limit: int, *, is_py: bool) -
     return errs
 
 
-def _strip_rust_comments_and_strings_checked(src: str) -> tuple[str, str | None]:
-    """Blank Rust comments and string/char interiors; report unclosed block/string tokens."""
+def _lex_rust_checked(src: str) -> tuple[str, str, str | None]:
+    """Single-pass Rust lexer returning (blank_comments_and_strings, blank_comments_only, unclosed)."""
     out: list[str] = []
+    nocmt: list[str] = []
     unclosed: str | None = None
     n, i = len(src), 0
     while i < n:
@@ -562,23 +560,29 @@ def _strip_rust_comments_and_strings_checked(src: str) -> tuple[str, str | None]
         if ch == "/" and nxt == "/":
             while i < n and src[i] != "\n":
                 out.append(" ")
+                nocmt.append(" ")
                 i += 1
             continue
         if ch == "/" and nxt == "*":
             depth = 1
             out.extend((" ", " "))
+            nocmt.extend((" ", " "))
             i += 2
             while i < n and depth > 0:
                 if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
                     depth += 1
                     out.extend((" ", " "))
+                    nocmt.extend((" ", " "))
                     i += 2
                 elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
                     depth -= 1
                     out.extend((" ", " "))
+                    nocmt.extend((" ", " "))
                     i += 2
                 else:
-                    out.append("\n" if src[i] == "\n" else " ")
+                    pad = "\n" if src[i] == "\n" else " "
+                    out.append(pad)
+                    nocmt.append(pad)
                     i += 1
             if depth > 0 and unclosed is None:
                 unclosed = "unclosed block comment"
@@ -597,14 +601,17 @@ def _strip_rust_comments_and_strings_checked(src: str) -> tuple[str, str | None]
                 close = '"' + "#" * hashes
                 out.extend(" " * (j - i))
                 out.append('"')
+                nocmt.append(src[i : j + 1])
                 j += 1
                 end = src.find(close, j)
                 stop = n if end == -1 else end
+                nocmt.append(src[j:stop])
                 for k in range(j, stop):
                     out.append("\n" if src[k] == "\n" else " ")
                 if end != -1:
                     out.append('"')
                     out.extend(" " * hashes)
+                    nocmt.append(close)
                     i = end + len(close)
                 else:
                     if unclosed is None:
@@ -613,6 +620,7 @@ def _strip_rust_comments_and_strings_checked(src: str) -> tuple[str, str | None]
                 continue
         if ch == '"':
             out.append('"')
+            nocmt.append('"')
             i += 1
             closed = False
             while i < n:
@@ -620,14 +628,17 @@ def _strip_rust_comments_and_strings_checked(src: str) -> tuple[str, str | None]
                 if c == "\\" and i + 1 < n:
                     out.append("\n" if src[i + 1] == "\n" else " ")
                     out.append(" ")
+                    nocmt.append(src[i : i + 2])
                     i += 2
                 elif c == '"':
                     out.append('"')
+                    nocmt.append('"')
                     i += 1
                     closed = True
                     break
                 else:
                     out.append("\n" if c == "\n" else " ")
+                    nocmt.append(c)
                     i += 1
             if not closed and unclosed is None:
                 unclosed = "unclosed string literal"
@@ -639,42 +650,49 @@ def _strip_rust_comments_and_strings_checked(src: str) -> tuple[str, str | None]
                     out.append("'")
                     out.extend(" " * (end - i - 1))
                     out.append("'")
+                    nocmt.append(src[i : end + 1])
                     i = end + 1
                     continue
             elif src[i + 2] == "'" and nxt != "\n":
                 out.extend(("'", " ", "'"))
+                nocmt.append(src[i : i + 3])
                 i += 3
                 continue
         out.append(ch)
+        nocmt.append(ch)
         i += 1
-    return "".join(out), unclosed
+    return "".join(out), "".join(nocmt), unclosed
+
+
+def _strip_rust_comments_and_strings_checked(src: str) -> tuple[str, str | None]:
+    """Blank Rust comments and string/char interiors; report unclosed block/string tokens."""
+    clean, _, unclosed = _lex_rust_checked(src)
+    return clean, unclosed
 
 
 def _strip_rust_comments_and_strings(src: str) -> str:
     """Replace Rust comments and string/char interiors with spaces, preserving line numbers."""
-    return _strip_rust_comments_and_strings_checked(src)[0]
+    return _lex_rust_checked(src)[0]
 
 
 def _is_inert_mod_attr(body: str) -> bool:
     head = body.strip().split("=", 1)[0].split("(", 1)[0].strip()
-    return "::" not in head and _norm_rust_ident(head) in _INERT_MOD_ATTRS
+    return "::" not in head and not head.startswith("r#") and head in _INERT_MOD_ATTRS
 
 
-def _strip_rust_cfg_test_mods(src: str, rel: str) -> tuple[str, list[str]]:
-    """Blank strictly top-level `#[cfg(test)] mod <name> { ... }`, failing closed on bad lex/braces."""
-    clean, unclosed = _strip_rust_comments_and_strings_checked(src)
-    if unclosed is not None:
-        return src, [f"anti-magic[sloc-parse] {rel}: {unclosed}"]
-    depth = 0
+def _find_rust_cfg_test_spans(clean: str, rel: str) -> tuple[list[tuple[int, int]], list[str]]:
+    """Validate (), [], {} nesting and return strictly top-level `#[cfg(test)] mod` spans."""
+    pairs = {")": "(", "]": "[", "}": "{"}
+    stack: list[str] = []
     for ch in clean:
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth < 0:
-                return src, [f"anti-magic[sloc-parse] {rel}: unbalanced '}}'"]
-    if depth != 0:
-        return src, [f"anti-magic[sloc-parse] {rel}: unbalanced '{{'"]
+        if ch in "([{":
+            stack.append(ch)
+        elif ch in ")]}":
+            if not stack or stack[-1] != pairs[ch]:
+                return [], [f"anti-magic[sloc-parse] {rel}: mismatched delimiter {ch!r}"]
+            stack.pop()
+    if stack:
+        return [], [f"anti-magic[sloc-parse] {rel}: unclosed delimiter {stack[-1]!r}"]
     spans: list[tuple[int, int]] = []
     attrs = list(_iter_rust_attrs(clean))
     n_attrs, i, skip_until = len(attrs), 0, -1
@@ -722,19 +740,48 @@ def _strip_rust_cfg_test_mods(src: str, rel: str) -> tuple[str, list[str]]:
             continue
         close = _rust_brace_close(clean, mod_m.end() - 1)
         if close >= len(clean):
-            return src, [f"anti-magic[sloc-parse] {rel}: unclosed cfg(test) mod"]
+            return [], [f"anti-magic[sloc-parse] {rel}: unclosed cfg(test) mod"]
         spans.append((grp_start, close + 1))
         skip_until = close + 1
+    return spans, []
+
+
+def _blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
     if not spans:
-        return src, []
+        return text
     out: list[str] = []
     pos = 0
     for start, end in spans:
-        out.append(src[pos:start])
-        out.append("".join("\n" if ch == "\n" else " " for ch in src[start:end]))
+        out.append(text[pos:start])
+        out.append("".join("\n" if ch == "\n" else " " for ch in text[start:end]))
         pos = end
-    out.append(src[pos:])
-    return "".join(out), []
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _count_rust_prod_sloc(src: str, rel: str) -> tuple[int, int, list[str]]:
+    """Derive (all_code_lines, prod_code_lines, errors) from one checked Rust lexer pass."""
+    clean, nocmt, unclosed = _lex_rust_checked(src)
+    code_all = sum(1 for ln in nocmt.splitlines() if ln.strip())
+    if unclosed is not None:
+        return code_all, code_all, [f"anti-magic[sloc-parse] {rel}: {unclosed}"]
+    spans, errs = _find_rust_cfg_test_spans(clean, rel)
+    if errs:
+        return code_all, code_all, errs
+    prod_nocmt = _blank_spans(nocmt, spans)
+    code_prod = sum(1 for ln in prod_nocmt.splitlines() if ln.strip())
+    return code_all, code_prod, []
+
+
+def _strip_rust_cfg_test_mods(src: str, rel: str) -> tuple[str, list[str]]:
+    """Blank strictly top-level `#[cfg(test)] mod <name> { ... }`, failing closed on bad lex/delims."""
+    clean, unclosed = _strip_rust_comments_and_strings_checked(src)
+    if unclosed is not None:
+        return src, [f"anti-magic[sloc-parse] {rel}: {unclosed}"]
+    spans, errs = _find_rust_cfg_test_spans(clean, rel)
+    if errs:
+        return src, errs
+    return _blank_spans(src, spans), []
 
 
 def _norm_rust_ident(seg: str) -> str:

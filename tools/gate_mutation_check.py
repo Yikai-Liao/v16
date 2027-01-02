@@ -498,25 +498,59 @@ def _check_static_mutations(tmp: Path) -> int:
     # stdlib_cfg.rs: std_prod(1), excluded=5
     exp_core = base_rep["sloc"]["total"]["code"] + 36
     exp_excl_core = 22
-    if (
-        rc != 0
-        or cfg_rep["sloc"]["total"]["code"] != exp_core
-        or cfg_rep["sloc"]["excluded_test_code"] != exp_excl_core
-        or cfg_rep["sloc"]["stdlib_sloc"]["code"] != 1
-        or cfg_rep["sloc"]["excluded_stdlib_test_code"] != 5
-    ):
+    exp_std = 1
+    exp_excl_std = 5
+    got_sloc = cfg_rep["sloc"]
+    checks = {
+        "total.code": (got_sloc["total"]["code"], exp_core),
+        "excluded_test_code": (got_sloc["excluded_test_code"], exp_excl_core),
+        "stdlib_sloc.code": (got_sloc["stdlib_sloc"]["code"], exp_std),
+        "excluded_stdlib_test_code": (got_sloc["excluded_stdlib_test_code"], exp_excl_std),
+    }
+    mismatches = {k: {"expected": e, "actual": a} for k, (a, e) in checks.items() if a != e}
+    if rc != 0 or mismatches:
         raise AssertionError(
-            f"cfg(test) mod SLOC accounting wrong: rc={rc} exp_core={exp_core} "
-            f"exp_excl={exp_excl_core} sloc={cfg_rep['sloc']} errs={cfg_rep.get('errors')}"
+            f"cfg(test) mod SLOC accounting wrong: rc={rc} mismatches={mismatches} "
+            f"sloc={got_sloc} errs={cfg_rep.get('errors')}"
         )
     # Also ensure --sloc CLI reports cfg_test_ex and exits 0.
+    exp_line = f"cfg_test_ex : {exp_excl_core:6d} core / {exp_excl_std:6d} stdlib"
     sloc_cli = subprocess.run(
         [sys.executable, str(GUARD_SCRIPT), "--root", str(cfg_ok), "--sloc"],
         capture_output=True, text=True, check=False,
     )
-    if sloc_cli.returncode != 0 or "cfg_test_ex :     22 core /      5 stdlib" not in sloc_cli.stdout:
-        raise AssertionError(f"--sloc output wrong: rc={sloc_cli.returncode} out={sloc_cli.stdout!r} err={sloc_cli.stderr!r}")
+    if sloc_cli.returncode != 0 or exp_line not in sloc_cli.stdout:
+        raise AssertionError(
+            f"--sloc output wrong: rc={sloc_cli.returncode} expected_line={exp_line!r} "
+            f"out={sloc_cli.stdout!r} err={sloc_cli.stderr!r}"
+        )
     print("PASS [cfg-test-mod-sloc] -> excluded 22 core / 5 stdlib; prod/mixed/decl/inline counted")
+    passed += 1
+
+    # Positive: '"' char literals bracketing a blanked cfg(test) mod must never pair
+    # across the removed block and hide a subsequent `"/*"` string or live function.
+    quote_ok = tmp / "static_quote_across_cfg_mod"
+    quote_files = dict(CLEAN_FILES)
+    quote_files["crates/v16-py/src/quote_span.rs"] = (
+        "// SPDX-License-Identifier: MIT\n"
+        "pub const QUOTE: char = '\"';\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    #[test]\n"
+        "    fn quote_matches() { assert_eq!(super::QUOTE, '\"'); }\n"
+        "}\n"
+        'pub const OPEN: &str = "/*";\n'
+        "pub fn live() -> u32 { 42 }\n"
+    )
+    _write_tree(quote_ok, quote_files)
+    rc_q, rep_q = _run_guard_root(quote_ok)
+    exp_q_core = base_rep["sloc"]["total"]["code"] + 3
+    if rc_q != 0 or rep_q["sloc"]["total"]["code"] != exp_q_core or rep_q["sloc"]["excluded_test_code"] != 5:
+        raise AssertionError(
+            f"quote-span SLOC wrong: rc={rc_q} exp_core={exp_q_core} exp_excl=5 "
+            f"sloc={rep_q['sloc']} errs={rep_q.get('errors')}"
+        )
+    print("PASS [cfg-test-quote-span] -> '\"' across cfg(test) mod does not hide \"/*\" or live()")
     passed += 1
 
     # Positive: valid Rust test with quoted bracket attribute & commented/quoted test snippets pass
@@ -921,34 +955,74 @@ def _check_static_mutations(tmp: Path) -> int:
         ),
         (
             "sloc-unclosed-string",
-            "anti-magic[sloc-parse]",
+            "unclosed string literal",
             {
                 "crates/v16-py/src/bad_str.rs": (
                     "// SPDX-License-Identifier: MIT\n"
                     "#[cfg(test)]\n"
-                    "mod tests { fn s() { let _ = \"unclosed; } }\n"
+                    "mod tests {}\n"
+                    'let _ = "unclosed;\n'
                 )
             },
         ),
         (
             "sloc-unclosed-raw-string",
-            "anti-magic[sloc-parse]",
+            "unclosed raw string",
             {
                 "crates/v16-py/src/bad_raw.rs": (
                     "// SPDX-License-Identifier: MIT\n"
                     "#[cfg(test)]\n"
-                    "mod tests { fn s() { let _ = r#\"unclosed; } }\n"
+                    "mod tests {}\n"
+                    'let _ = r#"unclosed;\n'
                 )
             },
         ),
         (
             "sloc-unclosed-block-comment",
-            "anti-magic[sloc-parse]",
+            "unclosed block comment",
             {
                 "crates/v16-py/src/bad_cmt.rs": (
                     "// SPDX-License-Identifier: MIT\n"
                     "#[cfg(test)]\n"
-                    "mod tests { /* unclosed }\n"
+                    "mod tests {}\n"
+                    "/* unclosed\n"
+                )
+            },
+        ),
+        (
+            "sloc-crossed-delims-in-mod",
+            "mismatched delimiter",
+            {
+                "crates/v16-py/src/bad_cross.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[cfg(test)]\n"
+                    "mod tests { fn f(] {} }\n"
+                )
+            },
+        ),
+        (
+            "sloc-unclosed-paren-after-mod",
+            "unclosed delimiter",
+            {
+                "crates/v16-py/src/bad_paren.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[cfg(test)]\n"
+                    "mod tests {}\n"
+                    "fn f(\n"
+                )
+            },
+        ),
+        (
+            "sloc-sneaky-raw-allow-mod",
+            "anti-magic[core-sloc]",
+            {
+                "crates/v16-py/src/sneaky_raw_allow.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[r#allow]\n"
+                    "#[cfg(test)]\n"
+                    "mod prod {\n"
+                    + "    pub fn x() -> u32 { 1 }\n" * 1010
+                    + "}\n"
                 )
             },
         ),
