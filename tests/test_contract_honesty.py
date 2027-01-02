@@ -8,6 +8,8 @@ import importlib.util
 import math
 import os
 import platform
+import subprocess
+import sys
 import unittest
 from typing import Any
 
@@ -1274,7 +1276,8 @@ class TestContractHonesty(unittest.TestCase):
         ns["triple"] = mk_def
         for _ in range(3):
             self.assertEqual(tc(7), sum((7 + i + 1) + 2 * (7 + i) for i in range(64)))
-        self.assertIs(_V16.inspect(tc)["active"], False)
+        tc_after = _V16.inspect(tc)
+        self.assertIs(tc_after["active"], False, f"tc(7) with defaulted triple stayed active: {tc_after}")
 
     def test_watched_py_call_guards(self) -> None:
         """Recursion, DAG blowup, and non-inlinable callees fail cleanly; global fix recovers."""
@@ -1292,7 +1295,7 @@ class TestContractHonesty(unittest.TestCase):
             info = _V16.inspect(ns[name])
             self.assertIs(info["compiled"], False, f"{name} must not compile: {info}")
 
-        # Binary diamond DAG exceeds MAX_INLINE_DEPTH / MAX_INLINE_NODES without hang.
+        # Binary diamond DAG exceeds MAX_INLINE_NODES without hang or stack overflow.
         dag_ns: dict[str, Any] = {}
         dag_lines = ["def g0(x): return x + 1"]
         for k in range(1, 12):
@@ -1302,7 +1305,36 @@ class TestContractHonesty(unittest.TestCase):
             want_dag = dag_ns["g11"](1)
         got_dag = dag_ns["g11"](1)
         self.assertEqual(got_dag, want_dag, f"g11(1): got={got_dag} want={want_dag}")
-        self.assertIs(_V16.inspect(dag_ns["g11"])["compiled"], False)
+        dag_info = _V16.inspect(dag_ns["g11"])
+        self.assertIs(dag_info["compiled"], False, f"g11(1) must not compile: {dag_info}")
+
+        # Deep acyclic chain (1500 frames) must fail budget cleanly in a fresh process.
+        chain_script = (
+            "import sys, v16\n"
+            "sys.setrecursionlimit(4000)\n"
+            "v16.enable(warmup=1)\n"
+            "ns = {}\n"
+            "lines = ['def c0(x): return x + 1']\n"
+            "lines += [f'def c{k}(x): return c{k-1}(x)' for k in range(1, 1500)]\n"
+            "exec('\\n'.join(lines), ns)\n"
+            "fn = ns['c1499']\n"
+            "got = fn(7)\n"
+            "assert got == 8, f'c1499(7)={got}'\n"
+            "info = v16.inspect(fn)\n"
+            "assert info['compiled'] is False, f'c1499(7) compiled: {info}'\n"
+        )
+        chain_proc = subprocess.run(
+            [sys.executable, "-c", chain_script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            chain_proc.returncode,
+            0,
+            f"deep chain rc={chain_proc.returncode} stdout={chain_proc.stdout!r} stderr={chain_proc.stderr!r}",
+        )
 
         # Callee with defaults blocks caller until replaced with a pure scalar function.
         rec_ns: dict[str, Any] = {}
@@ -1313,7 +1345,7 @@ class TestContractHonesty(unittest.TestCase):
         )
         self.assertEqual(rec_ns["caller"](4), 18)
         pre_rec = _V16.inspect(rec_ns["caller"])
-        self.assertIs(pre_rec["compiled"], False)
+        self.assertIs(pre_rec["compiled"], False, f"caller(4) with defaulted h must not compile: {pre_rec}")
         exec("def h_pure(x): return x + 5\n", rec_ns)
         rec_ns["h"] = rec_ns["h_pure"]
         for _ in range(3):

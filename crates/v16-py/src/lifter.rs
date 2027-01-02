@@ -844,6 +844,12 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         if cmeta.argcount() != args.len() {
             return Err(s_err("callee arity mismatch"));
         }
+        // Charge bytecode cost before recursing so deep acyclic chains hit budget, not stack limit.
+        let pre_cost = cmeta.decode().count().max(1);
+        *self.inline_nodes_left = self
+            .inline_nodes_left
+            .checked_sub(pre_cost)
+            .ok_or_else(|| s_err("inline node budget exceeded"))?;
         let callee_tys: Vec<ValType> = args.iter().map(|&v| self.val_ty(v)).collect();
         self.active_callees.push(ckey);
         let lifted = lift_function_inner(
@@ -872,9 +878,10 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             }
             Err(e) => return Err(e),
         };
+        let extra_cost = lifted.graph.insts.len().saturating_sub(pre_cost);
         *self.inline_nodes_left = self
             .inline_nodes_left
-            .checked_sub(lifted.graph.insts.len().max(1))
+            .checked_sub(extra_cost)
             .ok_or_else(|| s_err("inline node budget exceeded"))?;
         for (ep, snap) in &lifted.epoch_checks {
             self.record_epoch(ep, *snap);
