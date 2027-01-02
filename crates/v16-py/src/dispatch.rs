@@ -1396,6 +1396,7 @@ fn record_compile_failure(
                 let unhook = auto && r.bump_unsupported_miss(false);
                 (unhook, in_v, None)
             }
+            LiftErr::Retryable(_) => (false, in_v, None),
             LiftErr::UnsupportedGlobal { watched_epochs, .. } => {
                 r.recompiles = r.recompiles.saturating_add(1);
                 if r.recompiles >= MAX_RECOMPILES_PER_FN || watched_epochs.is_empty() {

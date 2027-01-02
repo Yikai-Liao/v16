@@ -530,12 +530,22 @@ class TestRustSlice1B(unittest.TestCase):
                 acc += a / b
             return acc
 
+        is_ft = not getattr(sys, "_is_gil_enabled", lambda: True)()
         self.assertAlmostEqual(loop_sin(4, 0.5), 4 * math.sin(0.5))
         self.assertAlmostEqual(loop_div(4, 7, 2), 14.0)
         for name, fn in (("loop_sin", loop_sin), ("loop_div", loop_div)):
             info = _v16.inspect(fn)
-            assert_native_witness(self, info, label=name)
-            self.assertGreater(info["guards_in_loop"], 0, f"{name} expected guards_in_loop > 0")
+            if name == "loop_sin" and is_ft:
+                self.assertIs(
+                    info["compiled"],
+                    False,
+                    f"3.15t loop folded math.sin shortcut: {info}",
+                )
+            else:
+                assert_native_witness(self, info, label=name)
+                self.assertGreater(
+                    info["guards_in_loop"], 0, f"{name} expected guards_in_loop > 0"
+                )
 
     def test_nested_loop_single_safepoint(self) -> None:
         def nested_while(size: int) -> int:
@@ -841,7 +851,15 @@ class TestRustSlice1B(unittest.TestCase):
         self.assertEqual(_fhex(got4[1]), _fhex(exp4[1]))
         self.assertIs(got4[2], True)
         self.assertEqual(_fhex(got4[3]), _fhex(exp4[3]))
-        assert_native_witness(self, _v16.inspect(float_const_fn), label="float_const_fn")
+        if not getattr(sys, "_is_gil_enabled", lambda: True)():
+            fc_info = _v16.inspect(float_const_fn)
+            self.assertIs(
+                fc_info["compiled"],
+                False,
+                f"3.15t loop folded math.copysign shortcut: {fc_info}",
+            )
+        else:
+            assert_native_witness(self, _v16.inspect(float_const_fn), label="float_const_fn")
 
         # load_method=False path (LOAD_ATTR + PUSH_NULL via non-method binding).
         def float_fromhex_attr(x: float) -> float:

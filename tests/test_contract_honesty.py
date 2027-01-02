@@ -1121,13 +1121,16 @@ class TestContractHonesty(unittest.TestCase):
         """Reassigning math.__class__ bypasses shortcuts; direct import alias stays unaffected."""
         import math
         import sys
+        import threading
         import types
+
+        is_ft = not getattr(sys, "_is_gil_enabled", lambda: True)()
 
         class MathSub(types.ModuleType):
             def __getattribute__(self, name: str) -> Any:
                 if name == "sqrt":
                     return lambda _v: 123.0
-                return super().__getattribute__(name)
+                return types.ModuleType.__getattribute__(self, name)
 
         m_ns: dict[str, Any] = {"math": math}
         exec(
@@ -1137,10 +1140,12 @@ class TestContractHonesty(unittest.TestCase):
             "    acc = 0.0\n"
             "    for i in range(n):\n"
             "        acc += math.sqrt(i + 1.0) + math.hypot(i, 0.5)\n"
-            "    return acc\n",
+            "    return acc\n"
+            "def pre_sub(x):\n"
+            "    return math.sqrt(x)\n",
             m_ns,
         )
-        sub_probe, loop_probe = m_ns["sub_probe"], m_ns["loop_probe"]
+        sub_probe, loop_probe, pre_sub = m_ns["sub_probe"], m_ns["loop_probe"], m_ns["pre_sub"]
 
         _V16.enable(warmup=1)
         for _ in range(4):
@@ -1150,7 +1155,18 @@ class TestContractHonesty(unittest.TestCase):
                 sum(math.sqrt(i + 1.0) + math.hypot(i, 0.5) for i in range(8)),
             )
         assert_native_witness(self, _V16.inspect(sub_probe), min_calls=2, label="math_sub_probe")
-        assert_native_witness(self, _V16.inspect(loop_probe), min_calls=2, label="math_loop_probe")
+        if is_ft:
+            lp_info = _V16.inspect(loop_probe)
+            self.assertIs(
+                lp_info["compiled"],
+                False,
+                f"3.15t loop folded math attribute shortcut: {lp_info}",
+            )
+            self.assertEqual(lp_info["native_ok_returns"], 0, lp_info)
+        else:
+            assert_native_witness(
+                self, _V16.inspect(loop_probe), min_calls=2, label="math_loop_probe"
+            )
         rc_before = sys.getrefcount(math)
         for _ in range(200):
             self.assertEqual(sub_probe(9.0), 3.0)
@@ -1161,12 +1177,12 @@ class TestContractHonesty(unittest.TestCase):
         orig_cls = math.__class__
         try:
             math.__class__ = MathSub
-            pre_sub = _V16.inspect(sub_probe)
+            pre_sub_snap = _V16.inspect(sub_probe)
             pre_lp = _V16.inspect(loop_probe)
             self.assertEqual(
                 sub_probe(9.0),
                 123.0,
-                f"sub_probe(9.0) bypassed MathSub.__getattribute__: {pre_sub}",
+                f"sub_probe(9.0) bypassed MathSub.__getattribute__: {pre_sub_snap}",
             )
             self.assertAlmostEqual(
                 loop_probe(4),
@@ -1174,26 +1190,36 @@ class TestContractHonesty(unittest.TestCase):
             )
             assert_counter_deltas(
                 self,
-                pre_sub,
+                pre_sub_snap,
                 _V16.inspect(sub_probe),
                 native_ok_returns=0,
                 stock_fallbacks=1,
                 deopt_exits=0,
                 label="math_sub_fallback",
             )
-            assert_counter_deltas(
-                self,
-                pre_lp,
-                _V16.inspect(loop_probe),
-                native_ok_returns=0,
-                stock_fallbacks=1,
-                deopt_exits=0,
-                label="math_loop_fallback",
+            if not is_ft:
+                assert_counter_deltas(
+                    self,
+                    pre_lp,
+                    _V16.inspect(loop_probe),
+                    native_ok_returns=0,
+                    stock_fallbacks=1,
+                    deopt_exits=0,
+                    label="math_loop_fallback",
+                )
+            # First call while math is subclassed must stay retryable once orig_cls returns.
+            for _ in range(3):
+                self.assertEqual(pre_sub(9.0), 123.0)
+            ps_info = _V16.inspect(pre_sub)
+            self.assertIs(
+                ps_info["compiled"],
+                False,
+                f"pre_sub(9.0) compiled while math subclassed: {ps_info}",
             )
         finally:
             math.__class__ = orig_cls
 
-        # Restoring math.__class__ lets math attribute shortcuts execute natively again.
+        # Both warmed and first-seen-under-subclass functions execute natively after restore.
         pre_rec = _V16.inspect(sub_probe)
         self.assertEqual(sub_probe(9.0), 3.0)
         assert_counter_deltas(
@@ -1205,8 +1231,45 @@ class TestContractHonesty(unittest.TestCase):
             deopt_exits=0,
             label="math_sub_recover",
         )
+        for _ in range(3):
+            self.assertEqual(pre_sub(9.0), 3.0)
+        ps_post = _V16.inspect(pre_sub)
+        self.assertIs(ps_post["compiled"], True, f"pre_sub did not recover: {ps_post}")
+        assert_counter_deltas(
+            self,
+            ps_info,
+            ps_post,
+            native_ok_returns=3,
+            stock_fallbacks=0,
+            deopt_exits=0,
+            label="pre_sub_recover",
+        )
 
-        # Negative control: direct import binding ignores math.__class__ attribute override.
+        # Mid-call class flip on 3.15t must never credit a skipped MathSub override natively.
+        if is_ft:
+            lo = sum(math.sqrt(i + 1.0) + math.hypot(i, 0.5) for i in range(32))
+            hi = sum(123.0 + math.hypot(i, 0.5) for i in range(32))
+            stop_flip = threading.Event()
+
+            def flipper() -> None:
+                while not stop_flip.is_set():
+                    math.__class__ = MathSub
+                    math.__class__ = orig_cls
+
+            ft = threading.Thread(target=flipper)
+            ft.start()
+            try:
+                for _ in range(16):
+                    got = loop_probe(32)
+                    self.assertTrue(lo - 1e-9 <= got <= hi + 1e-9, f"mid-call flip got={got}")
+            finally:
+                stop_flip.set()
+                ft.join(timeout=2.0)
+                math.__class__ = orig_cls
+            self.assertEqual(_V16.inspect(loop_probe)["native_ok_returns"], 0)
+
+        # Stock semantics control (5d07f63 does not lower direct `from math import sqrt` aliases;
+        # NOT a native-alias dispatch witness).
         from math import sqrt as direct_sqrt
 
         d_ns: dict[str, Any] = {"direct_sqrt": direct_sqrt}
@@ -1214,6 +1277,12 @@ class TestContractHonesty(unittest.TestCase):
         direct_probe = d_ns["direct_probe"]
         for _ in range(4):
             self.assertEqual(direct_probe(16.0), 4.0)
+        di_pre = _V16.inspect(direct_probe)
+        self.assertIs(
+            di_pre["compiled"],
+            False,
+            f"stock_semantics_control direct_probe unexpectedly compiled: {di_pre}",
+        )
         try:
             math.__class__ = MathSub
             self.assertEqual(direct_probe(16.0), 4.0)

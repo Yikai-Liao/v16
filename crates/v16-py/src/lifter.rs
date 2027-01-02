@@ -66,6 +66,7 @@ pub enum LiftErr {
         watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     },
     UnsupportedArgTypes(String),
+    Retryable(String),
     Structural(String),
 }
 
@@ -78,6 +79,7 @@ impl LiftErr {
             }
             Self::UnsupportedGlobal { reason, .. }
             | Self::UnsupportedArgTypes(reason)
+            | Self::Retryable(reason)
             | Self::Structural(reason) => reason,
         }
     }
@@ -660,10 +662,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             Ok(StackSlot::Static(StaticSlot::Builtin(b)))
         } else if CanonicalBuiltins::is_obj(&self.canon.math_mod, raw) {
             if !island::is_exact_module(&obj) {
-                return Err(LiftErr::UnsupportedGlobal {
-                    reason: "math module subclass".into(),
-                    watched_epochs: fail_eps,
-                });
+                return Err(LiftErr::Retryable("math module subclass".into()));
             }
             Ok(StackSlot::Static(StaticSlot::MathMod))
         } else if !push_null
@@ -864,6 +863,11 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                         .ok_or_else(|| s_err("attr OOB"))?;
                     let slot = match frame.pop_slot("LOAD_ATTR underflow")? {
                         StackSlot::Static(StaticSlot::MathMod) => {
+                            if self.is_in_loop(pc) && island::abi_layout().is_free_threaded != 0 {
+                                return Err(LiftErr::UnsupportedArgTypes(
+                                    "loop math attribute shortcut unsupported on 3.15t".into(),
+                                ));
+                            }
                             self.uses_math_attr = true;
                             let md = CanonicalBuiltins::raw_ptr(&self.canon.math_dict);
                             let m_eps: Vec<(Arc<WatchedEpoch>, u64)> =
