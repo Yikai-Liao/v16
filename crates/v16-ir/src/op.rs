@@ -13,7 +13,7 @@ define_ops! {
     Binary { op: BinaryOp, lhs: ValueId, rhs: ValueId }, category: ScalarAlgebra, effect: MayDeopt;
     Compare { pred: CmpPred, lhs: ValueId, rhs: ValueId }, category: ScalarAlgebra, effect: Pure;
     Cast { to: ValType, val: ValueId }, category: ScalarAlgebra, effect: MayDeopt;
-    Guard { cond: ValueId, reason: u32 }, category: Speculation, effect: MayDeopt;
+    Guard { cond: ValueId, invert: bool, reason: u32 }, category: Speculation, effect: MayDeopt;
     SafepointPoll {}, category: Control, effect: MayDeopt;
 }
 
@@ -48,8 +48,13 @@ impl PrimOp {
                 rhs: f(rhs),
             },
             Self::Cast { to, val } => Self::Cast { to, val: f(val) },
-            Self::Guard { cond, reason } => Self::Guard {
+            Self::Guard {
+                cond,
+                invert,
+                reason,
+            } => Self::Guard {
                 cond: f(cond),
+                invert,
                 reason,
             },
             Self::SafepointPoll {} => Self::SafepointPoll {},

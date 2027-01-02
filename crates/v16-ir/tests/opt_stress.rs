@@ -480,10 +480,15 @@ fn licm_zero_trip_may_deopt_body_vs_header() {
         EvalExit::Deopt(1)
     );
 
-    // 2. Invariant `x // 0` inside `header` BEFORE `if i < n` executes even on n == 0; hoisting
-    // preserves exact Deopt(1) parity on both n == 0 and n == 2.
-    let mut hg = PrimGraph::new_i64(2);
-    let (he, hn, hx) = (hg.entry, hg.param(hg.entry, 0), hg.param(hg.entry, 1));
+    // 2. Invariant `x // y` inside `header` BEFORE `if i < n`: `y != 0` hoists out of loop;
+    // `y == 0` preserves exact Deopt(1) parity on both n == 0 and n == 2.
+    let mut hg = PrimGraph::new_i64(3);
+    let (he, hn, hx, hy) = (
+        hg.entry,
+        hg.param(hg.entry, 0),
+        hg.param(hg.entry, 1),
+        hg.param(hg.entry, 2),
+    );
     let hz = hg.const_i64(he, 0);
     let hone = hg.const_i64(he, 1);
     let hhdr = hg.add_block();
@@ -497,7 +502,7 @@ fn licm_zero_trip_may_deopt_body_vs_header() {
             args: vec![hz],
         },
     );
-    let _htrap = hg.binary(hhdr, BinaryOp::FloorDiv, hx, hz);
+    let _htrap = hg.binary(hhdr, BinaryOp::FloorDiv, hx, hy);
     let hcond = hg.compare(hhdr, CmpPred::Lt, hi, hn);
     hg.set_term(
         hhdr,
@@ -525,10 +530,21 @@ fn licm_zero_trip_may_deopt_body_vs_header() {
     assert_eq!(hst.guards_hoisted_licm, 1);
     assert_eq!(verify_graph(&hopt), Ok(()));
     for n_val in [0, 2] {
-        assert_eval_eq(&horig, &hopt, &[Val::I64(n_val), Val::I64(5)], 64);
+        assert_eval_eq(
+            &horig,
+            &hopt,
+            &[Val::I64(n_val), Val::I64(5), Val::I64(0)],
+            64,
+        );
         assert_eq!(
-            eval_reference(&hopt, &[Val::I64(n_val), Val::I64(5)], 64).unwrap_err(),
+            eval_reference(&hopt, &[Val::I64(n_val), Val::I64(5), Val::I64(0)], 64).unwrap_err(),
             EvalExit::Deopt(1)
+        );
+        assert_eval_eq(
+            &horig,
+            &hopt,
+            &[Val::I64(n_val), Val::I64(5), Val::I64(2)],
+            64,
         );
     }
 }

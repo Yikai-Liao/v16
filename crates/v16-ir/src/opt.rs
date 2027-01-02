@@ -7,11 +7,15 @@
 use cranelift_entity::{EntityRef, EntitySet, SecondaryMap};
 use stria::FlatMap;
 
-use crate::algebra::{BinaryOp, CmpPred, eval_binary, eval_cast, eval_unary};
+use crate::algebra::{
+    BinaryOp, CmpPred, F64_I64_MAX_BITS, F64_I64_MIN_BITS, UnaryOp, eval_binary, eval_cast,
+    eval_unary,
+};
 use crate::cfg_opt::{RepMap, apply_rep, compact_cfg, dce, is_pure, prune_cfg, resolve};
 use crate::graph::{PrimGraph, Terminator};
 use crate::op::{OpEffect, PrimOp};
 use crate::rep::{BlockId, ConstVal, InstId, Val, ValType, ValueId};
+use crate::stdlib_math::MathGuard;
 use crate::verify::{collect_preds, compute_idom, verify_graph, visit_loop_blocks};
 
 /// Node-count and LICM metrics returned by [`optimize_graph`].
@@ -291,11 +295,15 @@ impl ElabCtx {
                 }
             }
             if self.mode & FOLD != 0
-                && let PrimOp::Guard { cond, reason } = op
+                && let PrimOp::Guard {
+                    cond,
+                    invert,
+                    reason,
+                } = op
                 && let Some(ConstVal::Bool(b)) = self.cs[cond]
             {
                 self.changed = true;
-                if b {
+                if b != invert {
                     continue;
                 }
                 g.blocks[bb].term = Terminator::Deopt { reason };
@@ -494,11 +502,144 @@ pub fn licm(g: &mut PrimGraph) -> u32 {
     }
 }
 
+fn guard_cmp(
+    g: &mut PrimGraph,
+    bb: BlockId,
+    pred: CmpPred,
+    lhs: ValueId,
+    rhs: ConstVal,
+    invert: bool,
+) {
+    let c = g.push(bb, PrimOp::Constant { val: rhs });
+    let cond = g.compare(bb, pred, lhs, c);
+    g.push_void(
+        bb,
+        PrimOp::Guard {
+            cond,
+            invert,
+            reason: 1,
+        },
+    );
+}
+
+fn guard_if(
+    g: &mut PrimGraph,
+    cur: &mut BlockId,
+    take: (CmpPred, ValueId, ConstVal),
+    chk: (CmpPred, ValueId, ConstVal),
+) {
+    let tc = g.push(*cur, PrimOp::Constant { val: take.2 });
+    let cond = g.compare(*cur, take.0, take.1, tc);
+    let (chk_bb, cont_bb) = (g.add_block(), g.add_block());
+    let old = std::mem::replace(
+        &mut g.blocks[*cur].term,
+        Terminator::BranchIf {
+            cond,
+            then_bb: chk_bb,
+            then_args: vec![],
+            else_bb: cont_bb,
+            else_args: vec![],
+        },
+    );
+    guard_cmp(g, chk_bb, chk.0, chk.1, chk.2, false);
+    g.set_term(
+        chk_bb,
+        Terminator::Jump {
+            target: cont_bb,
+            args: vec![],
+        },
+    );
+    g.set_term(cont_bb, old);
+    *cur = cont_bb;
+}
+
+/// Lower Python domain guards (math, div/rem, shifts, `f64->i64`) once into inline `PrimOp::Guard`.
+pub fn lower_domain_guards(g: &mut PrimGraph) {
+    use {BinaryOp as B, CmpPred as C, ConstVal as K, MathGuard as M, UnaryOp as U, ValType as T};
+    if g.domain_guards_lowered {
+        return;
+    }
+    g.domain_guards_lowered = true;
+    let mut const_i64 = SecondaryMap::<ValueId, Option<i64>>::new();
+    for inst in g.insts.values() {
+        if let (PrimOp::Constant { val: K::I64(c) }, Some((v, _))) = (inst.op, inst.result) {
+            const_i64[v] = Some(c);
+        }
+    }
+    let inf = K::f64(f64::INFINITY);
+    for bb in g.blocks.keys().collect::<Vec<_>>() {
+        let orig = std::mem::take(&mut g.blocks[bb].insts);
+        let mut cur = bb;
+        for iid in orig {
+            match g.insts[iid].op {
+                PrimOp::Unary {
+                    op: U::Math(m),
+                    val,
+                } => {
+                    let mg = m.guard();
+                    let x = match mg {
+                        M::Finite | M::Unit | M::OpenUnit | M::AbsExpMax(_) => {
+                            g.unary(cur, U::Abs, val)
+                        }
+                        M::None | M::NonNeg | M::Pos | M::GeOne | M::GtNegOne | M::ExpMax(_) => val,
+                    };
+                    match mg {
+                        M::None => {}
+                        M::NonNeg => guard_cmp(g, cur, C::Lt, x, K::f64(0.0), true),
+                        M::Pos => guard_cmp(g, cur, C::Le, x, K::f64(0.0), true),
+                        M::GeOne => guard_cmp(g, cur, C::Lt, x, K::f64(1.0), true),
+                        M::GtNegOne => guard_cmp(g, cur, C::Le, x, K::f64(-1.0), true),
+                        M::Finite => guard_cmp(g, cur, C::Eq, x, inf, true),
+                        M::Unit => guard_cmp(g, cur, C::Gt, x, K::f64(1.0), true),
+                        M::OpenUnit => guard_cmp(g, cur, C::Ge, x, K::f64(1.0), true),
+                        M::ExpMax(b) | M::AbsExpMax(b) => {
+                            guard_if(g, &mut cur, (C::Gt, x, K::F64(b)), (C::Eq, x, inf))
+                        }
+                    }
+                }
+                PrimOp::Binary { op, lhs, rhs } => match (g.value_types[lhs], op) {
+                    (T::F64, B::Div | B::FloorDiv | B::Mod) => {
+                        guard_cmp(g, cur, C::Ne, rhs, K::f64(0.0), false)
+                    }
+                    (T::I64, B::FloorDiv | B::Mod) => {
+                        guard_cmp(g, cur, C::Ne, rhs, K::I64(0), false);
+                        if !const_i64[rhs].is_some_and(|c| c != -1) {
+                            let (take, chk) =
+                                ((C::Eq, rhs, K::I64(-1)), (C::Ne, lhs, K::I64(i64::MIN)));
+                            guard_if(g, &mut cur, take, chk);
+                        }
+                    }
+                    (T::I64, B::Shl) => {
+                        guard_cmp(g, cur, C::Ge, rhs, K::I64(0), false);
+                        guard_cmp(g, cur, C::Lt, rhs, K::I64(64), false);
+                    }
+                    (T::I64, B::Shr) => guard_cmp(g, cur, C::Ge, rhs, K::I64(0), false),
+                    _ => {}
+                },
+                PrimOp::Cast { to: T::I64, val } if g.value_types[val] == T::F64 => {
+                    guard_cmp(g, cur, C::Ge, val, K::F64(F64_I64_MIN_BITS), false);
+                    guard_cmp(g, cur, C::Lt, val, K::F64(F64_I64_MAX_BITS), false);
+                }
+                PrimOp::Param { .. }
+                | PrimOp::Constant { .. }
+                | PrimOp::Unary { .. }
+                | PrimOp::Compare { .. }
+                | PrimOp::Cast { .. }
+                | PrimOp::Guard { .. }
+                | PrimOp::SafepointPoll { .. } => {}
+            }
+            g.blocks[cur].insts.push(iid);
+        }
+    }
+}
+
 /// Run the fused Turboshaft/aegraph SSA reducer + CFG pruning + DCE to monotone fixed point.
 pub fn optimize_graph(g: &mut PrimGraph) -> OptStats {
     debug_assert_eq!(verify_graph(g), Ok(()));
     let count = |g: &PrimGraph| g.blocks.values().map(|b| b.insts.len() as u32 + 1).sum();
     let (nodes_before, mut guards_hoisted_licm) = (count(g), 0u32);
+    const_fold(g);
+    lower_domain_guards(g);
     loop {
         let (mut ch, h) = elaborate(g, FOLD | GVN | LICM);
         guards_hoisted_licm += h;

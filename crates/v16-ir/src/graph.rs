@@ -123,6 +123,7 @@ pub struct PrimGraph {
     pub insts: PrimaryMap<InstId, Inst>,
     pub blocks: PrimaryMap<BlockId, Block>,
     pub entry: BlockId,
+    pub domain_guards_lowered: bool,
 }
 
 impl PrimGraph {
@@ -135,6 +136,7 @@ impl PrimGraph {
             insts: PrimaryMap::new(),
             blocks,
             entry,
+            domain_guards_lowered: false,
         }
     }
 
@@ -246,7 +248,14 @@ impl PrimGraph {
     }
 
     pub fn guard(&mut self, bb: BlockId, cond: ValueId, reason: u32) -> InstId {
-        self.push_void(bb, PrimOp::Guard { cond, reason })
+        self.push_void(
+            bb,
+            PrimOp::Guard {
+                cond,
+                invert: false,
+                reason,
+            },
+        )
     }
 
     pub fn safepoint(&mut self, bb: BlockId) -> InstId {

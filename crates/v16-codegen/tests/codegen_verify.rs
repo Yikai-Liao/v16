@@ -188,6 +188,147 @@ fn guard_dual_isa_fused_and_unfused() {
 }
 
 #[test]
+fn guard_all_preds_and_invert() {
+    let preds = [
+        CmpPred::Eq,
+        CmpPred::Ne,
+        CmpPred::Lt,
+        CmpPred::Le,
+        CmpPred::Gt,
+        CmpPred::Ge,
+    ];
+    let i_vals = [i64::MIN, -1, 0, 3, 5, i64::MAX];
+    let f_vals = [
+        f64::NAN,
+        f64::NEG_INFINITY,
+        -1.5,
+        -0.0,
+        0.0,
+        1.5,
+        f64::INFINITY,
+    ];
+    for pred in preds {
+        for invert in [false, true] {
+            let mut gi = PrimGraph::new_i64(2);
+            let (e, x, y) = (gi.entry, gi.param(gi.entry, 0), gi.param(gi.entry, 1));
+            let c = gi.compare(e, pred, x, y);
+            gi.push_void(
+                e,
+                PrimOp::Guard {
+                    cond: c,
+                    invert,
+                    reason: 1,
+                },
+            );
+            gi.set_term(e, Terminator::Return(x));
+            let _ = compile_graph(&gi, TargetArch::AArch64).expect("a64 i64 guard");
+            let _ = compile_graph(&gi, TargetArch::X86_64).expect("x86 i64 guard");
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            for (&a, &b) in i_vals.iter().zip([0, -1, 0, 3, 2, i64::MAX].iter()) {
+                assert_matches_ref(&gi, &[Val::I64(a), Val::I64(b)], 16);
+            }
+
+            let mut gf = PrimGraph::new(vec![ValType::F64, ValType::F64]);
+            let (fe, fx, fy) = (gf.entry, gf.param(gf.entry, 0), gf.param(gf.entry, 1));
+            let fc = gf.compare(fe, pred, fx, fy);
+            gf.push_void(
+                fe,
+                PrimOp::Guard {
+                    cond: fc,
+                    invert,
+                    reason: 1,
+                },
+            );
+            gf.set_term(fe, Terminator::Return(fx));
+            let _ = compile_graph(&gf, TargetArch::AArch64).expect("a64 f64 guard");
+            let _ = compile_graph(&gf, TargetArch::X86_64).expect("x86 f64 guard");
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            for &a in &f_vals {
+                for &b in &[f64::NAN, -0.0, 0.0, 1.5, f64::INFINITY] {
+                    assert_matches_ref(&gf, &[Val::F64(a), Val::F64(b)], 16);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn domain_guards_edges_dual_isa() {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        // FloorDiv / Mod: rhs == 0, MIN / -1, MIN / 2, negative remainders
+        for op in [BinaryOp::FloorDiv, BinaryOp::Mod] {
+            let mut g = PrimGraph::new_i64(2);
+            let (e, a, b) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
+            let r = g.binary(e, op, a, b);
+            g.set_term(e, Terminator::Return(r));
+            for (x, y) in [
+                (i64::MIN, -1),
+                (i64::MIN + 1, -1),
+                (i64::MIN, 2),
+                (7, 0),
+                (-7, 3),
+                (7, -3),
+            ] {
+                assert_matches_ref(&g, &[Val::I64(x), Val::I64(y)], 32);
+            }
+        }
+        // Shl / Shr: negative shift, 64, 100
+        for op in [BinaryOp::Shl, BinaryOp::Shr] {
+            let mut g = PrimGraph::new_i64(2);
+            let (e, a, b) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
+            let r = g.binary(e, op, a, b);
+            g.set_term(e, Terminator::Return(r));
+            for (x, s) in [(-5, -1), (1, 0), (1, 62), (1, 63), (1, 64), (-8, 100)] {
+                assert_matches_ref(&g, &[Val::I64(x), Val::I64(s)], 32);
+            }
+        }
+        // Cast f64 -> i64: NaN, ±inf, -2^63, 2^63
+        let mut gc = PrimGraph::new(vec![ValType::F64]);
+        let (ce, x) = (gc.entry, gc.param(gc.entry, 0));
+        let ci = gc.cast(ce, ValType::I64, x);
+        gc.set_term(ce, Terminator::Return(ci));
+        for v in [
+            f64::NAN,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            -9_223_372_036_854_775_808.0,
+            9_223_372_036_854_775_808.0,
+            -0.0,
+        ] {
+            assert_matches_ref(&gc, &[Val::F64(v)], 16);
+        }
+        // Math1 domain edges: sqrt(-0.0), exp(inf), exp(1000.0), sin(nan), sin(inf)
+        for (m, vals) in [
+            (Math1::Sqrt, &[-0.0, 0.0, -1.0, f64::NAN, 4.0][..]),
+            (
+                Math1::Exp,
+                &[f64::NEG_INFINITY, f64::INFINITY, 1000.0, f64::NAN, 1.0][..],
+            ),
+            (
+                Math1::Sinh,
+                &[f64::NEG_INFINITY, f64::INFINITY, 1000.0, f64::NAN, 0.5][..],
+            ),
+            (
+                Math1::Sin,
+                &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.5][..],
+            ),
+            (Math1::Log, &[-0.0, 0.0, -1.0, f64::NAN, 2.0][..]),
+            (Math1::Asin, &[-1.5, -1.0, 1.0, 1.5, f64::NAN][..]),
+            (Math1::Atanh, &[-1.0, 0.0, 1.0, f64::NAN][..]),
+        ] {
+            let mut gm = PrimGraph::new(vec![ValType::F64]);
+            let (me, mx) = (gm.entry, gm.param(gm.entry, 0));
+            let mr = gm.unary(me, UnaryOp::Math(m), mx);
+            gm.set_term(me, Terminator::Return(mr));
+            for &v in vals {
+                assert_matches_ref(&gm, &[Val::F64(v)], 32);
+            }
+        }
+    }
+}
+
+#[test]
 fn cmp_pred_and_basis_metadata() {
     assert_eq!(PRIM_OP_NAMES.len(), 8);
     assert_eq!(
@@ -198,6 +339,7 @@ fn cmp_pred_and_basis_metadata() {
     assert_eq!(
         PrimOp::Guard {
             cond: v16_ir::ValueId::from_u32(0),
+            invert: false,
             reason: 1
         }
         .category(),
@@ -206,6 +348,7 @@ fn cmp_pred_and_basis_metadata() {
     assert_eq!(
         PrimOp::Guard {
             cond: v16_ir::ValueId::from_u32(0),
+            invert: false,
             reason: 1
         }
         .effect(),

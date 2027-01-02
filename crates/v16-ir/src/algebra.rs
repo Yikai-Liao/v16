@@ -260,11 +260,16 @@ pub fn eval_binary(op: BinaryOp, lhs: Val, rhs: Val) -> Option<Val> {
     }
 }
 
+/// IEEE-754 bit patterns of `-2^63` and `+2^63` bounding exact `f64 -> i64` truncation.
+pub const F64_I64_MIN_BITS: u64 = 0xC3E0_0000_0000_0000;
+pub const F64_I64_MAX_BITS: u64 = 0x43E0_0000_0000_0000;
+
 /// Evaluate a verified scalar cast; returns `None` when native code must deopt.
 pub fn eval_cast(val: Val, to: ValType) -> Option<Val> {
     match (val, to) {
         (Val::I64(x), ValType::F64) => Some(Val::F64(x as f64)),
-        (Val::F64(x), ValType::I64) => (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
+        (Val::F64(x), ValType::I64) => (f64::from_bits(F64_I64_MIN_BITS)
+            ..f64::from_bits(F64_I64_MAX_BITS))
             .contains(&x)
             .then_some(Val::I64(x as i64)),
         (Val::Bool(b), ValType::I64) => Some(Val::I64(i64::from(b))),
