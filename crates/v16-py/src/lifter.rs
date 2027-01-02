@@ -30,7 +30,7 @@ const MAX_LIVENESS_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Default)]
 pub struct WatchedEpoch {
     seq: AtomicU64,
-    waiters: Mutex<Vec<(usize, u64)>>,
+    waiters: Mutex<BTreeSet<(usize, u64)>>,
 }
 
 impl WatchedEpoch {
@@ -44,16 +44,24 @@ impl WatchedEpoch {
         if self.seq.load(Ordering::Acquire) != expected {
             return false;
         }
-        if !w.contains(&waiter) {
-            w.push(waiter);
-        }
+        w.insert(waiter);
         true
+    }
+
+    pub fn unwait(&self, waiter: (usize, u64)) {
+        let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        w.remove(&waiter);
     }
 
     pub fn bump(&self) -> Vec<(usize, u64)> {
         let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         self.seq.fetch_add(1, Ordering::Release);
-        std::mem::take(&mut *w)
+        std::mem::take(&mut *w).into_iter().collect()
+    }
+
+    #[cfg(test)]
+    pub fn waiter_len(&self) -> usize {
+        self.waiters.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -62,6 +70,10 @@ pub enum LiftErr {
     BudgetExhausted(&'static str),
     UnsupportedExceptionTable,
     UnsupportedGlobal {
+        reason: String,
+        watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    },
+    UnsupportedSigGlobal {
         reason: String,
         watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     },
@@ -81,6 +93,7 @@ impl LiftErr {
                 "unsupported exception table (non-empty co_exceptiontable)"
             }
             Self::UnsupportedGlobal { reason, .. }
+            | Self::UnsupportedSigGlobal { reason, .. }
             | Self::UnsupportedArgTypes(reason)
             | Self::Retryable { reason, .. }
             | Self::Structural(reason) => reason,
@@ -710,12 +723,8 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         };
         let raw = obj.as_ptr();
         if let Some(b) = island::classify_builtin(&obj) {
-            if matches!(b, BuiltinKind::Abs) {
-                for (ep, snap) in &fail_eps {
-                    if !self.abs_eps.iter().any(|(e, _)| Arc::ptr_eq(e, ep)) {
-                        self.abs_eps.push((Arc::clone(ep), *snap));
-                    }
-                }
+            if matches!(b, BuiltinKind::Abs | BuiltinKind::Int | BuiltinKind::Float) {
+                merge_epochs(&mut self.abs_eps, &fail_eps);
             }
             Ok(StackSlot::Static(StaticSlot::Builtin(b)))
         } else if CanonicalBuiltins::is_obj(&self.canon.math_mod, raw) {
@@ -1617,18 +1626,22 @@ fn const_key(val: ConstVal) -> (ValType, u64) {
     }
 }
 
+fn merge_epochs(dst: &mut Vec<(Arc<WatchedEpoch>, u64)>, src: &[(Arc<WatchedEpoch>, u64)]) {
+    for (ep, snap) in src {
+        if !dst.iter().any(|(e, _)| Arc::ptr_eq(e, ep)) {
+            dst.push((Arc::clone(ep), *snap));
+        }
+    }
+}
+
 fn global_err(
     global_vals: &BTreeMap<ValueId, Vec<(Arc<WatchedEpoch>, u64)>>,
     esc_globals: &[ValueId],
 ) -> LiftErr {
-    let mut watched_epochs: Vec<(Arc<WatchedEpoch>, u64)> = Vec::new();
+    let mut watched_epochs = Vec::new();
     for gv in esc_globals {
         if let Some(eps) = global_vals.get(gv) {
-            for (ep, snap) in eps {
-                if !watched_epochs.iter().any(|(e, _)| Arc::ptr_eq(e, ep)) {
-                    watched_epochs.push((Arc::clone(ep), *snap));
-                }
-            }
+            merge_epochs(&mut watched_epochs, eps);
         }
     }
     LiftErr::UnsupportedGlobal {
@@ -1864,31 +1877,18 @@ fn build_ret_kind_stats(
             let mut const_slots: BTreeMap<ConstKey, usize> = BTreeMap::new();
             let mut val_slots: BTreeMap<ValueId, usize> = BTreeMap::new();
             let mut seen_tup_vals: BTreeSet<ValueId> = BTreeSet::new();
-            let mut param_tys = [false; 2];
-            let mut const_tys = [false; 2];
-            let ty_slot = |t: ValType| match t {
-                ValType::I64 => Some(0),
-                ValType::F64 => Some(1),
-                ValType::Bool => None,
-            };
+            let mut param_tys = [false; 3];
+            let mut const_tys = [false; 3];
             for &v in vals {
                 if !seen_tup_vals.insert(v) {
                     continue;
                 }
                 for &o in &slot_origs[&v] {
                     match o {
-                        RetOrigin::Param(_) => {
-                            if let Some(ti) = ty_slot(graph.value_types[v]) {
-                                param_tys[ti] = true;
-                            }
-                        }
+                        RetOrigin::Param(_) => param_tys[graph.value_types[v] as usize] = true,
                         RetOrigin::Const(ck) if ck.0 != ValType::Bool => {
                             *const_slots.entry(ck).or_default() += 1;
-                            if ck.2 != 0
-                                && let Some(ti) = ty_slot(ck.0)
-                            {
-                                const_tys[ti] = true;
-                            }
+                            const_tys[ck.0 as usize] |= ck.2 != 0;
                         }
                         RetOrigin::Val(uv) if graph.value_types[v] != ValType::Bool => {
                             *val_slots.entry(uv).or_default() += 1;
@@ -1899,11 +1899,18 @@ fn build_ret_kind_stats(
             }
             if is_tuple
                 && seen_tup_vals.len() >= 2
-                && (0..2).any(|ti| param_tys[ti] && const_tys[ti])
+                && [ValType::I64, ValType::F64]
+                    .into_iter()
+                    .any(|t| param_tys[t as usize] && const_tys[t as usize])
             {
-                return Err(LiftErr::UnsupportedArgTypes(
-                    "ambiguous tuple return identity".into(),
-                ));
+                return Err(if abs_eps.is_empty() {
+                    LiftErr::UnsupportedArgTypes("ambiguous tuple return identity".into())
+                } else {
+                    LiftErr::UnsupportedSigGlobal {
+                        reason: "ambiguous tuple return identity".into(),
+                        watched_epochs: abs_eps.to_vec(),
+                    }
+                });
             }
             let mut seen_consts: BTreeMap<ConstKey, u16> = BTreeMap::new();
             let mut seen_vals: BTreeMap<ValueId, u16> = BTreeMap::new();
@@ -1955,15 +1962,16 @@ fn build_ret_kind_stats(
                                             )
                                     )
                                 });
-                            if abs_ambig {
-                                return Err(LiftErr::UnsupportedGlobal {
+                            return Err(if abs_ambig {
+                                LiftErr::UnsupportedSigGlobal {
                                     reason: "ambiguous tuple return identity".into(),
                                     watched_epochs: abs_eps.to_vec(),
-                                });
-                            }
-                            return Err(LiftErr::UnsupportedArgTypes(
-                                "ambiguous tuple return identity".into(),
-                            ));
+                                }
+                            } else {
+                                LiftErr::UnsupportedArgTypes(
+                                    "ambiguous tuple return identity".into(),
+                                )
+                            });
                         }
                         let mut sum = ScalarOrig::default();
                         for &o in orig {

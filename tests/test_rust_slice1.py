@@ -1433,11 +1433,15 @@ class TestReturnIdentityAndCredit(unittest.TestCase):
                 def pair_op2(x: int) -> tuple[int, int]:
                     y = x + 1
                     return y, op2(y)
+
+                def pair_mc(x):
+                    return x, op_mc(100001)
             """),
             ns,
         )
         ns["op"] = int
         ns["op2"] = abs
+        ns["op_mc"] = int
         big = ns["G_BIG"]
         flt = ns["G_FLT"]
         ret_g_big = ns["ret_g_big"]
@@ -1454,6 +1458,7 @@ class TestReturnIdentityAndCredit(unittest.TestCase):
         arg_and_small_i = ns["arg_and_small_i"]
         pair_op = ns["pair_op"]
         pair_op2 = ns["pair_op2"]
+        pair_mc = ns["pair_mc"]
         for fn, want in ((ret_g_big, big), (ret_g_flt, flt), (abs_g, big)):
             got = fn()  # type: ignore[operator]
             self.assertIs(got, want, f"{fn.__name__}() lost global identity")
@@ -1540,14 +1545,58 @@ class TestReturnIdentityAndCredit(unittest.TestCase):
         self.assertIs(p2a, p2b)
         p2_pre = _v16.inspect(pair_op2)
         self.assertEqual(p2_pre["native_ok_returns"], 0, p2_pre)
+        # LWbSj: float call stays native while int signature is blocked by op2=abs.
+        p2f_a, p2f_b = pair_op2(1.5)  # type: ignore[operator]
+        self.assertEqual((p2f_a, p2f_b), (2.5, 2.5))
+        p2_flt = _v16.inspect(pair_op2)
+        self.assertEqual(p2_flt["native_ok_returns"], p2_pre["native_ok_returns"] + 1, p2_flt)
         ns["op2"] = int
+        p2r_a, p2r_b = pair_op2(100000)  # type: ignore[operator]
+        self.assertIs(p2r_a, p2r_b)
         p2c, p2d = pair_op2(100000)  # type: ignore[operator]
         self.assertIs(p2c, p2d)
         p2_post = _v16.inspect(pair_op2)
         self.assertIs(p2_post["compiled"], True, p2_post)
-        self.assertEqual(p2_post["native_ok_returns"], p2_pre["native_ok_returns"] + 1, p2_post)
-        self.assertEqual(p2_post["stock_fallbacks"], p2_pre["stock_fallbacks"], p2_post)
+        self.assertEqual(p2_post["native_ok_returns"], p2_flt["native_ok_returns"] + 1, p2_post)
+        self.assertEqual(p2_post["stock_fallbacks"], p2_flt["stock_fallbacks"] + 1, p2_post)
         self.assertEqual(p2_post["deopt_exits"], 0, p2_post)
+        # LWbSj: mixed-const operand with op_mc=int keeps float native and recovers on op_mc=float.
+        mc_ci = next(c for c in pair_mc.__code__.co_consts if c == 100001)  # type: ignore[attr-defined]
+        mca, mcb = pair_mc(mc_ci)  # type: ignore[operator]
+        self.assertIs(mca, mcb)
+        mc_pre = _v16.inspect(pair_mc)
+        self.assertEqual(mc_pre["native_ok_returns"], 0, mc_pre)
+        mcf_a, mcf_b = pair_mc(1.5)  # type: ignore[operator]
+        self.assertEqual((mcf_a, mcf_b), (1.5, 100001))
+        self.assertIs(type(mcf_a), float)
+        self.assertIs(type(mcf_b), int)
+        mc_flt = _v16.inspect(pair_mc)
+        self.assertEqual(mc_flt["native_ok_returns"], mc_pre["native_ok_returns"] + 1, mc_flt)
+        ns["op_mc"] = float
+        self.assertEqual(pair_mc(100000), (100000, 100001.0))  # type: ignore[operator]
+        mci_a, mci_b = pair_mc(100000)  # type: ignore[operator]
+        self.assertEqual((mci_a, mci_b), (100000, 100001.0))
+        self.assertIs(type(mci_a), int)
+        self.assertIs(type(mci_b), float)
+        mc_post = _v16.inspect(pair_mc)
+        self.assertEqual(mc_post["native_ok_returns"], mc_flt["native_ok_returns"] + 1, mc_post)
+        # LWbSm: churned abs-tuple functions must not block surviving recovery on op mutation.
+        surv_ns: dict[str, object] = {"op_s": abs}
+        exec("def surv(x: int) -> tuple[int, int]:\n    y = x + 1\n    return y, op_s(y)\n", surv_ns)
+        surv = surv_ns["surv"]
+        sa0, sb0 = surv(100000)  # type: ignore[operator]
+        self.assertIs(sa0, sb0)
+        self.assertEqual(_v16.inspect(surv)["native_ok_returns"], 0)
+        for _ in range(250):
+            tmp_ns: dict[str, object] = {}
+            exec("def tf(x: int) -> tuple[int, int]:\n    y = x + 1\n    return y, abs(y)\n", tmp_ns)
+            tf = tmp_ns["tf"]
+            ta, tb = tf(100000)  # type: ignore[operator]
+            self.assertIs(ta, tb)
+        surv_ns["op_s"] = int
+        sa1, sb1 = surv(100000)  # type: ignore[operator]
+        self.assertIs(sa1, sb1)
+        self.assertEqual(_v16.inspect(surv)["native_ok_returns"], 1)
 
     def test_ret_fresh_float_and_range(self) -> None:
         def two_nan() -> tuple[float, float]:
@@ -1712,17 +1761,25 @@ class TestReturnIdentityAndCredit(unittest.TestCase):
         self.assertIs(aca, acb)
         self.assertIn(acb, {aca: 1})
         self.assertEqual(_v16.inspect(ac_fn)["native_ok_returns"], 0)
-        # LWUQ5: 33-arg native arithmetic forces reading param 32 via native ABI, not RetSrc::Arg.
+        # LWUQ5/LWbSq/LWbSr: 33-arg native calc alternates int/float in slot 32 (SigKey::overflow).
         params33 = ", ".join(f"a{i}" for i in range(33))
         c33_ns: dict[str, object] = {}
         exec(f"def calc33({params33}):\n    return a32 + 1\n", c33_ns)
         calc33 = c33_ns["calc33"]
-        args33 = [10 + i for i in range(33)]
+        args33: list[object] = [10 + i for i in range(33)]
         args33[0] = 100
-        args33[32] = 3
-        for _ in (1, 2):
-            self.assertEqual(calc33(*args33), 4)  # type: ignore[operator]
-        assert_native_witness(self, _v16.inspect(calc33), min_calls=2, label="calc33")
+        for call_no, (val, want, want_ty) in enumerate(
+            ((3, 4, int), (3.5, 4.5, float), (7, 8, int), (7.5, 8.5, float)),
+            start=1,
+        ):
+            args33[32] = val
+            got = calc33(*args33)  # type: ignore[operator]
+            ctx = f"call={call_no} arg=32 args={args33!r}: got={got!r} ({type(got).__name__}) want={want!r}"
+            self.assertIs(type(got), want_ty, ctx)
+            self.assertEqual(got, want, ctx)
+        c33_info = _v16.inspect(calc33)
+        assert_native_witness(self, c33_info, min_calls=4, label="calc33")
+        self.assertEqual(len(c33_info["entries"]), 2, c33_info)
         # LV-BR: CheckSmallI64 arg-index boundaries 15, 16, 31 inside DirectHot256 (nargs <= 32).
         for p_idx in (15, 16, 31):
             if p_idx == 31:

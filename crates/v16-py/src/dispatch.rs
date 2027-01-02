@@ -522,6 +522,7 @@ pub struct FnRecord {
     pub specs: Vec<Arc<CompiledFn>>,
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    pub blocked_sigs: FlatMap<SigKey, Vec<(Arc<WatchedEpoch>, u64)>>,
     pub retry_math_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     pub blocked_fuel_epoch: Option<u64>,
     pub blocked_size_epoch: u64,
@@ -538,6 +539,12 @@ pub struct FnRecord {
 impl FnRecord {
     fn is_blocked(&self) -> bool {
         !self.blocked_epochs.is_empty() && epochs_valid(&self.blocked_epochs)
+    }
+
+    fn is_sig_blocked(&self, sig: &SigKey) -> bool {
+        self.blocked_sigs
+            .get(sig)
+            .is_some_and(|deps| epochs_valid(deps))
     }
 
     fn retry_math_blocked(&self, math_exact: bool) -> bool {
@@ -559,6 +566,7 @@ impl FnRecord {
 
     fn should_compile_sig(&self, budget: &CompileBudget, sig: &SigKey) -> bool {
         !self.is_blocked()
+            && !self.is_sig_blocked(sig)
             && !self.is_fuel_blocked(budget)
             && !self.is_size_blocked(budget, sig)
             && !self.rejected_sigs.contains(sig)
@@ -645,6 +653,7 @@ impl FnRecord {
         }
         self.qualname.get_or_insert_with(|| qname.to_owned());
         self.blocked_epochs.clear();
+        self.blocked_sigs.remove(&new_c.sig);
         self.retry_math_epochs.clear();
         self.blocked_fuel_epoch = None;
         self.remove_size_block(budget, &new_c.sig);
@@ -1470,6 +1479,39 @@ fn build_compiled(
     Ok((Arc::new(comp), fn_qualname(py, f), ticket))
 }
 
+type EpSnap = (Arc<WatchedEpoch>, u64);
+type WaitRec = (u64, Vec<EpSnap>);
+
+fn unwait_rec(key: usize, rec: Option<WaitRec>) {
+    if let Some((fid, eps)) = rec {
+        eps.iter().for_each(|(ep, _)| ep.unwait((key, fid)));
+    }
+}
+
+fn take_wait(r: &mut FnRecord) -> Option<WaitRec> {
+    (!r.blocked_epochs.is_empty()).then(|| (r.fn_id, std::mem::take(&mut r.blocked_epochs)))
+}
+
+fn reject_sig(r: &mut FnRecord, sig: Option<SigKey>) {
+    if let Some(s) = sig
+        && !r.rejected_sigs.contains(&s)
+        && r.rejected_sigs.len() < MAX_SPECS_PER_FN
+    {
+        r.rejected_sigs.push(s);
+    }
+}
+
+fn take_record_for_destroy(
+    reg: &mut FlatMap<usize, FnRecord>,
+    retired: &FnCounters,
+    key: usize,
+) -> Option<FnRecord> {
+    let rem = reg.remove(&key)?;
+    rem.counters.merge_into(retired);
+    rem.mark_specs_retired();
+    Some(rem)
+}
+
 fn record_compile_failure(
     key: usize,
     start_epoch: u64,
@@ -1477,7 +1519,7 @@ fn record_compile_failure(
     err: LiftErr,
     auto: bool,
 ) -> bool {
-    let (veto, in_verify, wait) = {
+    let (veto, in_verify, wait, old_wait) = {
         let mut reg = engine().registry.lock();
         let Some(r) = reg.get_mut(&key) else {
             return false;
@@ -1498,48 +1540,60 @@ fn record_compile_failure(
                     island::hot_bump();
                     drop(stale);
                 }
-                (true, in_v, None)
+                (true, in_v, None, take_wait(r))
             }
             // Static per-code liveness DoS ceiling (`MAX_LIVENESS_BYTES`), distinct from dynamic
             // engine budgets (`BuildFail::Budget`); unhooks monsters.
             LiftErr::BudgetExhausted(_) => {
                 if r.specs.is_empty() {
                     r.uncompilable = true;
-                    (true, in_v, None)
+                    (true, in_v, None, take_wait(r))
                 } else {
-                    (false, in_v, None)
+                    (false, in_v, None, None)
                 }
             }
             LiftErr::UnsupportedArgTypes(_) => {
-                if let Some(s) = sig
-                    && !r.rejected_sigs.contains(&s)
-                    && r.rejected_sigs.len() < MAX_SPECS_PER_FN
-                {
-                    r.rejected_sigs.push(s);
-                }
+                reject_sig(r, sig);
                 let unhook = auto && r.bump_unsupported_miss(false);
-                (unhook, in_v, None)
+                (unhook, in_v, None, None)
             }
             LiftErr::Retryable { watched_epochs, .. } => {
                 r.retry_math_epochs = watched_epochs;
-                (false, in_v, None)
+                (false, in_v, None, None)
+            }
+            LiftErr::UnsupportedSigGlobal { watched_epochs, .. } => {
+                if let Some(s) = sig {
+                    if watched_epochs.is_empty() {
+                        reject_sig(r, Some(s));
+                    } else {
+                        r.blocked_sigs.insert(s, watched_epochs);
+                    }
+                }
+                (false, in_v, None, None)
             }
             LiftErr::UnsupportedGlobal { watched_epochs, .. } => {
                 r.recompiles = r.recompiles.saturating_add(1);
                 if r.recompiles >= MAX_RECOMPILES_PER_FN || watched_epochs.is_empty() {
                     r.uncompilable = true;
-                    (true, in_v, None)
+                    (true, in_v, None, take_wait(r))
                 } else {
                     let wait = (is_gil() && !in_v).then(|| (r.fn_id, watched_epochs.clone()));
+                    let old = take_wait(r);
                     r.blocked_epochs = watched_epochs;
-                    (false, in_v, wait)
+                    (false, in_v, wait, old)
                 }
             }
         }
     };
-    !in_verify
-        && (veto
-            || wait.is_some_and(|(fid, eps)| eps.iter().all(|(e, s)| e.wait_if_eq(*s, (key, fid)))))
+    unwait_rec(key, old_wait);
+    let waited_ok = wait.as_ref().is_some_and(|(fid, eps)| {
+        let ok = eps.iter().all(|(e, s)| e.wait_if_eq(*s, (key, *fid)));
+        if !ok {
+            unwait_rec(key, Some((*fid, eps.clone())));
+        }
+        ok
+    });
+    !in_verify && (veto || waited_ok)
 }
 
 fn log_budget_block(block: &BudgetBlock) {
@@ -1667,6 +1721,7 @@ fn dispatch_slow(
         .and_then(|c| c.math_mod.as_ref())
         .is_none_or(|m| island::is_exact_module(m.bind(py)));
     let mut in_verify = false;
+    let mut stale_wait = None;
     let (found, compile_args, orig_vc, restore) = {
         let mut reg = eng.registry.lock();
         if let Some(rec) = reg.get_mut(&key) {
@@ -1714,7 +1769,8 @@ fn dispatch_slow(
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                             .is_ok()
                         {
-                            rec.blocked_epochs.clear();
+                            stale_wait = take_wait(rec);
+                            rec.blocked_sigs.remove(&s);
                             rec.retry_math_epochs.clear();
                             rec.blocked_fuel_epoch = None;
                             rec.remove_size_block(&eng.budget, &s);
@@ -1749,6 +1805,7 @@ fn dispatch_slow(
             (None, None, island::fn_stock_vectorcall(), false)
         }
     };
+    unwait_rec(key, stale_wait);
     let was_found = found.is_some();
     let (comp, counters) = match (found, compile_args) {
         (Some(pair), _) => pair,
@@ -2028,16 +2085,14 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                 attach_function(unsafe { Python::assume_attached() }, fptr);
             }
             island::FUNC_EV_DESTROY => {
-                let rem = eng.registry.lock().remove(&key);
-                if let Some(ref r) = rem {
-                    r.counters.merge_into(&eng.retired);
-                    r.mark_specs_retired();
-                }
+                let rem = take_record_for_destroy(&mut eng.registry.lock(), &eng.retired, key);
                 island::hot_bump();
-                drop(rem);
+                if let Some(mut r) = rem {
+                    unwait_rec(key, take_wait(&mut r));
+                }
             }
             island::FUNC_EV_INVALIDATE => {
-                let (restore, stale) = match eng.registry.lock().get_mut(&key) {
+                let (restore, stale, old_wait) = match eng.registry.lock().get_mut(&key) {
                     Some(r) => {
                         r.fn_epoch = r.fn_epoch.wrapping_add(1);
                         let stale = if !r.specs.is_empty() {
@@ -2048,17 +2103,19 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                         } else {
                             Vec::new()
                         };
-                        r.blocked_epochs.clear();
+                        let old = take_wait(r);
+                        r.blocked_sigs.clear();
                         r.retry_math_epochs.clear();
                         r.clear_budget_blocks();
                         r.rejected_sigs.clear();
                         r.unsupported_misses = 0;
                         r.uncompilable = true;
-                        (Some(r.orig_vc), stale)
+                        (Some(r.orig_vc), stale, old)
                     }
-                    None => (None, Vec::new()),
+                    None => (None, Vec::new(), None),
                 };
                 island::hot_bump();
+                unwait_rec(key, old_wait);
                 drop(stale);
                 if let Some(orig_vc) = restore {
                     island::fn_set_vectorcall(fptr, orig_vc);
@@ -2103,6 +2160,7 @@ extern "C" fn dict_watcher_cb(event: u32, dict: *mut PyObj, key_obj: *mut PyObj)
             island::hot_bump();
         }
         if !waiters.is_empty() && is_gil() && eng.enabled.load(Ordering::Acquire) {
+            let mut old_waits = Vec::new();
             let to_rehook: Vec<_> = {
                 let mut reg = eng.registry.lock();
                 waiters
@@ -2110,12 +2168,13 @@ extern "C" fn dict_watcher_cb(event: u32, dict: *mut PyObj, key_obj: *mut PyObj)
                     .filter_map(|(fk, fid)| {
                         let r = reg.get_mut(&fk)?;
                         (r.fn_id == fid && !r.uncompilable).then(|| {
-                            r.blocked_epochs.clear();
+                            old_waits.push((fk, take_wait(r)));
                             (fk, hook_vc())
                         })
                     })
                     .collect()
             };
+            old_waits.into_iter().for_each(|(fk, w)| unwait_rec(fk, w));
             apply_vectorcalls(to_rehook);
         }
     })
@@ -2142,17 +2201,19 @@ pub(crate) fn enable(
     eng.enabled.store(true, Ordering::Release);
 
     if is_gil() {
+        let mut old_waits = Vec::new();
         let rehook: Vec<_> = eng
             .registry
             .lock()
             .iter_mut()
             .filter_map(|(&k, r)| {
                 if !r.is_blocked() {
-                    r.blocked_epochs.clear();
+                    old_waits.push((k, take_wait(r)));
                 }
                 r.can_hook().then_some((k, hook_vc()))
             })
             .collect();
+        old_waits.into_iter().for_each(|(k, w)| unwait_rec(k, w));
         apply_vectorcalls(rehook);
     }
     let cg = caller_globals.map_or(ptr::null_mut(), Bound::as_ptr);
@@ -2995,6 +3056,46 @@ mod tests {
         );
         budget.set_max_code_bytes(None);
         assert!(rec.should_compile_sig(&budget, &mk_key(0, 1)));
+    }
+
+    #[test]
+    fn watched_epoch_churn_no_leak() {
+        let (ep_a, ep_b) = (
+            Arc::new(WatchedEpoch::default()),
+            Arc::new(WatchedEpoch::default()),
+        );
+        let (survivor_key, survivor_id) = (0xdead_0001usize, 42_000u64);
+        assert!(ep_a.wait_if_eq(0, (survivor_key, survivor_id)));
+        assert!(ep_b.wait_if_eq(0, (survivor_key, survivor_id)));
+        let (mut reg, retired) = (FlatMap::default(), FnCounters::default());
+        let mut counts = Vec::new();
+        for n in [200usize, 1000usize] {
+            for i in 0..n {
+                let (k, fid) = (0xbeef_0000usize + i, 50_000u64 + i as u64);
+                let deps = vec![(Arc::clone(&ep_a), 0), (Arc::clone(&ep_b), 0)];
+                reg.insert(
+                    k,
+                    FnRecord {
+                        fn_id: fid,
+                        blocked_epochs: deps,
+                        ..FnRecord::default()
+                    },
+                );
+                assert!(ep_a.wait_if_eq(0, (k, fid)));
+                assert!(ep_b.wait_if_eq(0, (k, fid)));
+                if let Some(mut r) = take_record_for_destroy(&mut reg, &retired, k) {
+                    unwait_rec(k, take_wait(&mut r));
+                }
+            }
+            counts.push((ep_a.waiter_len(), ep_b.waiter_len()));
+        }
+        assert_eq!(counts, vec![(1, 1), (1, 1)]);
+        assert_eq!(ep_a.bump(), vec![(survivor_key, survivor_id)]);
+        unwait_rec(
+            survivor_key,
+            Some((survivor_id, vec![(Arc::clone(&ep_b), 0)])),
+        );
+        assert_eq!((ep_a.waiter_len(), ep_b.waiter_len()), (0, 0));
     }
 
     #[test]
