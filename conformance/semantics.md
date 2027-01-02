@@ -7,7 +7,7 @@ Every pass in `crates/` preserves these contracts on stock CPython 3.15+/3.15t.
 V16 must match stock CPython (`with v16.disabled():`) in return type/value, mutations, and exceptions.
 
 - **Exact scalars.** Speculative `int64` guards overflow and deopt to `PyLong` before observable writes. Floats follow IEEE-754 `double` (signed zero, NaN, infinity).
-- **Internal-API island.** `-DPy_BUILD_CORE=1` is passed solely to `crates/v16-py/c_island/py315.c`. It provides bytecode normalization, exact unboxers, and `eval_breaker` polling (`v16_handle_pending_eval`) for signals and `sys.monitoring`.
+- **Internal-API island.** `-DPy_BUILD_CORE=1` is passed solely to `crates/v16-py/c_island/py315.c`. It provides bytecode normalization, exact unboxers, and `eval_breaker` snapshots (`v16_eval_breaker_snapshot`) for signals and `sys.monitoring`.
 - **Hints are priors.** Annotations never skip runtime guards.
 
 ## ABI and Vectorcall

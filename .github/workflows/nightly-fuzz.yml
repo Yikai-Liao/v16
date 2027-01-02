@@ -126,6 +126,7 @@ jobs:
           set -euo pipefail
           python3 - << 'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
+          import math
           import os
 
           shard = os.environ["SHARD"]
@@ -141,8 +142,14 @@ jobs:
 
           print(f"- **Seed**: `{r['seed']}` | **Profiles**: `{','.join(r.get('profiles', ['scalar']))}`")
           print(f"- **Executed**: `{r['executed']} / {r['count']}` (workers=`{r['workers']}`, chunk=`{r['chunk_size']}`)")
-          print(f"- **Compiled**: `{r['compiled']}` (`{r['compiled_pct']:.1f}%`)")
+          print(f"- **Compiled**: `{r['compiled']}` (`{r['compiled_pct']:.1f}%`)" if isinstance(r.get("compiled_pct"), (int, float)) and not isinstance(r.get("compiled_pct"), bool) else f"- **Compiled**: `{r['compiled']}` (`{r.get('compiled_pct')!r}`)")
           print(f"- **Opcodes covered**: `{r.get('opcodes_covered', 0)} / {r.get('opcodes_total', 0)}`")
+          if fb := r.get("feedback"):
+              print(
+                  f"- **Feedback**: `{fb['executed']} / {fb['budget']}` "
+                  f"(edges=`{fb['edges']}`, retained=`{fb['retained']}`, "
+                  f"timed_out=`{fb['timed_out']}`, crashed=`{fb['crashed']}`)"
+              )
           print(f"- **Throughput**: `{r['cases_per_s']:.0f} cases/s` (`{r['elapsed_s']:.2f}s`)")
           print(f"- **Total failures**: `{r['total_failures']}` | **Distinct clusters**: `{len(r['failure_records'])}`")
           print(f"- **Timed out**: `{r['timed_out']}` | **Crashed**: `{r['crashed']}`")
@@ -153,6 +160,11 @@ jobs:
                       f"- `{rec['signature']}` (`{rec['kind']}`, occ={rec.get('occurrences', 1)}) "
                       f"— repro: `{rec['repro']}` — {rec['detail']}"
                   )
+          profs = r.get("profiles", ["scalar"])
+          pct = r.get("compiled_pct")
+          valid_pct = isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(pct)
+          if "scalar" in profs and r["executed"] >= 100 and not r["total_failures"] and not r["timed_out"] and not r["crashed"] and not (valid_pct and pct >= 20.0):
+              raise SystemExit(f"compiled_pct sanity floor violated: {pct!r} < 20.0% for profiles={profs}")
           PY
       - name: Run gate mutation self-check (shard 0 x86_64)
         if: matrix.os == 'ubuntu-latest' && matrix.shard == 0
@@ -196,7 +208,7 @@ jobs:
           for i in range(15):
               assert _probe(i) == i * 3 + 1
           st = v16.inspect(_probe)
-          assert st["deopt_exits"] >= 2 and st["native_calls"] >= 1, f"expected forced deopts + native hits under V16_DEOPT_EVERY_N=7, got {st}"
+          assert st["deopt_exits"] >= 2 and st["native_ok_returns"] >= 1, f"expected forced deopts + native returns under V16_DEOPT_EVERY_N=7, got {st}"
           PY
           SEED="$(python3 -c 'import os; print(int(os.environ["BASE_SEED"], 10) * 100 + 80 + int(os.environ["ARCH_OFFSET"], 10))')"
           uv run --no-sync python tools/gate.py --lane fuzz --no-sync -- \
@@ -207,6 +219,53 @@ jobs:
             --profiles all \
             --dedup \
             --json-out fuzz-deopt-report.json
+      - name: Write forced-deopt step summary
+        if: always()
+        env:
+          RUNNER_OS_LABEL: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          python3 - << 'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import math
+          import os
+
+          os_label = os.environ["RUNNER_OS_LABEL"]
+          path = "fuzz-deopt-report.json"
+          print(f"## Forced-Deopt Fuzz ({os_label}, V16_DEOPT_EVERY_N=7)")
+          if not os.path.exists(path):
+              print("No report was produced (build or setup failed before campaign completed).")
+              raise SystemExit(0)
+
+          with open(path, encoding="utf-8") as fh:
+              r = json.load(fh)
+
+          print(f"- **Seed**: `{r['seed']}` | **Profiles**: `{','.join(r.get('profiles', ['scalar']))}`")
+          print(f"- **Executed**: `{r['executed']} / {r['count']}` (workers=`{r['workers']}`, chunk=`{r['chunk_size']}`)")
+          print(f"- **Compiled**: `{r['compiled']}` (`{r['compiled_pct']:.1f}%`)" if isinstance(r.get("compiled_pct"), (int, float)) and not isinstance(r.get("compiled_pct"), bool) else f"- **Compiled**: `{r['compiled']}` (`{r.get('compiled_pct')!r}`)")
+          print(f"- **Opcodes covered**: `{r.get('opcodes_covered', 0)} / {r.get('opcodes_total', 0)}`")
+          if fb := r.get("feedback"):
+              print(
+                  f"- **Feedback**: `{fb['executed']} / {fb['budget']}` "
+                  f"(edges=`{fb['edges']}`, retained=`{fb['retained']}`, "
+                  f"timed_out=`{fb['timed_out']}`, crashed=`{fb['crashed']}`)"
+              )
+          print(f"- **Throughput**: `{r['cases_per_s']:.0f} cases/s` (`{r['elapsed_s']:.2f}s`)")
+          print(f"- **Total failures**: `{r['total_failures']}` | **Distinct clusters**: `{len(r['failure_records'])}`")
+          print(f"- **Timed out**: `{r['timed_out']}` | **Crashed**: `{r['crashed']}`")
+          if r["failure_records"]:
+              print("\n### Clusters")
+              for rec in r["failure_records"][:20]:
+                  print(
+                      f"- `{rec['signature']}` (`{rec['kind']}`, occ={rec.get('occurrences', 1)}) "
+                      f"— repro: `{rec['repro']}` — {rec['detail']}"
+                  )
+          profs = r.get("profiles", ["scalar"])
+          pct = r.get("compiled_pct")
+          valid_pct = isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(pct)
+          if "scalar" in profs and r["executed"] >= 100 and not r["total_failures"] and not r["timed_out"] and not r["crashed"] and not (valid_pct and pct >= 20.0):
+              raise SystemExit(f"compiled_pct sanity floor violated: {pct!r} < 20.0% for profiles={profs}")
+          PY
       - name: Upload forced-deopt fuzz report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
