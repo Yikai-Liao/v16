@@ -267,9 +267,22 @@ class TestLifecycleUaf(unittest.TestCase):
         def helper(a: int, b: int) -> int:
             return a * 3 + b
 
-        n_iters = 4_000_000
-        with _V16.disabled():
-            expected = spin_sum(n_iters, 11)
+        def run_until_alrm(fn: Any, bias: int, fired: list[int], label: str) -> None:
+            # Double iteration count on miss so fast CPUs cannot finish before ITIMER_REAL fires.
+            cur_n = 4_000_000
+            for attempt in range(8):
+                # Multiple of 8: XOR by 7 permutes each 8-element block, so the sum is exact O(1).
+                want = bias + (cur_n * (cur_n - 1)) // 2
+                signal.setitimer(signal.ITIMER_REAL, 0.0005)
+                got = fn(cur_n, bias)
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                self.assertEqual(
+                    got, want, f"{label} attempt={attempt} n={cur_n}: got={got!r} want={want!r}"
+                )
+                if fired[0] > 0:
+                    return
+                cur_n = min(cur_n * 2, 256_000_000)
+            self.fail(f"{label}: SIGALRM never fired mid-JIT-loop (max n={cur_n})")
 
         prev_handler = signal.getsignal(signal.SIGALRM)
         try:
@@ -289,14 +302,7 @@ class TestLifecycleUaf(unittest.TestCase):
             cuts0 = _V16.stats()["cutpoint_hits"]
             arg_bias = 11
             rc0 = sys.getrefcount(arg_bias)
-            for _ in range(8):
-                signal.setitimer(signal.ITIMER_REAL, 0.001)
-                got = spin_sum(n_iters, arg_bias)
-                signal.setitimer(signal.ITIMER_REAL, 0)
-                self.assertEqual(got, expected)
-                if fired1[0] > 0:
-                    break
-            self.assertGreater(fired1[0], 0, "SIGALRM never fired mid-JIT-loop")
+            run_until_alrm(spin_sum, arg_bias, fired1, "round1")
             self.assertGreater(_V16.stats()["cutpoint_hits"], cuts0)
             self.assertEqual(sys.getrefcount(arg_bias), rc0)
             self.assertEqual(watched_fn(10), 10 + ns["STEP"])
@@ -331,14 +337,7 @@ class TestLifecycleUaf(unittest.TestCase):
                         gc.collect()
 
                 signal.signal(signal.SIGALRM, on_alrm_end_verify)
-                for _ in range(8):
-                    signal.setitimer(signal.ITIMER_REAL, 0.001)
-                    got2 = ephem_spin(n_iters, 11)
-                    signal.setitimer(signal.ITIMER_REAL, 0)
-                    self.assertEqual(got2, expected)
-                    if fired2[0] > 0:
-                        break
-                self.assertGreater(fired2[0], 0, "SIGALRM never fired during _end_verify chaos")
+                run_until_alrm(ephem_spin, 11, fired2, "_end_verify chaos")
             finally:
                 if not ended[0]:
                     raw_mod._end_verify(ephem_spin, tok)
