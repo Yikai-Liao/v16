@@ -503,28 +503,49 @@ def check_ratchet(
         if not _is_finite_num(tail_min) or tail_min <= 0:
             failures.append(f"ratchet[tail]: invalid min_tail_speedup {tail_min!r}")
         else:
-            # Prefer full tiers[*].results so invalid rows ranked outside worst_5 cannot hide.
-            case_rows = [r for t in report.get("tiers", ()) for r in t.get("results", ())]
-            if not case_rows:
-                case_rows = list(report.get("worst_5_slowdowns") or ())
-            if not case_rows:
-                failures.append("ratchet[tail]: missing case-level speedup data")
+            # Prefer full tiers[*].results so invalid rows ranked outside worst_5 cannot hide,
+            # and reject partially missing tier results rather than checking only the surviving tier.
+            tiers = list(report.get("tiers") or ())
+            has_any_results = any(t.get("results") is not None for t in tiers)
+            case_rows: list[dict[str, Any]] = []
+            incomplete_tier = False
+            if has_any_results:
+                for t in tiers:
+                    t_results = t.get("results")
+                    if t_results is None:
+                        if t.get("cases") != 0:
+                            incomplete_tier = True
+                        continue
+                    if not isinstance(t_results, (list, tuple)):
+                        incomplete_tier = True
+                        continue
+                    if "cases" in t and (not _is_exact_int(t["cases"]) or t["cases"] != len(t_results)):
+                        incomplete_tier = True
+                        continue
+                    case_rows.extend(t_results)
+            if incomplete_tier:
+                failures.append("ratchet[tail]: incomplete tier results data")
             else:
-                bad_row = next(
-                    (r for r in case_rows if not _is_finite_num(r.get("speedup")) or r["speedup"] <= 0),
-                    None,
-                )
-                if bad_row is not None:
-                    failures.append(
-                        f"ratchet[tail]: invalid case speedup {bad_row.get('id')!r}={bad_row.get('speedup')!r}"
-                    )
+                if not case_rows:
+                    case_rows = list(report.get("worst_5_slowdowns") or ())
+                if not case_rows:
+                    failures.append("ratchet[tail]: missing case-level speedup data")
                 else:
-                    worst = min(case_rows, key=lambda r: (r["speedup"], str(r.get("id", ""))))
-                    if worst["speedup"] < tail_min:
+                    bad_row = next(
+                        (r for r in case_rows if not _is_finite_num(r.get("speedup")) or r["speedup"] <= 0),
+                        None,
+                    )
+                    if bad_row is not None:
                         failures.append(
-                            f"ratchet[tail]: worst case {worst['id']} speedup {worst['speedup']:.4f}x "
-                            f"< min_tail_speedup {tail_min:.4f}x"
+                            f"ratchet[tail]: invalid case speedup {bad_row.get('id')!r}={bad_row.get('speedup')!r}"
                         )
+                    else:
+                        worst = min(case_rows, key=lambda r: (r["speedup"], str(r.get("id", ""))))
+                        if worst["speedup"] < tail_min:
+                            failures.append(
+                                f"ratchet[tail]: worst case {worst['id']} speedup {worst['speedup']:.4f}x "
+                                f"< min_tail_speedup {tail_min:.4f}x"
+                            )
     return failures, warnings, mode
 
 

@@ -961,6 +961,30 @@ class TestAntiCheatGates(unittest.TestCase):
         self.assertEqual((len(fails), len(warns)), (1, 0), (fails, warns))
         self.assertIn("missing case-level speedup data", fails[0])
 
+        # Partially missing tier results must fail instead of validating only the surviving tier,
+        # while summary-only reports (no tier results anywhere) still enforce worst_5_slowdowns.
+        t0_row = dict(ok_rows[0], id="suite/t0_fast/pr_core@serial", speedup=1.20)
+        t1_row = dict(ok_rows[1], id="suite/t1_slow/pr_core@serial", speedup=0.50)
+        tail_rat = {"phase": "diet", "overall": {"min_native_count": 1, "min_geomean_speedup": 1.0}, "min_tail_speedup": 0.75}
+        for mode in ("strict", "refactor"):
+            for drop_tier in (0, 1):
+                tiers_partial = [
+                    {"tier": "t0", "cases": 1, **({} if drop_tier == 0 else {"results": [t0_row]})},
+                    {"tier": "t1", "cases": 1, **({} if drop_tier == 1 else {"results": [t1_row]})},
+                ]
+                partial_rep = dict(ok_rep, tiers=tiers_partial, worst_5_slowdowns=[t1_row])
+                fails, warns, _ = honest_leaderboard.check_ratchet(partial_rep, tail_rat, mode_override=mode)
+                self.assertEqual((len(fails), len(warns)), (1, 0), (mode, drop_tier, fails, warns))
+                self.assertIn("incomplete tier results", fails[0])
+            short_rep = dict(ok_rep, tiers=[{"tier": "t0", "cases": 2, "results": [t0_row]}], worst_5_slowdowns=[t1_row])
+            fails, warns, _ = honest_leaderboard.check_ratchet(short_rep, tail_rat, mode_override=mode)
+            self.assertEqual((len(fails), len(warns)), (1, 0), (mode, fails, warns))
+            self.assertIn("incomplete tier results", fails[0])
+            summary_only_rep = dict(ok_rep, tiers=[{"tier": "t0", "cases": 1}, {"tier": "t1", "cases": 1}], worst_5_slowdowns=[t1_row])
+            fails, warns, _ = honest_leaderboard.check_ratchet(summary_only_rep, tail_rat, mode_override=mode)
+            self.assertEqual((len(fails), len(warns)), (1, 0), (mode, fails, warns))
+            self.assertIn("t1_slow", fails[0])
+
         # Out-of-tier --case IDs, bad --repeats, and --case + --check-ratchet must fail loudly.
         with self.assertRaisesRegex(ValueError, "unknown tiered py315 serial PR case_id"):
             honest_leaderboard.run_leaderboard(case_id="zero_tax_lifecycle/uncompiled_leaf_exact/pr_core@serial")
