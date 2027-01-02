@@ -517,6 +517,17 @@ class TestBenchWorker(unittest.TestCase):
 
                 with self.subTest(loop=label, case="lost_stop_spin"):
                     with (
+                        mock.patch.object(
+                            v16,
+                            "inspect",
+                            side_effect=[
+                                snap(3, 0, 0, 0),
+                                snap(3, 0, 0, 0),
+                                snap(3, 1, 0, 1),
+                                snap(3, 1, 0, 1),
+                                snap(4, 1, 0, 1),
+                            ],
+                        ),
                         mock.patch.object(audit_conformance.threading, "Thread", _SyncThread),
                         mock.patch.object(audit_conformance.time, "sleep", return_value=None),
                         mock.patch.object(sys.monitoring, "register_callback", side_effect=capture_cb),
@@ -526,6 +537,53 @@ class TestBenchWorker(unittest.TestCase):
                             audit_conformance._check_async_monitoring_interrupt(
                                 v16, debug, fn, label, run_n=100
                             )
+        finally:
+            v16.disable()
+
+    def test_ood_rejects_bad_counters(self) -> None:
+        """OOD generalization rejects missing or bool counters on both sum_while and sum_for."""
+        import v16
+        from v16 import debug
+
+        sys.path.insert(0, str(REPO_ROOT / "bench/tools"))
+        try:
+            import audit_conformance
+        finally:
+            sys.path.pop(0)
+
+        clean_info = {
+            "compiled": True,
+            "native_ok_returns": 3,
+            "stock_fallbacks": 0,
+            "deopt_exits": 0,
+            "prim_ir": ["Param", "Unary", "Binary"],
+            "compile_metrics": {"guards_in_loop": 0},
+        }
+        v16.enable(warmup=2)
+        try:
+            for target_fn in ("sum_while", "sum_for"):
+                for key in ("native_ok_returns", "stock_fallbacks", "deopt_exits"):
+                    for mode, bad_val in (("missing", None), ("bool", False)):
+                        bad = dict(clean_info)
+                        if mode == "missing":
+                            bad.pop(key)
+                            pat = f"{target_fn}: missing counter key '{key}'"
+                        else:
+                            bad[key] = bad_val
+                            pat = f"{target_fn}: invalid counter {key}={bad_val!r}"
+                        with self.subTest(fn=target_fn, key=key, mode=mode):
+                            with (
+                                mock.patch.object(
+                                    v16,
+                                    "inspect",
+                                    side_effect=lambda fn, _t=target_fn, _b=bad: _b if fn.__name__ == _t else clean_info,
+                                ),
+                                mock.patch.object(
+                                    audit_conformance, "verify_dual_isa_zero_nop", return_value={}
+                                ),
+                            ):
+                                with self.assertRaisesRegex(AssertionError, pat):
+                                    audit_conformance.verify_ood_generalization(v16, debug)
         finally:
             v16.disable()
 

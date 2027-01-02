@@ -400,9 +400,15 @@ def verify_ood_generalization(v16, debug_mod):
             assert fn(128) == exp
         info = v16.inspect(fn)
         assert info.get('compiled') is True, f'{fn.__name__} failed to compile natively'
-        assert info.get('native_ok_returns', 0) > 0, f'{fn.__name__} had no native returns: {info}'
-        assert info.get('stock_fallbacks', 0) == 0, f'{fn.__name__} fell back to stock: {info}'
-        assert info.get('deopt_exits', 0) == 0, f'{fn.__name__} deopted: {info}'
+        assert _require_counter_int(info, 'native_ok_returns', fn.__name__) > 0, (
+            f'{fn.__name__} had no native returns: {info}'
+        )
+        assert _require_counter_int(info, 'stock_fallbacks', fn.__name__) == 0, (
+            f'{fn.__name__} fell back to stock: {info}'
+        )
+        assert _require_counter_int(info, 'deopt_exits', fn.__name__) == 0, (
+            f'{fn.__name__} deopted: {info}'
+        )
         assert info.get('prim_ir'), f'{fn.__name__} reported empty prim_ir'
         ops = collect_emitted_ops(info['prim_ir'])
         assert 'Unary' in ops, f'{fn.__name__} failed to emit PrimOp::Unary in live prim_ir: {sorted(ops)}'
