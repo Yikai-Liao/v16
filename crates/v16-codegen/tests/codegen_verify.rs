@@ -2628,3 +2628,74 @@ fn post_opt_sqrt_still_guarded() {
         assert_matches_ref(&g, &[Val::F64(4.0)], 16);
     }
 }
+
+#[test]
+fn hoist_folded_div_overflow_deopt() {
+    let mut g = PrimGraph::new_i64(2);
+    let (e, n, y) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
+    let zero = g.const_i64(e, 0);
+    let one = g.const_i64(e, 1);
+    let min = g.const_i64(e, i64::MIN);
+    let fwd = g.add_block();
+    let x_fwd = g.add_block_param(fwd, ValType::I64);
+    let hdr = g.add_block();
+    let body = g.add_block();
+    let exit = g.add_block();
+    let i = g.add_block_param(hdr, ValType::I64);
+    g.set_term(
+        e,
+        Terminator::Jump {
+            target: fwd,
+            args: vec![min],
+        },
+    );
+    g.set_term(
+        fwd,
+        Terminator::Jump {
+            target: hdr,
+            args: vec![zero],
+        },
+    );
+    let _q = g.binary(hdr, BinaryOp::FloorDiv, x_fwd, y);
+    let cond = g.compare(hdr, CmpPred::Lt, i, n);
+    g.set_term(
+        hdr,
+        Terminator::BranchIf {
+            cond,
+            then_bb: body,
+            then_args: vec![],
+            else_bb: exit,
+            else_args: vec![],
+        },
+    );
+    let ni = g.binary(body, BinaryOp::Add, i, one);
+    g.set_term(
+        body,
+        Terminator::Jump {
+            target: hdr,
+            args: vec![ni],
+        },
+    );
+    g.set_term(exit, Terminator::Return(i));
+    v16_ir::optimize_graph(&mut g);
+    let _ = compile_graph(&g, TargetArch::AArch64).expect("a64 folded div");
+    let _ = compile_graph(&g, TargetArch::X86_64).expect("x86 folded div");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let eb = 0usize;
+        let tbl = LibmTable::default();
+        let rt = JitRuntime {
+            eval_breaker_ptr: &eb,
+            clean_eval_breaker: 0,
+            libm_table: &tbl,
+        };
+        for n_val in [0, 2] {
+            assert_eq!(
+                run_host(&g, &[Val::I64(n_val), Val::I64(-1)], &rt).0,
+                STATUS_DEOPT,
+                "n={n_val} y=-1 must deopt"
+            );
+            assert_matches_ref(&g, &[Val::I64(n_val), Val::I64(2)], 64);
+        }
+    }
+}

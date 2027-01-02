@@ -542,7 +542,20 @@ fn elaborate(g: &mut PrimGraph, mode: u8) -> (bool, u32) {
         }
         let cond_r = resolve(&ctx.rep, cond);
         let old_term = g.blocks[ph].term.clone();
-        if !matches!(old_term, Terminator::Jump { .. }) {
+        if !matches!(old_term, Terminator::Jump { .. })
+            || !matches!(
+                &g.blocks[then_bb].term,
+                Terminator::Jump { target, args } if *target == else_bb && args.is_empty()
+            )
+            || !matches!(
+                &g.blocks[bb].term,
+                Terminator::BranchIf {
+                    then_bb: t,
+                    else_bb: e,
+                    ..
+                } if *t == then_bb && *e == else_bb
+            )
+        {
             continue;
         }
         let ph_cont = g.add_block();
