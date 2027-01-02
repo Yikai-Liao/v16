@@ -127,7 +127,7 @@ impl SigKey {
             Some(
                 tags[32..]
                     .iter()
-                    .map(|tag| match tag {
+                    .map(|&t| match t {
                         1 => Some(ValType::I64),
                         2 => Some(ValType::F64),
                         3 => Some(ValType::Bool),
@@ -148,21 +148,18 @@ impl SigKey {
     fn to_vec(&self) -> Vec<ValType> {
         (0..usize::from(self.arity))
             .map(|i| {
-                let tag = if i < 32 {
-                    ((self.inline_tags >> (2 * i)) & 3) as u8
-                } else {
-                    match self.overflow.as_deref().and_then(|v| v.get(i - 32)) {
-                        Some(ValType::I64) => 1,
-                        Some(ValType::F64) => 2,
-                        Some(ValType::Bool) => 3,
-                        None => 0,
+                if i < 32 {
+                    match (self.inline_tags >> (2 * i)) & 3 {
+                        2 => ValType::F64,
+                        3 => ValType::Bool,
+                        _ => ValType::I64,
                     }
-                };
-                match tag {
-                    1 => ValType::I64,
-                    2 => ValType::F64,
-                    3 => ValType::Bool,
-                    _ => ValType::I64,
+                } else {
+                    self.overflow
+                        .as_deref()
+                        .and_then(|v| v.get(i - 32))
+                        .copied()
+                        .unwrap_or(ValType::I64)
                 }
             })
             .collect()
@@ -607,6 +604,13 @@ impl FnRecord {
             && self.recompiles < MAX_RECOMPILES_PER_FN
     }
 
+    fn sync_size_epoch(&mut self, cur: u64) {
+        if self.blocked_size_epoch != cur {
+            self.blocked_size_sigs.clear();
+            self.blocked_size_epoch = cur;
+        }
+    }
+
     fn record_budget_block(
         &mut self,
         block: BudgetBlock,
@@ -624,10 +628,7 @@ impl FnRecord {
                 if ep != cur || !epochs_valid(&deps) {
                     return;
                 }
-                if self.blocked_size_epoch != cur {
-                    self.blocked_size_sigs.clear();
-                    self.blocked_size_epoch = cur;
-                }
+                self.sync_size_epoch(cur);
                 self.blocked_size_sigs.insert(sig, deps);
             }
         }
@@ -641,12 +642,15 @@ impl FnRecord {
 
     fn remove_size_block(&mut self, budget: &CompileBudget, sig: &SigKey) {
         let cur = budget.bytes_epoch();
-        if self.blocked_size_epoch == cur {
-            self.blocked_size_sigs.remove(sig);
-        } else {
-            self.blocked_size_sigs.clear();
-            self.blocked_size_epoch = cur;
-        }
+        self.sync_size_epoch(cur);
+        self.blocked_size_sigs.remove(sig);
+    }
+
+    fn clear_retry_blocks(&mut self, budget: &CompileBudget, sig: &SigKey) {
+        self.blocked_epochs.clear();
+        self.retry_math_epochs.clear();
+        self.blocked_fuel_epoch = None;
+        self.remove_size_block(budget, sig);
     }
 
     fn install_spec<'a>(
@@ -685,10 +689,7 @@ impl FnRecord {
             return InstallOutcome::Blocked(block);
         }
         self.qualname.get_or_insert_with(|| qname.to_owned());
-        self.blocked_epochs.clear();
-        self.retry_math_epochs.clear();
-        self.blocked_fuel_epoch = None;
-        self.remove_size_block(budget, &new_c.sig);
+        self.clear_retry_blocks(budget, &new_c.sig);
         self.rejected_sigs.retain(|s| *s != new_c.sig);
         self.unsupported_misses = 0;
         let _ = new_c.published.set(PublishedHandle::new(PublishedSpec {
@@ -707,6 +708,14 @@ impl FnRecord {
                 h.mark_retired();
             }
         }
+    }
+
+    fn take_specs_retired(&mut self) -> Vec<Arc<CompiledFn>> {
+        if self.specs.is_empty() {
+            return Vec::new();
+        }
+        self.mark_specs_retired();
+        std::mem::take(&mut self.specs)
     }
 
     fn bump_unsupported_miss(&mut self, explicit: bool) -> bool {
@@ -833,7 +842,9 @@ fn engine() -> &'static Engine {
             dict_watcher_id: AtomicI32::new(-1),
             warmup: AtomicU64::new(1),
             type_hints: AtomicBool::new(true),
-            budget: CompileBudget::from_env(env("V16_MAX_COMPILES").as_deref()),
+            budget: CompileBudget::new(
+                env("V16_MAX_COMPILES").and_then(|s| s.parse::<usize>().ok()),
+            ),
             deopt_state: AtomicU64::new(u64::from(deopt_every) << 32),
             next_id: AtomicU64::new(1),
             trace_compiles: env("V16_TRACE_COMPILES").filter(|s| !s.is_empty()),
@@ -880,10 +891,6 @@ impl CompileBudget {
         }
     }
 
-    fn from_env(raw: Option<&str>) -> Self {
-        Self::new(raw.and_then(|s| s.parse::<usize>().ok()))
-    }
-
     fn lock_fuel(&self) -> std::sync::MutexGuard<'_, FuelState> {
         self.fuel.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -894,10 +901,6 @@ impl CompileBudget {
 
     fn bytes_epoch(&self) -> u64 {
         self.bytes_epoch.load(Ordering::Acquire)
-    }
-
-    fn max_code_bytes(&self) -> usize {
-        self.max_code_bytes.load(Ordering::Acquire)
     }
 
     fn reserve_locked(&self, st: &mut FuelState) -> Result<FuelTicket<'_>, u64> {
@@ -953,7 +956,7 @@ impl CompileBudget {
     fn check_code_bytes(&self, code_bytes: usize) -> Result<(), u64> {
         // Capture `bytes_epoch` before `max_code_bytes` to match `set_max_code_bytes` Release ordering.
         let bytes_ep = self.bytes_epoch();
-        if code_bytes > self.max_code_bytes() {
+        if code_bytes > self.max_code_bytes.load(Ordering::Acquire) {
             Err(bytes_ep)
         } else {
             Ok(())
@@ -1050,26 +1053,26 @@ fn watcher_gate_open() -> bool {
 fn ensure_watchers() -> Option<(i32, i32)> {
     assert_unlocked();
     let eng = engine();
-    if eng.watcher_faulted.load(Ordering::Acquire) {
-        return None;
-    }
-    if eng.watcher_ready.load(Ordering::Acquire) {
-        return Some((
-            eng.func_watcher_id.load(Ordering::Acquire),
-            eng.dict_watcher_id.load(Ordering::Acquire),
-        ));
+    let ready = || {
+        if eng.watcher_faulted.load(Ordering::Acquire) {
+            Some(None)
+        } else if eng.watcher_ready.load(Ordering::Acquire) {
+            Some(Some((
+                eng.func_watcher_id.load(Ordering::Acquire),
+                eng.dict_watcher_id.load(Ordering::Acquire),
+            )))
+        } else {
+            None
+        }
+    };
+    if let Some(res) = ready() {
+        return res;
     }
     // Probe outside `watcher_init`: `PyFunction_New` notifies CREATE watchers synchronously.
     island::ensure_stock_vectorcall()?;
     let _init = eng.watcher_init.lock().unwrap_or_else(|e| e.into_inner());
-    if eng.watcher_faulted.load(Ordering::Acquire) {
-        return None;
-    }
-    if eng.watcher_ready.load(Ordering::Acquire) {
-        return Some((
-            eng.func_watcher_id.load(Ordering::Acquire),
-            eng.dict_watcher_id.load(Ordering::Acquire),
-        ));
+    if let Some(res) = ready() {
+        return res;
     }
     let (fid, did) = island::register_watchers(func_watcher_cb, dict_watcher_cb).ok()?;
     eng.func_watcher_id.store(fid, Ordering::Release);
@@ -1516,9 +1519,8 @@ fn record_compile_failure(
         match err {
             LiftErr::Structural(_) | LiftErr::UnsupportedExceptionTable => {
                 r.uncompilable = true;
-                if !r.specs.is_empty() {
-                    r.mark_specs_retired();
-                    let stale = std::mem::take(&mut r.specs);
+                let stale = r.take_specs_retired();
+                if !stale.is_empty() {
                     island::hot_bump();
                     drop(stale);
                 }
@@ -1750,15 +1752,20 @@ fn dispatch_slow(
             } else {
                 rec.orig_vc
             };
+            let fb = |r: &FnRecord, restore| {
+                r.counters.inc(C_FALLBACK);
+                (None, None, orig, restore)
+            };
             if paused {
                 (None, None, orig, false)
             } else if !explicit && !enabled && rec.verify_depth == 0 {
                 (None, None, orig, is_gil())
             } else if observed {
                 if explicit || !rec.specs.is_empty() {
-                    rec.counters.inc(C_FALLBACK);
+                    fb(rec, false)
+                } else {
+                    (None, None, orig, false)
                 }
-                (None, None, orig, false)
             } else if !explicit && rec.is_retired() {
                 (None, None, orig, rec.verify_depth == 0)
             } else if let Some(s) = sig.clone().filter(|_| !retire_stale_specs(rec)) {
@@ -1777,18 +1784,14 @@ fn dispatch_slow(
                     if !warm {
                         (None, None, orig, false)
                     } else if rec.retry_math_blocked(math_exact) {
-                        rec.counters.inc(C_FALLBACK);
-                        (None, None, orig, false)
+                        fb(rec, false)
                     } else if rec.should_compile_sig(&eng.budget, &s) {
                         if rec
                             .compiling
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                             .is_ok()
                         {
-                            rec.blocked_epochs.clear();
-                            rec.retry_math_epochs.clear();
-                            rec.blocked_fuel_epoch = None;
-                            rec.remove_size_block(&eng.budget, &s);
+                            rec.clear_retry_blocks(&eng.budget, &s);
                             (
                                 None,
                                 Some((s, rec.fn_epoch, SingleFlight(Arc::clone(&rec.compiling)))),
@@ -1797,24 +1800,20 @@ fn dispatch_slow(
                             )
                         } else {
                             // Single-flight: concurrent peers run stock Python while winner builds.
-                            rec.counters.inc(C_FALLBACK);
-                            (None, None, orig, false)
+                            fb(rec, false)
                         }
                     } else {
-                        rec.counters.inc(C_FALLBACK);
                         let restore = rec.rejected_sigs.contains(&s)
                             && !rec.is_blocked()
                             && rec.bump_unsupported_miss(false);
-                        (None, None, orig, restore)
+                        fb(rec, restore)
                     }
                 } else {
-                    rec.counters.inc(C_FALLBACK);
-                    (None, None, orig, false)
+                    fb(rec, false)
                 }
             } else {
-                rec.counters.inc(C_FALLBACK);
                 let restore = sig.is_none() && rec.bump_unsupported_miss(explicit);
-                (None, None, orig, restore)
+                fb(rec, restore)
             }
         } else {
             (None, None, island::fn_stock_vectorcall(), false)
@@ -2025,15 +2024,10 @@ extern "C" fn vectorcall_slow(
             kwnames,
         };
         if hot_status != 0 {
-            let rec = engine()
-                .registry
-                .lock()
-                .get(&(func as usize))
-                .map(|r| (Arc::clone(&r.counters), r.orig_vc));
-            let (cnt, orig_vc) = match rec {
-                Some((c, vc)) => (Some(c), vc),
-                None => (None, island::fn_stock_vectorcall()),
-            };
+            let (cnt, orig_vc) = engine().registry.lock().get(&(func as usize)).map_or_else(
+                || (None, island::fn_stock_vectorcall()),
+                |r| (Some(Arc::clone(&r.counters)), r.orig_vc),
+            );
             return finish_non_ok_exit(cf, hot_status, cnt.as_deref(), orig_vc);
         }
         dispatch_enter(py, cf, nargsf & !PY_VECTORCALL_ARGUMENTS_OFFSET, false)
@@ -2075,6 +2069,31 @@ fn is_candidate_func(py: Python<'_>, func: *mut PyObj) -> bool {
     })
 }
 
+fn retire_record(rec: &FnRecord) {
+    rec.counters.merge_into(&engine().retired);
+    rec.mark_specs_retired();
+}
+
+fn rollback_new_record(key: usize, fid: u64, had_rec: bool) {
+    let rem = {
+        let mut reg = engine().registry.lock();
+        if !had_rec {
+            reg.get(&key)
+                .is_some_and(|r| r.fn_id == fid && r.specs.is_empty())
+                .then(|| reg.remove(&key))
+                .flatten()
+        } else {
+            if let Some(r) = reg.get_mut(&key) {
+                r.verify_depth = r.verify_depth.saturating_sub(1);
+            }
+            None
+        }
+    };
+    if let Some(ref r) = rem {
+        retire_record(r);
+    }
+}
+
 fn attach_function(py: Python<'_>, func: *mut PyObj) {
     if island::in_stock_probe()
         || !watcher_gate_open()
@@ -2099,17 +2118,7 @@ fn attach_function(py: Python<'_>, func: *mut PyObj) {
     let (want_hook, ins, fid) =
         get_or_insert_record(key, orig, |r, ins| (r.can_hook(), ins, r.fn_id));
     if want_hook && !is_own_hook && !hook_if_stock(func) && ins {
-        let rem = {
-            let mut reg = engine().registry.lock();
-            reg.get(&key)
-                .is_some_and(|r| r.fn_id == fid && r.specs.is_empty())
-                .then(|| reg.remove(&key))
-                .flatten()
-        };
-        if let Some(ref r) = rem {
-            r.counters.merge_into(&engine().retired);
-            r.mark_specs_retired();
-        }
+        rollback_new_record(key, fid, false);
     }
 }
 
@@ -2126,24 +2135,21 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                 island::FUNC_EV_DESTROY => {
                     let rem = eng.registry.lock().remove(&key);
                     if let Some(ref r) = rem {
-                        r.counters.merge_into(&eng.retired);
-                        r.mark_specs_retired();
+                        retire_record(r);
                     }
                     island::hot_bump();
                     drop(rem);
                 }
                 island::FUNC_EV_INVALIDATE => {
-                    let stale = match eng.registry.lock().get_mut(&key) {
-                        Some(r) => {
+                    let stale = eng
+                        .registry
+                        .lock()
+                        .get_mut(&key)
+                        .map_or_else(Vec::new, |r| {
                             r.fn_epoch = r.fn_epoch.wrapping_add(1);
-                            let stale = if !r.specs.is_empty() {
-                                r.mark_specs_retired();
-                                eng.stat_invalidations
-                                    .fetch_add(r.specs.len() as u64, Ordering::Relaxed);
-                                std::mem::take(&mut r.specs)
-                            } else {
-                                Vec::new()
-                            };
+                            let stale = r.take_specs_retired();
+                            eng.stat_invalidations
+                                .fetch_add(stale.len() as u64, Ordering::Relaxed);
                             r.blocked_epochs.clear();
                             r.retry_math_epochs.clear();
                             r.clear_budget_blocks();
@@ -2151,9 +2157,7 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                             r.unsupported_misses = 0;
                             r.uncompilable = true;
                             stale
-                        }
-                        None => Vec::new(),
-                    };
+                        });
                     // `cpython/funcobject.h:160` states callbacks should not modify `func`,
                     // so defer `PyFunction_SetVectorcall` to the first post-invalidation call
                     // (or `disable()`). On that single transition call CPython's `CALL` retains
@@ -2334,24 +2338,7 @@ pub(crate) fn _begin_verify(py: Python<'_>, func: &Bound<'_, PyAny>) -> PyResult
         (!ins, prev_u, r.fn_id)
     });
     if is_cand && is_hookable_vc(prev_vc) && !hook_if_stock(fptr) {
-        let rem = {
-            let mut reg = engine().registry.lock();
-            if !had_rec {
-                reg.get(&key)
-                    .is_some_and(|r| r.fn_id == fid && r.specs.is_empty())
-                    .then(|| reg.remove(&key))
-                    .flatten()
-            } else {
-                if let Some(r) = reg.get_mut(&key) {
-                    r.verify_depth = r.verify_depth.saturating_sub(1);
-                }
-                None
-            }
-        };
-        if let Some(ref r) = rem {
-            r.counters.merge_into(&engine().retired);
-            r.mark_specs_retired();
-        }
+        rollback_new_record(key, fid, had_rec);
         return Ok(0);
     }
     let tok = engine().next_id.fetch_add(1, Ordering::Relaxed);
@@ -2392,8 +2379,7 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
                     None
                 };
                 if let Some(ref removed) = rem {
-                    removed.counters.merge_into(&eng.retired);
-                    removed.mark_specs_retired();
+                    retire_record(removed);
                 }
                 (vc, rem)
             } else if !r.uncompilable {

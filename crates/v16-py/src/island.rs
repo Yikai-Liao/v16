@@ -33,16 +33,22 @@ const fn fnv_mix(h: u64, v: usize) -> u64 {
     (h ^ (v as u64)).wrapping_mul(0x0100_0000_01b3)
 }
 
+macro_rules! fnv_fields {
+    ($h:expr, $ty:ty; $($field:ident : $fty:ty),* $(,)?) => {{
+        let mut h = fnv_mix(fnv_mix($h, 0), size_of::<$ty>());
+        $(h = fnv_mix(fnv_mix(h, offset_of!($ty, $field)), size_of::<$fty>());)*
+        h
+    }};
+}
+
 macro_rules! abi_struct {
     ($vis:vis struct $name:ident { $($fvis:vis $field:ident : $ty:ty),* $(,)? }) => {
         #[repr(C)]
         #[derive(Debug, Clone, Copy)]
         $vis struct $name { $($fvis $field: $ty,)* }
         impl $name {
-            const fn hash_layout(mut h: u64) -> u64 {
-                h = fnv_mix(fnv_mix(h, 0), size_of::<Self>());
-                $(h = fnv_mix(fnv_mix(h, offset_of!(Self, $field)), size_of::<$ty>());)*
-                h
+            const fn hash_layout(h: u64) -> u64 {
+                fnv_fields!(h, Self; $($field : $ty),*)
             }
         }
     };
@@ -172,19 +178,12 @@ abi_struct! {
     }
 }
 
-const fn hash_jit_runtime(mut h: u64) -> u64 {
-    h = fnv_mix(fnv_mix(h, 0), size_of::<JitRuntime>());
-    h = fnv_mix(
-        fnv_mix(h, offset_of!(JitRuntime, eval_breaker_ptr)),
-        size_of::<*const usize>(),
-    );
-    h = fnv_mix(
-        fnv_mix(h, offset_of!(JitRuntime, clean_eval_breaker)),
-        size_of::<usize>(),
-    );
-    fnv_mix(
-        fnv_mix(h, offset_of!(JitRuntime, libm_table)),
-        size_of::<*const LibmTable>(),
+const fn hash_jit_runtime(h: u64) -> u64 {
+    fnv_fields!(
+        h, JitRuntime;
+        eval_breaker_ptr: *const usize,
+        clean_eval_breaker: usize,
+        libm_table: *const LibmTable,
     )
 }
 
@@ -273,35 +272,49 @@ unsafe extern "C" {
     ) -> c_int;
     fn v16_dict_key_ascii(k: *mut PyObj, p: *mut *const u8, n: *mut usize) -> u32;
     fn v16_dict_lookup(d: *mut PyObj, k: *mut PyObj, out: *mut *mut PyObj) -> c_int;
-    safe fn sqrt(x: f64) -> f64;
-    safe fn cbrt(x: f64) -> f64;
-    safe fn sin(x: f64) -> f64;
-    safe fn cos(x: f64) -> f64;
-    safe fn tan(x: f64) -> f64;
-    safe fn asin(x: f64) -> f64;
-    safe fn acos(x: f64) -> f64;
-    safe fn atan(x: f64) -> f64;
-    safe fn sinh(x: f64) -> f64;
-    safe fn cosh(x: f64) -> f64;
-    safe fn tanh(x: f64) -> f64;
-    safe fn asinh(x: f64) -> f64;
-    safe fn acosh(x: f64) -> f64;
-    safe fn atanh(x: f64) -> f64;
-    safe fn exp(x: f64) -> f64;
-    safe fn exp2(x: f64) -> f64;
-    safe fn expm1(x: f64) -> f64;
-    safe fn log(x: f64) -> f64;
-    safe fn log2(x: f64) -> f64;
-    safe fn log10(x: f64) -> f64;
-    safe fn log1p(x: f64) -> f64;
-    safe fn fabs(x: f64) -> f64;
-    safe fn floor(x: f64) -> f64;
-    safe fn ceil(x: f64) -> f64;
-    safe fn trunc(x: f64) -> f64;
     safe fn atan2(y: f64, x: f64) -> f64;
     safe fn copysign(x: f64, y: f64) -> f64;
     safe fn pow(x: f64, y: f64) -> f64;
 }
+
+macro_rules! libm_unary {
+    ($(($variant:ident, $sym:ident)),* $(,)?) => {
+        unsafe extern "C" {
+            $(safe fn $sym(x: f64) -> f64;)*
+        }
+        fn fill_libm_unary(t: &mut LibmTable) {
+            $(t.math1[Math1::$variant as usize] = $sym;)*
+        }
+    };
+}
+
+libm_unary!(
+    (Sqrt, sqrt),
+    (Cbrt, cbrt),
+    (Sin, sin),
+    (Cos, cos),
+    (Tan, tan),
+    (Asin, asin),
+    (Acos, acos),
+    (Atan, atan),
+    (Sinh, sinh),
+    (Cosh, cosh),
+    (Tanh, tanh),
+    (Asinh, asinh),
+    (Acosh, acosh),
+    (Atanh, atanh),
+    (Exp, exp),
+    (Exp2, exp2),
+    (Expm1, expm1),
+    (Log, log),
+    (Log2, log2),
+    (Log10, log10),
+    (Log1p, log1p),
+    (Fabs, fabs),
+    (Floor, floor),
+    (Ceil, ceil),
+    (Trunc, trunc),
+);
 
 extern "C" fn c_pow_status(x: f64, y: f64) -> MathStatus {
     crate::ffi_guard!(no_err, MathStatus { bits: 0, ok: 0 }, {
@@ -325,36 +338,7 @@ extern "C" fn c_pow_status(x: f64, y: f64) -> MathStatus {
 /// Bind `v16-py` runtime math calls directly to system C `libm` for bit-exact CPython parity.
 pub fn system_libm_table() -> LibmTable {
     let mut t = LibmTable::default();
-    let entries: [(Math1, extern "C" fn(f64) -> f64); 25] = [
-        (Math1::Sqrt, sqrt),
-        (Math1::Cbrt, cbrt),
-        (Math1::Sin, sin),
-        (Math1::Cos, cos),
-        (Math1::Tan, tan),
-        (Math1::Asin, asin),
-        (Math1::Acos, acos),
-        (Math1::Atan, atan),
-        (Math1::Sinh, sinh),
-        (Math1::Cosh, cosh),
-        (Math1::Tanh, tanh),
-        (Math1::Asinh, asinh),
-        (Math1::Acosh, acosh),
-        (Math1::Atanh, atanh),
-        (Math1::Exp, exp),
-        (Math1::Exp2, exp2),
-        (Math1::Expm1, expm1),
-        (Math1::Log, log),
-        (Math1::Log2, log2),
-        (Math1::Log10, log10),
-        (Math1::Log1p, log1p),
-        (Math1::Fabs, fabs),
-        (Math1::Floor, floor),
-        (Math1::Ceil, ceil),
-        (Math1::Trunc, trunc),
-    ];
-    for (m, f) in entries {
-        t.math1[m as usize] = f;
-    }
+    fill_libm_unary(&mut t);
     t.math2[1] = atan2;
     t.math2[2] = copysign;
     t.pow_f64 = c_pow_status;
@@ -721,9 +705,12 @@ impl<'a> Iterator for CodeIter<'a> {
         if rc == 0 {
             return None;
         }
-        if rc < 0 {
+        let mut fail = |msg| {
             self.units = ptr::null();
-            return Some(Err("malformed bytecode stream"));
+            Some(Err(msg))
+        };
+        if rc < 0 {
+            return fail("malformed bytecode stream");
         }
         use CanonicalOp as Op;
         let op = match r.op {
@@ -740,10 +727,7 @@ impl<'a> Iterator for CodeIter<'a> {
                     raw_op::STORE_FAST_PAIR => Op::StoreFastPair(a, b),
                     _ => Op::StoreLoadFast(a, b),
                 },
-                _ => {
-                    self.units = ptr::null();
-                    return Some(Err("local index exceeds u16"));
-                }
+                _ => return fail("local index exceeds u16"),
             },
             raw_op::LOAD_CONST => Op::LoadConst(r.arg),
             raw_op::LOAD_SMALL_INT => Op::LoadSmallInt(i64::from(r.arg)),
@@ -759,10 +743,7 @@ impl<'a> Iterator for CodeIter<'a> {
             raw_op::UNARY_NOT => Op::UnaryNot,
             raw_op::COMPARE_OP => match CMP_PREDS.get(r.arg as usize).copied() {
                 Some(p) => Op::CompareOp(p),
-                None => {
-                    self.units = ptr::null();
-                    return Some(Err("invalid compare predicate"));
-                }
+                None => return fail("invalid compare predicate"),
             },
             raw_op::TO_BOOL => Op::ToBool,
             raw_op::POP_JUMP_IF => Op::PopJumpIf(r.target, r.aux != 0),
@@ -1150,22 +1131,19 @@ pub fn collect_live_functions<'py>(py: Python<'py>, g: *mut PyObj) -> Option<Bou
             return None;
         }
         let mods = ffi::PyList_New(0);
-        if !mods.is_null() && append_dict(ffi::PyImport_GetModuleDict(), mods, true) {
-            for i in 0..ffi::PyList_GET_SIZE(mods) {
-                let md = ffi::PyModule_GetDict(ffi::PyList_GET_ITEM(mods, i));
-                if !md.is_null() && !append_dict(md, out, false) {
-                    break;
-                }
-                if !ffi::PyErr_Occurred().is_null() {
+        if !mods.is_null() {
+            if append_dict(ffi::PyImport_GetModuleDict(), mods, true) {
+                for i in 0..ffi::PyList_GET_SIZE(mods) {
+                    let md = ffi::PyModule_GetDict(ffi::PyList_GET_ITEM(mods, i));
+                    if !md.is_null() && !append_dict(md, out, false) {
+                        break;
+                    }
                     ffi::PyErr_Clear();
                 }
             }
-        } else if !ffi::PyErr_Occurred().is_null() {
-            ffi::PyErr_Clear();
-        }
-        if !mods.is_null() {
             ffi::Py_DECREF(mods);
         }
+        ffi::PyErr_Clear();
         Bound::from_owned_ptr_or_opt(py, out).and_then(|o| o.cast_into::<PyList>().ok())
     }
 }
