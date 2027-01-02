@@ -8,14 +8,14 @@ use crate::op::PrimOp;
 use crate::rep::{BlockId, ConstVal, InstId, ValType, ValueId};
 
 /// SSA instruction pairing an orthogonal operation with its optional result value.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash)]
 pub struct Inst {
     pub op: PrimOp,
     pub result: Option<(ValueId, ValType)>,
 }
 
 /// Block terminator transferring control or exiting native execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Terminator {
     Jump {
         target: BlockId,
@@ -98,7 +98,7 @@ impl Terminator {
 }
 
 /// Basic block with SSA block parameters, sequential instructions, and terminator.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct Block {
     pub params: Vec<(ValueId, ValType)>,
     pub insts: Vec<InstId>,
@@ -123,7 +123,7 @@ pub struct PrimGraph {
     pub insts: PrimaryMap<InstId, Inst>,
     pub blocks: PrimaryMap<BlockId, Block>,
     pub entry: BlockId,
-    pub domain_guards_lowered: bool,
+    domain_guards_seal: Option<u64>,
 }
 
 impl PrimGraph {
@@ -136,8 +136,37 @@ impl PrimGraph {
             insts: PrimaryMap::new(),
             blocks,
             entry,
-            domain_guards_lowered: false,
+            domain_guards_seal: None,
         }
+    }
+
+    fn structural_digest(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.param_types.hash(&mut h);
+        self.value_types.len().hash(&mut h);
+        for v in self.value_types.values() {
+            v.hash(&mut h);
+        }
+        self.insts.len().hash(&mut h);
+        for i in self.insts.values() {
+            i.hash(&mut h);
+        }
+        self.blocks.len().hash(&mut h);
+        for b in self.blocks.values() {
+            b.hash(&mut h);
+        }
+        self.entry.hash(&mut h);
+        h.finish()
+    }
+
+    /// Return `true` only if `self` is unchanged since domain guards were lowered.
+    pub fn domain_guards_lowered(&self) -> bool {
+        self.domain_guards_seal == Some(self.structural_digest())
+    }
+
+    pub(crate) fn seal_domain_guards(&mut self) {
+        self.domain_guards_seal = Some(self.structural_digest());
     }
 
     pub fn new_i64(param_count: u16) -> Self {
@@ -191,7 +220,6 @@ impl PrimGraph {
     }
 
     pub fn push(&mut self, bb: BlockId, op: PrimOp) -> ValueId {
-        self.domain_guards_lowered = false;
         let ty = self
             .op_result_type(&op)
             .expect("valid op types")

@@ -2616,10 +2616,10 @@ fn post_opt_sqrt_still_guarded() {
     let (e, x) = (g.entry, g.param(g.entry, 0));
     g.set_term(e, Terminator::Return(x));
     v16_ir::optimize_graph(&mut g);
-    assert!(g.domain_guards_lowered);
+    assert!(g.domain_guards_lowered());
     let s = g.unary(e, UnaryOp::Math(Math1::Sqrt), x);
     g.set_term(e, Terminator::Return(s));
-    assert!(!g.domain_guards_lowered);
+    assert!(!g.domain_guards_lowered());
     let _ = compile_graph(&g, TargetArch::AArch64).expect("a64 post-opt sqrt");
     let _ = compile_graph(&g, TargetArch::X86_64).expect("x86 post-opt sqrt");
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -2627,128 +2627,176 @@ fn post_opt_sqrt_still_guarded() {
         assert_matches_ref(&g, &[Val::F64(-1.0)], 16);
         assert_matches_ref(&g, &[Val::F64(4.0)], 16);
     }
+
+    // Direct in-place mutation of an already-optimized instruction must also break the seal.
+    let mut g2 = PrimGraph::new(vec![ValType::F64]);
+    let (e2, x2) = (g2.entry, g2.param(g2.entry, 0));
+    let n2 = g2.unary(e2, UnaryOp::Abs, x2);
+    g2.set_term(e2, Terminator::Return(n2));
+    v16_ir::optimize_graph(&mut g2);
+    assert!(g2.domain_guards_lowered());
+    let abs_id = g2.blocks[g2.entry]
+        .insts
+        .iter()
+        .copied()
+        .find(|&id| {
+            matches!(
+                g2.insts[id].op,
+                PrimOp::Unary {
+                    op: UnaryOp::Abs,
+                    ..
+                }
+            )
+        })
+        .expect("abs inst");
+    g2.insts[abs_id].op = PrimOp::Unary {
+        op: UnaryOp::Math(Math1::Sqrt),
+        val: x2,
+    };
+    assert!(!g2.domain_guards_lowered());
+    let _ = compile_graph(&g2, TargetArch::AArch64).expect("a64 mutated sqrt");
+    let _ = compile_graph(&g2, TargetArch::X86_64).expect("x86 mutated sqrt");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        assert_matches_ref(&g2, &[Val::F64(-1.0)], 16);
+        assert_matches_ref(&g2, &[Val::F64(4.0)], 16);
+    }
 }
 
 #[test]
 fn hoist_folded_div_overflow_deopt() {
-    let mut g = PrimGraph::new_i64(2);
-    let (e, n, y) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
-    let zero = g.const_i64(e, 0);
-    let one = g.const_i64(e, 1);
-    let min = g.const_i64(e, i64::MIN);
-    let fwd = g.add_block();
-    let x_fwd = g.add_block_param(fwd, ValType::I64);
-    let hdr = g.add_block();
-    let body = g.add_block();
-    let exit = g.add_block();
-    let i = g.add_block_param(hdr, ValType::I64);
-    g.set_term(
-        e,
-        Terminator::Jump {
-            target: fwd,
-            args: vec![min],
-        },
-    );
-    g.set_term(
-        fwd,
-        Terminator::Jump {
-            target: hdr,
-            args: vec![zero],
-        },
-    );
-    let _q = g.binary(hdr, BinaryOp::FloorDiv, x_fwd, y);
-    let cond = g.compare(hdr, CmpPred::Lt, i, n);
-    g.set_term(
-        hdr,
-        Terminator::BranchIf {
-            cond,
-            then_bb: body,
-            then_args: vec![],
-            else_bb: exit,
-            else_args: vec![],
-        },
-    );
-    let ni = g.binary(body, BinaryOp::Add, i, one);
-    g.set_term(
-        body,
-        Terminator::Jump {
-            target: hdr,
-            args: vec![ni],
-        },
-    );
-    g.set_term(exit, Terminator::Return(i));
-    v16_ir::optimize_graph(&mut g);
-    let div_blocks: Vec<_> = g
-        .blocks
-        .iter()
-        .filter(|(_, blk)| {
-            blk.insts.iter().any(|&id| {
-                matches!(
-                    g.insts[id].op,
-                    PrimOp::Binary {
-                        op: BinaryOp::FloorDiv,
-                        ..
-                    }
-                )
-            })
-        })
-        .map(|(b, _)| b)
-        .collect();
-    let exit_bb = g
-        .blocks
-        .iter()
-        .find(|(_, blk)| matches!(blk.term, Terminator::Return(_)))
-        .map(|(b, _)| b)
-        .expect("loop exit return block");
-    let hdr_bb = g
-        .blocks
-        .iter()
-        .find(|(_, blk)| {
-            matches!(&blk.term, Terminator::BranchIf { else_bb, .. } if *else_bb == exit_bb)
-        })
-        .map(|(b, _)| b)
-        .expect("loop header branch block");
-    assert_eq!(
-        div_blocks.len(),
-        1,
-        "expected 1 FloorDiv, got {div_blocks:?}"
-    );
-    let mut in_loop = std::collections::BTreeSet::new();
-    let mut work = vec![hdr_bb];
-    while let Some(b) = work.pop() {
-        if b == exit_bb || !in_loop.insert(b) {
-            continue;
-        }
-        for (succ, _) in g.blocks[b].term.succs().into_iter().flatten() {
-            work.push(succ);
-        }
-    }
-    assert!(
-        !in_loop.contains(&div_blocks[0]),
-        "folded overflow div stayed in loop {in_loop:?}; div_blocks={div_blocks:?} hdr={hdr_bb:?} exit={exit_bb:?}"
-    );
-    let _ = compile_graph(&g, TargetArch::AArch64).expect("a64 folded div");
-    let _ = compile_graph(&g, TargetArch::X86_64).expect("x86 folded div");
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        let eb = 0usize;
-        let tbl = LibmTable::default();
-        let rt = JitRuntime {
-            eval_breaker_ptr: &eb,
-            clean_eval_breaker: 0,
-            libm_table: &tbl,
+    for use_fwd in [false, true] {
+        let mut g = PrimGraph::new_i64(2);
+        let (e, n, y) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
+        let zero = g.const_i64(e, 0);
+        let one = g.const_i64(e, 1);
+        let min = g.const_i64(e, i64::MIN);
+        let hdr = g.add_block();
+        let body = g.add_block();
+        let exit = g.add_block();
+        let i = g.add_block_param(hdr, ValType::I64);
+        let num = if use_fwd {
+            let fwd = g.add_block();
+            let x_fwd = g.add_block_param(fwd, ValType::I64);
+            g.set_term(
+                e,
+                Terminator::Jump {
+                    target: fwd,
+                    args: vec![min],
+                },
+            );
+            g.set_term(
+                fwd,
+                Terminator::Jump {
+                    target: hdr,
+                    args: vec![zero],
+                },
+            );
+            x_fwd
+        } else {
+            g.set_term(
+                e,
+                Terminator::Jump {
+                    target: hdr,
+                    args: vec![zero],
+                },
+            );
+            min
         };
-        for n_val in [0i64, 2] {
-            assert_eq!(
-                run_host(&g, &[Val::I64(n_val), Val::I64(-1)], &rt).0,
-                STATUS_DEOPT,
-                "n={n_val} y=-1 must deopt"
-            );
-            assert_eq!(
-                run_host(&g, &[Val::I64(n_val), Val::I64(2)], &rt),
-                (STATUS_OK, n_val as u64),
-                "n={n_val} y=2 must return {n_val}"
-            );
+        let _q = g.binary(hdr, BinaryOp::FloorDiv, num, y);
+        let cond = g.compare(hdr, CmpPred::Lt, i, n);
+        g.set_term(
+            hdr,
+            Terminator::BranchIf {
+                cond,
+                then_bb: body,
+                then_args: vec![],
+                else_bb: exit,
+                else_args: vec![],
+            },
+        );
+        let ni = g.binary(body, BinaryOp::Add, i, one);
+        g.set_term(
+            body,
+            Terminator::Jump {
+                target: hdr,
+                args: vec![ni],
+            },
+        );
+        g.set_term(exit, Terminator::Return(i));
+        v16_ir::optimize_graph(&mut g);
+        let div_blocks: Vec<_> = g
+            .blocks
+            .iter()
+            .filter(|(_, blk)| {
+                blk.insts.iter().any(|&id| {
+                    matches!(
+                        g.insts[id].op,
+                        PrimOp::Binary {
+                            op: BinaryOp::FloorDiv,
+                            ..
+                        }
+                    )
+                })
+            })
+            .map(|(b, _)| b)
+            .collect();
+        let exit_bb = g
+            .blocks
+            .iter()
+            .find(|(_, blk)| matches!(blk.term, Terminator::Return(_)))
+            .map(|(b, _)| b)
+            .expect("loop exit return block");
+        let hdr_bb = g
+            .blocks
+            .iter()
+            .find(|(_, blk)| {
+                matches!(&blk.term, Terminator::BranchIf { else_bb, .. } if *else_bb == exit_bb)
+            })
+            .map(|(b, _)| b)
+            .expect("loop header branch block");
+        assert_eq!(
+            div_blocks.len(),
+            1,
+            "use_fwd={use_fwd}: expected 1 FloorDiv, got {div_blocks:?}"
+        );
+        let mut in_loop = std::collections::BTreeSet::new();
+        let mut work = vec![hdr_bb];
+        while let Some(b) = work.pop() {
+            if b == exit_bb || !in_loop.insert(b) {
+                continue;
+            }
+            for (succ, _) in g.blocks[b].term.succs().into_iter().flatten() {
+                work.push(succ);
+            }
+        }
+        assert!(
+            !in_loop.contains(&div_blocks[0]),
+            "use_fwd={use_fwd}: folded overflow div stayed in loop {in_loop:?}; div_blocks={div_blocks:?} hdr={hdr_bb:?} exit={exit_bb:?}"
+        );
+        let _ = compile_graph(&g, TargetArch::AArch64).expect("a64 folded div");
+        let _ = compile_graph(&g, TargetArch::X86_64).expect("x86 folded div");
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let eb = 0usize;
+            let tbl = LibmTable::default();
+            let rt = JitRuntime {
+                eval_breaker_ptr: &eb,
+                clean_eval_breaker: 0,
+                libm_table: &tbl,
+            };
+            for n_val in [0i64, 2] {
+                assert_eq!(
+                    run_host(&g, &[Val::I64(n_val), Val::I64(-1)], &rt).0,
+                    STATUS_DEOPT,
+                    "use_fwd={use_fwd} n={n_val} y=-1 must deopt"
+                );
+                assert_eq!(
+                    run_host(&g, &[Val::I64(n_val), Val::I64(2)], &rt),
+                    (STATUS_OK, n_val as u64),
+                    "use_fwd={use_fwd} n={n_val} y=2 must return {n_val}"
+                );
+            }
         }
     }
 

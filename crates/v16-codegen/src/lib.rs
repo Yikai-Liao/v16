@@ -23,7 +23,7 @@ pub use x86::X86_64;
 
 fn compile_with<I: TargetIsa>(graph: &PrimGraph) -> Result<CompiledArtifact, CodegenError> {
     verify_graph(graph).map_err(|e| CodegenError(format!("verify_graph failed: {e:?}")))?;
-    let lowered = if graph.domain_guards_lowered {
+    let lowered = if graph.domain_guards_lowered() {
         Cow::Borrowed(graph)
     } else {
         let mut g = graph.clone();

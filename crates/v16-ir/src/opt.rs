@@ -409,6 +409,7 @@ impl ElabCtx {
                         self.def_b[cond]
                             .is_some_and(|d| !f.body.contains(d) && self.dominates(d, pd))
                     });
+                    let then_is_deopt = matches!(&g.blocks[then_bb].term, Terminator::Deopt { .. });
                     let then_ok = match &g.blocks[then_bb].term {
                         Terminator::Jump { target, args } => {
                             *target == else_bb
@@ -421,7 +422,7 @@ impl ElabCtx {
                         | Terminator::ReturnTuple(_) => false,
                     };
                     cond_inv
-                        && f.body.contains(then_bb)
+                        && (then_is_deopt || f.body.contains(then_bb))
                         && f.body.contains(else_bb)
                         && then_bb != f.header
                         && else_bb != f.header
@@ -677,7 +678,7 @@ fn guard_if(
 /// Lower Python domain guards (math, div/rem, shifts, `f64->i64`) once into inline `PrimOp::Guard`.
 pub fn lower_domain_guards(g: &mut PrimGraph) {
     use {BinaryOp as B, CmpPred as C, ConstVal as K, MathGuard as M, UnaryOp as U, ValType as T};
-    if g.domain_guards_lowered {
+    if g.domain_guards_lowered() {
         return;
     }
     let mut const_i64 = SecondaryMap::<ValueId, Option<i64>>::new();
@@ -751,7 +752,7 @@ pub fn lower_domain_guards(g: &mut PrimGraph) {
             g.blocks[cur].insts.push(iid);
         }
     }
-    g.domain_guards_lowered = true;
+    g.seal_domain_guards();
 }
 
 /// Run the fused Turboshaft/aegraph SSA reducer + CFG pruning + DCE to monotone fixed point.
@@ -770,6 +771,7 @@ pub fn optimize_graph(g: &mut PrimGraph) -> OptStats {
         }
     }
     compact_cfg(g);
+    g.seal_domain_guards();
     debug_assert_eq!(verify_graph(g), Ok(()));
     OptStats {
         nodes_before,
