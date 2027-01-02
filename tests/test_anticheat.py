@@ -997,6 +997,15 @@ class TestAntiCheatGates(unittest.TestCase):
             fails, warns, _ = honest_leaderboard.check_ratchet(short_rep, tail_rat, mode_override=mode)
             self.assertEqual((len(fails), len(warns)), (1, 0), (mode, fails, warns))
             self.assertIn("incomplete tier results", fails[0])
+            for bad_tiers in (
+                [{"tier": "t0", "cases": 2, "results": [t0_ok]}],
+                [{"tier": "t0", "cases": 1}, {"tier": "t1", "cases": 1, "results": [t1_slow]}],
+            ):
+                no_total_rep = dict(complete_rep, tiers=bad_tiers, worst_5_slowdowns=[t1_slow])
+                no_total_rep.pop("total_cases")
+                fails, warns, _ = honest_leaderboard.check_ratchet(no_total_rep, tail_rat, mode_override=mode)
+                self.assertEqual((len(fails), len(warns)), (1, 0), (mode, bad_tiers, fails, warns))
+                self.assertIn("incomplete tier results", fails[0])
             summary_only_rep = dict(complete_rep, tiers=[{"tier": "t0", "cases": 1}, {"tier": "t1", "cases": 1}], worst_5_slowdowns=[t1_slow])
             fails, warns, _ = honest_leaderboard.check_ratchet(summary_only_rep, tail_rat, mode_override=mode)
             self.assertEqual((len(fails), len(warns)), (1, 0), (mode, fails, warns))
