@@ -45,7 +45,7 @@ fn run_host(g: &PrimGraph, args: &[Val], rt: &JitRuntime) -> (i32, u64) {
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
+fn assert_matches_ref_ctx(ctx: &str, g: &PrimGraph, args: &[Val], step_limit: usize) {
     let eb = 0usize;
     let tbl = LibmTable::default();
     let rt = JitRuntime {
@@ -59,14 +59,14 @@ fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
             let exp = val.unwrap_single();
             assert_eq!(
                 st, STATUS_OK,
-                "expected OK for args={args:?}, got status={st}"
+                "[{ctx}] expected OK for args={args:?}, got status={st}"
             );
             let got = Val::from_bits(exp.ty(), bits);
             match (exp, got) {
                 (Val::F64(e), Val::F64(a)) if e.is_nan() && a.is_nan() => {}
                 _ => assert!(
                     got.bit_eq(exp),
-                    "bit mismatch: got={got:?} ({bits:#x}) exp={exp:?} ({:#x}) args={args:?}",
+                    "[{ctx}] bit mismatch: got={got:?} ({bits:#x}) exp={exp:?} ({:#x}) args={args:?}",
                     exp.to_bits()
                 ),
             }
@@ -74,11 +74,15 @@ fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
         Err(EvalExit::Deopt(_)) => {
             assert_eq!(
                 st, STATUS_DEOPT,
-                "expected DEOPT for args={args:?}, got status={st} out={bits:#x}"
+                "[{ctx}] expected DEOPT for args={args:?}, got status={st} out={bits:#x}"
             );
         }
-        Err(other) => panic!("unexpected eval_reference exit: {other:?}"),
+        Err(other) => panic!("[{ctx}] unexpected eval_reference exit: {other:?}"),
     }
+}
+
+fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
+    assert_matches_ref_ctx("graph", g, args, step_limit);
 }
 
 #[test]
@@ -227,7 +231,11 @@ fn guard_all_preds_and_invert() {
                 .unwrap_or_else(|e| panic!("x86 i64 guard pred={pred:?} invert={invert}: {e:?}"));
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             for (&a, &b) in i_vals.iter().zip([0, -1, 0, 3, 2, i64::MAX].iter()) {
-                assert_matches_ref(&gi, &[Val::I64(a), Val::I64(b)], 16);
+                let ctx = format!(
+                    "i64 pred={pred:?} invert={invert} arch={}",
+                    std::env::consts::ARCH
+                );
+                assert_matches_ref_ctx(&ctx, &gi, &[Val::I64(a), Val::I64(b)], 16);
             }
 
             let mut gf = PrimGraph::new(vec![ValType::F64, ValType::F64]);
@@ -249,7 +257,11 @@ fn guard_all_preds_and_invert() {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             for &a in &f_vals {
                 for &b in &[f64::NAN, -0.0, 0.0, 1.5, f64::INFINITY] {
-                    assert_matches_ref(&gf, &[Val::F64(a), Val::F64(b)], 16);
+                    let ctx = format!(
+                        "f64 pred={pred:?} invert={invert} arch={}",
+                        std::env::consts::ARCH
+                    );
+                    assert_matches_ref_ctx(&ctx, &gf, &[Val::F64(a), Val::F64(b)], 16);
                 }
             }
         }
@@ -260,6 +272,7 @@ fn guard_all_preds_and_invert() {
 fn domain_guards_edges_dual_isa() {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
+        let host = std::env::consts::ARCH;
         // FloorDiv / Mod: rhs == 0, MIN / -1, MIN / 2, negative remainders
         for op in [BinaryOp::FloorDiv, BinaryOp::Mod] {
             let mut g = PrimGraph::new_i64(2);
@@ -274,7 +287,8 @@ fn domain_guards_edges_dual_isa() {
                 (-7, 3),
                 (7, -3),
             ] {
-                assert_matches_ref(&g, &[Val::I64(x), Val::I64(y)], 32);
+                let ctx = format!("i64 {op:?} arch={host}");
+                assert_matches_ref_ctx(&ctx, &g, &[Val::I64(x), Val::I64(y)], 32);
             }
         }
         // Shl / Shr: negative shift, 64, 100
@@ -284,7 +298,8 @@ fn domain_guards_edges_dual_isa() {
             let r = g.binary(e, op, a, b);
             g.set_term(e, Terminator::Return(r));
             for (x, s) in [(-5, -1), (1, 0), (1, 62), (1, 63), (1, 64), (-8, 100)] {
-                assert_matches_ref(&g, &[Val::I64(x), Val::I64(s)], 32);
+                let ctx = format!("i64 {op:?} arch={host}");
+                assert_matches_ref_ctx(&ctx, &g, &[Val::I64(x), Val::I64(s)], 32);
             }
         }
         // Cast f64 -> i64: NaN, ±inf, -2^63, 2^63
@@ -300,7 +315,8 @@ fn domain_guards_edges_dual_isa() {
             9_223_372_036_854_775_808.0,
             -0.0,
         ] {
-            assert_matches_ref(&gc, &[Val::F64(v)], 16);
+            let ctx = format!("cast f64->i64 arch={host}");
+            assert_matches_ref_ctx(&ctx, &gc, &[Val::F64(v)], 16);
         }
         // Math1 domain edges: sqrt(-0.0), exp(inf), exp(1000.0), sin(nan), sin(inf)
         for (m, vals) in [
@@ -326,7 +342,8 @@ fn domain_guards_edges_dual_isa() {
             let mr = gm.unary(me, UnaryOp::Math(m), mx);
             gm.set_term(me, Terminator::Return(mr));
             for &v in vals {
-                assert_matches_ref(&gm, &[Val::F64(v)], 32);
+                let ctx = format!("f64 {m:?} arch={host}");
+                assert_matches_ref_ctx(&ctx, &gm, &[Val::F64(v)], 32);
             }
         }
     }

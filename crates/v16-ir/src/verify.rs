@@ -239,13 +239,13 @@ pub(crate) fn collect_preds(graph: &PrimGraph) -> Vec<Vec<usize>> {
 
 /// Collect blocks of the reducible natural loop for backedge `tail -> h`.
 /// Returns `None` if a predecessor inside the cycle is not dominated by `h` (irreducible CFG).
-pub(crate) fn natural_loop(
+fn natural_loop_with(
     h: usize,
     tail: usize,
     preds: &[Vec<usize>],
-    idom: &[usize],
+    dom: impl Fn(usize, usize) -> bool,
 ) -> Option<Vec<usize>> {
-    if h != tail && !strictly_dom(idom, h, tail) {
+    if h != tail && !dom(h, tail) {
         return None;
     }
     let (mut vis, mut stack, mut nodes) = (vec![false; preds.len()], Vec::new(), vec![h]);
@@ -257,7 +257,7 @@ pub(crate) fn natural_loop(
     }
     while let Some(x) = stack.pop() {
         for &p in &preds[x] {
-            if p != h && !strictly_dom(idom, h, p) {
+            if p != h && !dom(h, p) {
                 return None;
             }
             if !std::mem::replace(&mut vis[p], true) {
@@ -269,9 +269,44 @@ pub(crate) fn natural_loop(
     Some(nodes)
 }
 
+#[cfg(test)]
+thread_local! {
+    static DOM_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn dom_intervals(entry: usize, idom: &[usize]) -> (Vec<u32>, Vec<u32>) {
+    let n = idom.len();
+    let mut children = vec![Vec::<usize>::new(); n];
+    for (b, &p) in idom.iter().enumerate() {
+        if b != p {
+            children[p].push(b);
+        }
+    }
+    let (mut tin, mut tout) = (vec![0u32; n], vec![0u32; n]);
+    let mut timer = 0u32;
+    let mut stack = vec![(entry, false)];
+    while let Some((u, exit)) = stack.pop() {
+        #[cfg(test)]
+        DOM_STEPS.with(|c| c.set(c.get() + 1));
+        if exit {
+            tout[u] = timer;
+        } else {
+            timer += 1;
+            tin[u] = timer;
+            stack.push((u, true));
+            for &c in &children[u] {
+                stack.push((c, false));
+            }
+        }
+    }
+    (tin, tout)
+}
+
 pub(crate) fn strictly_dom(idom: &[usize], def_b: usize, use_b: usize) -> bool {
     let mut cur = use_b;
     while cur != def_b {
+        #[cfg(test)]
+        DOM_STEPS.with(|c| c.set(c.get() + 1));
         let next = idom[cur];
         if next == cur {
             return false;
@@ -287,10 +322,12 @@ pub(crate) fn visit_loop_blocks(
     idom: &[usize],
     mut visit: impl FnMut(BlockId, BlockId),
 ) {
+    let (tin, tout) = dom_intervals(graph.entry.index(), idom);
+    let sdom = |a: usize, b: usize| a != b && tin[a] < tin[b] && tout[b] <= tout[a];
     for (tail, blk) in graph.blocks.iter() {
         for (header, _) in blk.term.succs().into_iter().flatten() {
-            if (header == tail || strictly_dom(idom, header.index(), tail.index()))
-                && let Some(nodes) = natural_loop(header.index(), tail.index(), preds, idom)
+            if (header == tail || sdom(header.index(), tail.index()))
+                && let Some(nodes) = natural_loop_with(header.index(), tail.index(), preds, sdom)
             {
                 for node in nodes {
                     visit(header, BlockId::new(node));
@@ -310,7 +347,8 @@ pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
     visit_loop_blocks(graph, &preds, &idom, |_, node| {
         in_loop[node.index()] = true;
     });
-    let lowered = graph.domain_guards_lowered();
+    // Only hash the graph when a loop actually holds a fallible Math1 op.
+    let mut lowered: Option<bool> = None;
     let is_deopt = |b: BlockId| matches!(graph.blocks[b].term, Terminator::Deopt { .. });
     in_loop
         .iter()
@@ -332,7 +370,10 @@ pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
                     PrimOp::Unary {
                         op: UnaryOp::Math(m),
                         ..
-                    } => !lowered && !m.is_pure(),
+                    } => {
+                        !m.is_pure()
+                            && !*lowered.get_or_insert_with(|| graph.domain_guards_lowered())
+                    }
                     PrimOp::Binary {
                         op: BinaryOp::Math(m),
                         ..
@@ -430,6 +471,36 @@ mod tests {
                 (count * 2 + 1) as u64,
                 "edited {op:?} count={count}"
             );
+        }
+    }
+
+    #[test]
+    fn dom_dyn_div_chain_linear() {
+        for op in [BinaryOp::FloorDiv, BinaryOp::Mod] {
+            for n in [2usize, 64, 128] {
+                let mut g = PrimGraph::new_i64(2);
+                let (e, x, y) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
+                let mut acc = x;
+                for _ in 0..n {
+                    let q = g.binary(e, op, x, y);
+                    acc = g.binary(e, BinaryOp::Add, acc, q);
+                }
+                g.set_term(e, Terminator::Return(acc));
+                crate::lower_domain_guards(&mut g);
+                let preds = collect_preds(&g);
+                let idom = compute_idom(&g, &preds).expect("valid dynamic div chain");
+                let _ = DOM_STEPS.with(|c| c.replace(0));
+                let mut found = 0usize;
+                visit_loop_blocks(&g, &preds, &idom, |_, _| found += 1);
+                let steps = DOM_STEPS.with(|c| c.get());
+                let max_steps = g.blocks.len() * 2 + 2;
+                assert_eq!(found, 0, "straight-line {op:?} n={n} found loop blocks");
+                assert!(
+                    steps <= max_steps,
+                    "dom analysis non-linear for {op:?} n={n}: steps={steps} max={max_steps} blocks={}",
+                    g.blocks.len()
+                );
+            }
         }
     }
 }
