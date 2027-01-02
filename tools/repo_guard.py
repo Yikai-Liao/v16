@@ -664,12 +664,6 @@ def _lex_rust_checked(src: str) -> tuple[str, str, str | None]:
     return "".join(out), "".join(nocmt), unclosed
 
 
-def _strip_rust_comments_and_strings_checked(src: str) -> tuple[str, str | None]:
-    """Blank Rust comments and string/char interiors; report unclosed block/string tokens."""
-    clean, _, unclosed = _lex_rust_checked(src)
-    return clean, unclosed
-
-
 def _strip_rust_comments_and_strings(src: str) -> str:
     """Replace Rust comments and string/char interiors with spaces, preserving line numbers."""
     return _lex_rust_checked(src)[0]
@@ -771,17 +765,6 @@ def _count_rust_prod_sloc(src: str, rel: str) -> tuple[int, int, list[str]]:
     prod_nocmt = _blank_spans(nocmt, spans)
     code_prod = sum(1 for ln in prod_nocmt.splitlines() if ln.strip())
     return code_all, code_prod, []
-
-
-def _strip_rust_cfg_test_mods(src: str, rel: str) -> tuple[str, list[str]]:
-    """Blank strictly top-level `#[cfg(test)] mod <name> { ... }`, failing closed on bad lex/delims."""
-    clean, unclosed = _strip_rust_comments_and_strings_checked(src)
-    if unclosed is not None:
-        return src, [f"anti-magic[sloc-parse] {rel}: {unclosed}"]
-    spans, errs = _find_rust_cfg_test_spans(clean, rel)
-    if errs:
-        return src, errs
-    return _blank_spans(src, spans), []
 
 
 def _norm_rust_ident(seg: str) -> str:

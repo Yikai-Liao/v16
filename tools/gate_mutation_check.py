@@ -540,7 +540,7 @@ def _check_static_mutations(tmp: Path) -> int:
         "    fn quote_matches() { assert_eq!(super::QUOTE, '\"'); }\n"
         "}\n"
         'pub const OPEN: &str = "/*";\n'
-        "pub fn live() -> u32 { 42 }\n"
+        "pub fn live() -> u32 { let _ = ([1]); 42 }\n"
     )
     _write_tree(quote_ok, quote_files)
     rc_q, rep_q = _run_guard_root(quote_ok)
@@ -990,13 +990,24 @@ def _check_static_mutations(tmp: Path) -> int:
             },
         ),
         (
-            "sloc-crossed-delims-in-mod",
+            "sloc-crossed-paren-bracket",
             "mismatched delimiter",
             {
-                "crates/v16-py/src/bad_cross.rs": (
+                "crates/v16-py/src/bad_cross_pk.rs": (
                     "// SPDX-License-Identifier: MIT\n"
                     "#[cfg(test)]\n"
-                    "mod tests { fn f(] {} }\n"
+                    "mod tests { fn f() { let _ = ([)]; } }\n"
+                )
+            },
+        ),
+        (
+            "sloc-crossed-brace-paren",
+            "mismatched delimiter",
+            {
+                "crates/v16-py/src/bad_cross_bp.rs": (
+                    "// SPDX-License-Identifier: MIT\n"
+                    "#[cfg(test)]\n"
+                    "mod tests { fn f() { let _ = {(}); } }\n"
                 )
             },
         ),
@@ -1171,8 +1182,9 @@ def _check_static_mutations(tmp: Path) -> int:
             )
             if bad_sloc.returncode == 0 or "anti-magic[sloc-parse]" not in bad_sloc.stderr:
                 raise AssertionError(
-                    f"MISS [sloc-cli-fail-closed]: rc={bad_sloc.returncode} "
-                    f"out={bad_sloc.stdout!r} err={bad_sloc.stderr!r}"
+                    f"MISS [sloc-cli-fail-closed] fixture={name}: "
+                    f"expected rc!=0 and 'anti-magic[sloc-parse]' in stderr; "
+                    f"actual rc={bad_sloc.returncode} out={bad_sloc.stdout!r} err={bad_sloc.stderr!r}"
                 )
             print("PASS [sloc-cli-fail-closed] -> --sloc exits non-zero on unbalanced braces")
             passed += 1
