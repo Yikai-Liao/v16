@@ -1705,11 +1705,14 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
         p.write_text(p.read_text(encoding="utf-8") + snippet, encoding="utf-8")
 
     # Use a dedicated target dir so CARGO_MANIFEST_DIR never pollutes the caller's target cache.
-    after = run_sloc(copy_root, target_dir=tmp / "sloc_auth_target")
+    auth_target = tmp / "sloc_auth_target"
+    after = run_sloc(copy_root, target_dir=auth_target)
     checks = [
         ("total.code", after["total"]["code"], base["total"]["code"]),
         ("stdlib_sloc.code", after["stdlib_sloc"]["code"], base["stdlib_sloc"]["code"]),
         ("rust_sloc.code", after["rust_sloc"]["code"], base["rust_sloc"]["code"]),
+        ("subsystems.ir.code", after["subsystems"]["ir"]["code"], base["subsystems"]["ir"]["code"]),
+        ("crates.v16-ir.code", after["rust_sloc"]["crates"]["v16-ir"]["code"], base["rust_sloc"]["crates"]["v16-ir"]["code"]),
         ("excluded_test_code", after["excluded_test_code"], base["excluded_test_code"] + 5),
         ("excluded_stdlib_test_code", after["excluded_stdlib_test_code"], base["excluded_stdlib_test_code"] + 5),
         ("raw_total_code", after["raw_total_code"], base["raw_total_code"] + 5),
@@ -1718,9 +1721,80 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
     for name, got, exp in checks:
         if got != exp:
             raise AssertionError(f"sloc --sloc cfg(test) drift [{name}]: got {got}, expected {exp} ({base=} {after=})")
+    # Verify text mode rows stay unchanged for test-only additions.
+    env_txt = dict(os.environ, CARGO_TARGET_DIR=str(auth_target))
+    txt_proc = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT), "--root", str(copy_root), "--sloc"],
+        cwd=str(copy_root),
+        env=env_txt,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if txt_proc.returncode != 0:
+        raise AssertionError(f"repo_guard --sloc text failed: {txt_proc.stdout}{txt_proc.stderr}")
+    ir_want = base["subsystems"]["ir"]["code"]
+    for prefix in ("  ir ", "  rust:v16-ir "):
+        line = next((ln for ln in txt_proc.stdout.splitlines() if ln.startswith(prefix)), "")
+        if f"{ir_want} code" not in line:
+            raise AssertionError(f"text row drifted [{prefix}]: got {line!r}, want {ir_want} code")
+    # Adding 1 production line increases total, subsystem, and crate by exactly +1.
+    rep_p = copy_root / "crates/v16-ir/src/rep.rs"
+    rep_p.write_text(rep_p.read_text(encoding="utf-8") + "\npub const SLOC_PROBE: u32 = 1;\n", encoding="utf-8")
+    plus1 = run_sloc(copy_root, target_dir=auth_target)
+    for name, got, exp in (
+        ("plus1.total", plus1["total"]["code"], base["total"]["code"] + 1),
+        ("plus1.ir", plus1["subsystems"]["ir"]["code"], base["subsystems"]["ir"]["code"] + 1),
+        ("plus1.v16-ir", plus1["rust_sloc"]["crates"]["v16-ir"]["code"], base["rust_sloc"]["crates"]["v16-ir"]["code"] + 1),
+    ):
+        if got != exp:
+            raise AssertionError(f"sloc +1 prod line drift [{name}]: got {got}, expected {exp}")
+    # Over-ceiling workspace still reports exact authoritative production and exclusion counts.
+    ratchet_p = copy_root / "bench/ratchet.json"
+    rj = json.loads(ratchet_p.read_text(encoding="utf-8"))
+    rj["max_core_sloc"] = plus1["total"]["code"] - 1
+    ratchet_p.write_text(json.dumps(rj, indent=2) + "\n", encoding="utf-8")
+    over_json = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT), "--root", str(copy_root), "--sloc", "--json"],
+        cwd=str(copy_root),
+        env=env_txt,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if over_json.returncode == 0:
+        raise AssertionError("expected non-zero exit when over max_core_sloc")
+    over = json.loads(over_json.stdout)
+    if (
+        over["total"]["code"] != plus1["total"]["code"]
+        or over["subsystems"]["ir"]["code"] != plus1["subsystems"]["ir"]["code"]
+        or over["rust_sloc"]["crates"]["v16-ir"]["code"] != plus1["rust_sloc"]["crates"]["v16-ir"]["code"]
+        or over["excluded_test_code"] != base["excluded_test_code"] + 5
+        or not any("anti-magic[core-sloc]" in e for e in over["parse_errors"])
+    ):
+        raise AssertionError(f"over-ceiling --sloc --json lost production counts: {over}")
+    over_txt = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT), "--root", str(copy_root), "--sloc"],
+        cwd=str(copy_root),
+        env=env_txt,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if over_txt.returncode == 0 or "anti-magic[core-sloc]" not in over_txt.stderr:
+        raise AssertionError(f"expected non-zero core-sloc error in text mode: rc={over_txt.returncode} err={over_txt.stderr!r}")
+    want_core_hdr = f"Core Engine SLOC (Rust + C11 island): {plus1['total']['code']} code"
+    want_excl = f"cfg_test_ex : {base['excluded_test_code'] + 5:6d} core"
+    if want_core_hdr not in over_txt.stdout or want_excl not in over_txt.stdout:
+        raise AssertionError(f"over-ceiling --sloc text lost counts: {over_txt.stdout!r}")
+    ir_plus1 = plus1["subsystems"]["ir"]["code"]
+    for prefix in ("  ir ", "  rust:v16-ir "):
+        line = next((ln for ln in over_txt.stdout.splitlines() if ln.startswith(prefix)), "")
+        if f"{ir_plus1} code" not in line:
+            raise AssertionError(f"over-ceiling text row drifted [{prefix}]: got {line!r}, want {ir_plus1} code")
     print(
         f"PASS [sloc-authority-cfg-test] -> core={after['total']['code']} stdlib={after['stdlib_sloc']['code']} "
-        f"excl={after['excluded_test_code']}/{after['excluded_stdlib_test_code']}"
+        f"excl={after['excluded_test_code']}/{after['excluded_stdlib_test_code']} (+1 & over-ceiling ok)"
     )
     return 1
 

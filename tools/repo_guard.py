@@ -1964,15 +1964,22 @@ def _apply_rust_sloc_authority(root: str, sloc: dict) -> None:
     )
     out = proc.stdout + proc.stderr
     m = re.search(
-        r"governance_sloc: core=(\d+)/\d+ stdlib=(\d+)/\d+ cfg_test_ex=(\d+) core / (\d+) stdlib",
+        r"governance_sloc: core=(\d+)/\d+ stdlib=(\d+)/\d+ cfg_test_ex=(\d+) core / (\d+) stdlib"
+        r"(?:\s+crates_excl=([A-Za-z0-9_,=-]*))?",
         out,
     )
-    if proc.returncode != 0 or m is None:
+    if m is None:
         sloc["parse_errors"].append(
             f"anti-magic[sloc-authority]: governance.rs failed (rc={proc.returncode}): {out.strip()[-240:]}"
         )
         return
     core_prod, std_prod, excl_core, excl_std = (int(m.group(i)) for i in range(1, 5))
+    crates_excl: dict[str, int] = {}
+    if m.group(5):
+        for part in m.group(5).split(","):
+            if "=" in part:
+                cname, val = part.split("=", 1)
+                crates_excl[cname] = int(val)
     sloc["raw_total_code"] = sloc["total"]["code"]
     sloc["raw_stdlib_code"] = sloc["stdlib_sloc"]["code"]
     sloc["total"]["code"] = core_prod
@@ -1980,6 +1987,25 @@ def _apply_rust_sloc_authority(root: str, sloc: dict) -> None:
     sloc["rust_sloc"]["code"] = sloc["rust_sloc"]["code"] - excl_core
     sloc["excluded_test_code"] = excl_core
     sloc["excluded_stdlib_test_code"] = excl_std
+    for cname, ex in crates_excl.items():
+        if cname in sloc["rust_sloc"]["crates"]:
+            sloc["rust_sloc"]["crates"][cname]["code"] -= ex
+        sub_key = cname.removeprefix("v16-")
+        if sub_key in sloc["subsystems"]:
+            sloc["subsystems"][sub_key]["code"] -= ex
+    if proc.returncode != 0:
+        # Preserve authoritative production counts while surfacing the ceiling/policy verdict.
+        verdict = [
+            ln.strip()
+            for ln in out.splitlines()
+            if ln.strip().startswith(("anti-magic[", "test-naming["))
+        ]
+        if verdict:
+            sloc["parse_errors"].extend(verdict)
+        else:
+            sloc["parse_errors"].append(
+                f"anti-magic[sloc-authority]: governance.rs failed (rc={proc.returncode})"
+            )
 
 
 def main(argv: list[str] | None = None) -> int:

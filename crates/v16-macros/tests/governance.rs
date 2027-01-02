@@ -1394,12 +1394,18 @@ fn record_span_lines(span: proc_macro2::Span, src_lines: &[&str], out: &mut BTre
 }
 
 fn is_doc_sugar_start(span: proc_macro2::Span, src_lines: &[&str]) -> bool {
-    let line = span.start().line;
-    if line == 0 || line > src_lines.len() {
+    let st = span.start();
+    let Some(line) = st.line.checked_sub(1).and_then(|i| src_lines.get(i)) else {
         return false;
-    }
-    let t = src_lines[line - 1].trim_start();
-    t.starts_with("///") || t.starts_with("//!")
+    };
+    let Some((byte_off, _)) = line.char_indices().nth(st.column) else {
+        return false;
+    };
+    let rest = &line[byte_off..];
+    rest.starts_with("///")
+        || rest.starts_with("//!")
+        || rest.starts_with("/**")
+        || rest.starts_with("/*!")
 }
 
 fn collect_token_lines(ts: TokenStream, src_lines: &[&str], out: &mut BTreeSet<usize>) {
@@ -1586,12 +1592,18 @@ fn workspace_sloc_and_rust_test_names() {
     let mut stdlib_sloc = 0usize;
     let mut excl_core = 0usize;
     let mut excl_stdlib = 0usize;
+    let mut crate_excl: BTreeMap<String, usize> = BTreeMap::new();
     let mut errors = Vec::new();
 
     for cdir in sorted_dir(&root.join("crates")) {
         if !cdir.is_dir() {
             continue;
         }
+        let cname = cdir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
         let mut src_rs = Vec::new();
         walk_rs(&cdir.join("src"), root, &mut src_rs);
         for (rel, path) in src_rs {
@@ -1604,6 +1616,7 @@ fn workspace_sloc_and_rust_test_names() {
                     } else {
                         core_sloc += prod;
                         excl_core += excl;
+                        *crate_excl.entry(cname.clone()).or_insert(0) += excl;
                     }
                 }
                 Err(e) => errors.push(e),
@@ -1638,13 +1651,26 @@ fn workspace_sloc_and_rust_test_names() {
             "anti-magic[stdlib-sloc]: {stdlib_sloc} > max_stdlib_sloc {max_stdlib}"
         ));
     }
+    let excl_by_crate = crate_excl
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    // Emit authoritative measurement before asserting policy verdicts so `--sloc` keeps exact
+    // production counts even when over `max_core_sloc` / `max_stdlib_sloc`, while skipping
+    // partial totals if any source file failed to parse.
+    if !errors
+        .iter()
+        .any(|e| e.starts_with("anti-magic[sloc-parse]"))
+    {
+        eprintln!(
+            "governance_sloc: core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} cfg_test_ex={excl_core} core / {excl_stdlib} stdlib crates_excl={excl_by_crate}"
+        );
+    }
     assert!(
         errors.is_empty(),
         "syn governance violations (core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} excl={excl_core}/{excl_stdlib}):\n{}",
         errors.join("\n")
-    );
-    eprintln!(
-        "governance_sloc: core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} cfg_test_ex={excl_core} core / {excl_stdlib} stdlib"
     );
 }
 
@@ -1747,6 +1773,64 @@ fn cfg_test_mod_sloc_accounting() {
     let (_, tp, te) = count_rust_prod_sloc(three_line, "three_line.rs").expect("parse ok");
     assert_eq!((tp, te), (3, 0));
     assert!(tp > 2, "over-limit literal total slipped under ceiling=2");
+    // Match body opening on the closing line of a multiline string containing `///` / `//!`.
+    for (name, src, want) in [
+        (
+            "match-line-doc",
+            concat!(
+                "pub fn value() -> u8 {\n",
+                "    match \"first\n",
+                "///last\" {\n",
+                "        _ => 1,\n",
+                "    }\n",
+                "}\n",
+            ),
+            6,
+        ),
+        (
+            "match-inner-doc",
+            concat!(
+                "pub fn value() -> u8 {\n",
+                "    match \"first\n",
+                "//!last\" {\n",
+                "        _ => 1,\n",
+                "    }\n",
+                "}\n",
+            ),
+            6,
+        ),
+        (
+            "match-raw-doc",
+            concat!(
+                "pub fn value() -> u8 {\n",
+                "    match r#\"first\n",
+                "///last\"# {\n",
+                "        _ => 1,\n",
+                "    }\n",
+                "}\n",
+            ),
+            6,
+        ),
+        (
+            "block-doc-outer-inner",
+            concat!(
+                "/*! inner single */\n",
+                "/*!\n",
+                " * inner multi\n",
+                " */\n",
+                "/** outer single */\n",
+                "/**\n",
+                " * outer multi\n",
+                " */\n",
+                "pub fn f() -> u8 { /** inline */ 1 }\n",
+                "pub const S: &str = \"/** marker */ /*! inner */\";\n",
+            ),
+            2,
+        ),
+    ] {
+        let (_, prod, excl) = count_rust_prod_sloc(src, name).expect("parse ok");
+        assert_eq!((prod, excl), (want, 0), "{name}: got ({prod}, {excl})");
+    }
 }
 
 #[test]
