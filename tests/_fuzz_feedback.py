@@ -12,7 +12,7 @@ from types import CodeType
 from typing import Any, Iterator
 
 Case = tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str, list[ast.stmt]]
-Edge = tuple[CodeType, int, int]
+Edge = tuple[bytes, int, int]
 
 
 @contextmanager
@@ -23,8 +23,8 @@ def trace_edges(module: CodeType) -> Iterator[set[Edge]]:
     edges: set[Edge] = set()
 
     def hit(code: CodeType, src: int, dst: int) -> None:
-        # Stable across recompilation; never credit unexecuted bytecode.
-        edges.add((code, src, dst))
+        # Ignore co_name so renamed AST copies share control-flow coverage.
+        edges.add((code.co_code, src, dst))
 
     for tool in (3, 4, mon.COVERAGE_ID):
         try:
@@ -80,17 +80,27 @@ def mutate(case: Case, seed: int, structural: bool, ints: tuple[int, ...], float
         if branches:
             branch = rng.choice(branches)
             branch.test = ast.UnaryOp(op=ast.Not(), operand=branch.test)
-        else:
+        elif fn.args.args:
             x, y = (rng.choice(fn.args.args).arg for _ in range(2))
             op = rng.choice(("<", ">=", "==", "!="))
             fn.body.insert(0, ast.parse(f"if {x} {op} 0: {y} = -{x}").body[0])
-    else:
+    elif calls:
         calls = calls.copy()
         i = rng.randrange(len(calls))
         phase, args = calls[i]
+        if not args:
+            return fn, calls, shadow, profile, setup
         j = rng.randrange(len(args))
         old = args[j]
-        pool = floats if type(old) is float else ints
-        new = rng.choice([v for v in pool if repr(v) != repr(old)])
-        calls[i] = phase, args[:j] + (new,) + args[j + 1:]
+        if type(old) is bool:
+            pool: tuple[Any, ...] = (True, False)
+        elif type(old) is float:
+            pool = floats
+        elif type(old) is int:
+            pool = ints
+        else:
+            return fn, calls, shadow, profile, setup
+        choices = [v for v in pool if repr(v) != repr(old)]
+        if choices:
+            calls[i] = phase, args[:j] + (rng.choice(choices),) + args[j + 1:]
     return fn, calls, shadow, profile, setup

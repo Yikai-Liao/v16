@@ -218,6 +218,24 @@ def check_beta():
         return []
     return ["bad"]
 
+def _audit_gamma():
+    z = 3
+    if z:
+        return []
+    return ["bad"]
+
+def classify_diff():
+    mb, entries = _git_diff_entries()
+    docs = bool(entries) and all(_is_doc_path(p) for p in entries)
+    return {
+        "merge_base": mb,
+        "paths": entries,
+        "run_rust": not docs,
+        "run_py": not docs,
+        "run_bench": not docs,
+        "run_docs_only": docs,
+    }
+
 def main():
     errs = check_alpha() + check_beta()
     if errs:
@@ -358,6 +376,17 @@ def _check_static_mutations(tmp: Path) -> int:
     if rc != 0 or not base_rep.get("ok"):
         raise AssertionError(f"clean baseline failed: {base_rep}")
     print("PASS [baseline] -> clean synthetic tree ok=True (cranelift-entity & string ';' allowed)")
+    passed += 1
+
+    # gate.py _scratch_root must reject /tmp subdirectories (NVMe policy).
+    gate_tmp_env = dict(os.environ, TMPDIR="/tmp/v16_forbidden_sub")
+    gate_probe = subprocess.run(
+        [sys.executable, "-c", "import sys; sys.path.insert(0, 'tools'); import gate; print(gate._scratch_root())"],
+        cwd=str(REPO_ROOT), env=gate_tmp_env, capture_output=True, text=True, check=False,
+    )
+    if gate_probe.returncode != 0 or Path(gate_probe.stdout.strip()).resolve() != (REPO_ROOT / "target" / "tmp").resolve():
+        raise AssertionError(f"MISS [gate-rejects-tmp-sub]: rc={gate_probe.returncode} out={gate_probe.stdout!r} err={gate_probe.stderr!r}")
+    print("PASS [gate-rejects-tmp-sub] -> gate._scratch_root() ignores /tmp subdir")
     passed += 1
 
     # Oversized file must warn non-blockingly (rc == 0, ok == True)
@@ -751,6 +780,11 @@ def _check_static_mutations(tmp: Path) -> int:
             "stdlib-sloc-exceeds-cap",
             "anti-magic[stdlib-sloc]",
             {"crates/v16-ir/src/stdlib_math.rs": "// SPDX-License-Identifier: MIT\n" + "pub const X: u32 = 1;\n" * 510},
+        ),
+        (
+            "core-sloc-float-cap",
+            "anti-magic[core-sloc]",
+            {"bench/ratchet.json": json.dumps(dict(CLEAN_RATCHET, max_core_sloc=1000.5), indent=2) + "\n"},
         ),
     ]
     for name, expected, overrides in static_cases:
@@ -1269,11 +1303,121 @@ def _check_diff_mutations(tmp: Path) -> int:
         expect_ok=True,
     )
     run_branch("remove-repo-guard-check", {"tools/repo_guard.py": "# SPDX-License-Identifier: MIT\ndef check_alpha():\n    x = 1\n    return [] if x else ['bad']\n"}, expect_ok=False, expect_tag="[governance]")
+    run_branch(
+        "gut-repo-guard-audit-helper",
+        {"tools/repo_guard.py": CLEAN_GUARD_STUB.replace("def _audit_gamma():\n    z = 3\n    if z:\n        return []\n    return [\"bad\"]", "def _audit_gamma():\n    return []")},
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "gut-repo-guard-classify-diff",
+        {
+            "tools/repo_guard.py": CLEAN_GUARD_STUB.replace(
+                '    mb, entries = _git_diff_entries()\n'
+                '    docs = bool(entries) and all(_is_doc_path(p) for p in entries)\n'
+                '    return {\n'
+                '        "merge_base": mb,\n'
+                '        "paths": entries,\n'
+                '        "run_rust": not docs,\n'
+                '        "run_py": not docs,\n'
+                '        "run_bench": not docs,\n'
+                '        "run_docs_only": docs,\n'
+                '    }',
+                "    return {}",
+            )
+        },
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "gut-repo-guard-classify-diff-docs-only",
+        {
+            "tools/repo_guard.py": CLEAN_GUARD_STUB.replace(
+                '        "run_rust": not docs,\n'
+                '        "run_py": not docs,\n'
+                '        "run_bench": not docs,\n'
+                '        "run_docs_only": docs,',
+                '        "run_rust": False,\n'
+                '        "run_py": False,\n'
+                '        "run_bench": False,\n'
+                '        "run_docs_only": True,',
+            )
+        },
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
     bad_ratchet = dict(CLEAN_RATCHET, max_core_sloc=9000)
     run_branch("raise-ratchet-sloc", {"bench/ratchet.json": json.dumps(bad_ratchet, indent=2) + "\n"}, expect_ok=False, expect_tag="[ratchet]")
+    run_branch(
+        "ratchet-nan-max-core-sloc",
+        {"bench/ratchet.json": json.dumps(CLEAN_RATCHET, indent=2).replace('"max_core_sloc": 1000', '"max_core_sloc": NaN') + "\n"},
+        expect_ok=False,
+        expect_tag="[ratchet]",
+    )
+    run_branch(
+        "ratchet-bool-max-core-sloc",
+        {"bench/ratchet.json": json.dumps(dict(CLEAN_RATCHET, max_core_sloc=True), indent=2) + "\n"},
+        expect_ok=False,
+        expect_tag="[ratchet]",
+    )
+    run_branch(
+        "ratchet-float-max-core-sloc",
+        {"bench/ratchet.json": json.dumps(dict(CLEAN_RATCHET, max_core_sloc=999.9), indent=2) + "\n"},
+        expect_ok=False,
+        expect_tag="[ratchet]",
+    )
     bad_floor = json.loads(json.dumps(CLEAN_RATCHET))
     bad_floor["overall"]["min_geomean_speedup"] = 1.05
     run_branch("lower-floor-no-refactor", {"bench/ratchet.json": json.dumps(bad_floor, indent=2) + "\n"}, expect_ok=False, expect_tag="[ratchet]")
+    run_branch(
+        "ratchet-nan-min-geomean",
+        {"bench/ratchet.json": json.dumps(CLEAN_RATCHET, indent=2).replace('"min_geomean_speedup": 1.25', '"min_geomean_speedup": NaN') + "\n"},
+        expect_ok=False,
+        expect_tag="[ratchet]",
+    )
+    bad_bool_floor = json.loads(json.dumps(CLEAN_RATCHET))
+    bad_bool_floor["overall"]["min_native_count"] = False
+    run_branch("ratchet-bool-min-native", {"bench/ratchet.json": json.dumps(bad_bool_floor, indent=2) + "\n"}, expect_ok=False, expect_tag="[ratchet]")
+    # Use a nondecreasing fractional floor (10.5 > 10) so only exact-int validation rejects it.
+    bad_float_floor = json.loads(json.dumps(CLEAN_RATCHET))
+    bad_float_floor["overall"]["min_native_count"] = 10.5
+    run_branch("ratchet-float-min-native", {"bench/ratchet.json": json.dumps(bad_float_floor, indent=2) + "\n"}, expect_ok=False, expect_tag="[ratchet]")
+    raised_int_floor = json.loads(json.dumps(CLEAN_RATCHET))
+    raised_int_floor["overall"]["min_native_count"] = 11
+    run_branch("ratchet-int-min-native-ok", {"bench/ratchet.json": json.dumps(raised_int_floor, indent=2) + "\n"}, expect_ok=True)
+    bad_ref_nan = json.loads(json.dumps(CLEAN_RATCHET))
+    bad_ref_nan["ratchet_mode"] = "refactor"
+    bad_ref_nan["phase"] = "p"
+    run_branch(
+        "ratchet-refactor-nan-min-geomean",
+        {"bench/ratchet.json": json.dumps(bad_ref_nan, indent=2).replace('"min_geomean_speedup": 1.25', '"min_geomean_speedup": NaN') + "\n"},
+        expect_ok=False,
+        expect_tag="[ratchet]",
+    )
+    bad_ref_bool = json.loads(json.dumps(bad_ref_nan))
+    bad_ref_bool["overall"]["min_native_count"] = False
+    run_branch("ratchet-refactor-bool-min-native", {"bench/ratchet.json": json.dumps(bad_ref_bool, indent=2) + "\n"}, expect_ok=False, expect_tag="[ratchet]")
+    _git(repo, "checkout", "-q", "-B", "rename-test-helper-out", "main")
+    _write_tree(repo, {"tests/_helper_probe.py": "# SPDX-License-Identifier: MIT\nVAL = 1\n"})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-s", "-m", "test: seed helper")
+    helper_base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "mv", "tests/_helper_probe.py", "docs/_helper_probe.py")
+    _git(repo, "commit", "-q", "-s", "-m", "test: move helper out of tests")
+    rc_mv, rep_mv = _run_guard_diff(repo, helper_base, "HEAD")
+    if rc_mv == 0 or not any("[test-integrity]" in str(v) for v in rep_mv.get("violations", ())):
+        raise AssertionError(f"MISS [rename-test-helper-out]: {rep_mv}")
+    print("PASS [rename-test-helper-out] -> caught by [test-integrity]")
+    passed += 1
+    _git(repo, "checkout", "-q", "-B", "rename-test-helper-ext", helper_base)
+    _git(repo, "mv", "tests/_helper_probe.py", "tests/_helper_probe.txt")
+    _git(repo, "commit", "-q", "-s", "-m", "test: strip .py from helper")
+    rc_ext, rep_ext = _run_guard_diff(repo, helper_base, "HEAD")
+    if rc_ext == 0 or not any("[test-integrity]" in str(v) for v in rep_ext.get("violations", ())):
+        raise AssertionError(f"MISS [rename-test-helper-ext]: {rep_ext}")
+    print("PASS [rename-test-helper-ext] -> caught by [test-integrity]")
+    passed += 1
+    _git(repo, "checkout", "-q", "main")
     run_branch(
         "mixed-engine-and-bench",
         {
@@ -1430,6 +1574,15 @@ def _check_diff_mutations(tmp: Path) -> int:
     if rc != 0 or not cls["run_docs_only"] or cls["run_rust"] or cls["run_py"] or cls["run_bench"]:
         raise AssertionError(f"classify-diff docs-only wrong: {cls}")
     print("PASS [classify-diff-docs-only] -> run_docs_only=True, rust/py/bench=False")
+    passed += 1
+    _git(repo, "checkout", "-q", "-B", "engine-pr", "main")
+    _write_tree(repo, {"crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"] + "pub fn cls_eng() -> u32 { 9 }\n"})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-s", "-m", "feat: engine edit for classify-diff")
+    rc, cls_eng = _run_guard_diff(repo, "main", "engine-pr", mode="--classify-diff")
+    if rc != 0 or cls_eng["run_docs_only"] or not (cls_eng["run_rust"] and cls_eng["run_py"] and cls_eng["run_bench"]):
+        raise AssertionError(f"classify-diff engine wrong: {cls_eng}")
+    print("PASS [classify-diff-engine] -> run_docs_only=False, rust/py/bench=True")
     passed += 1
 
     # MERGE_BASE accuracy: advance main ahead of PR branch with new test; PR only edits engine -> ZERO false positive!

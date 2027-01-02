@@ -10,6 +10,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from land_queue import _scratch_root as _shared_scratch_root
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 QUICK_PY_TESTS = (
     "tests/test_packaging.py",
@@ -33,13 +35,7 @@ WHEEL_PY_TESTS = (
 
 
 def _scratch_root() -> Path:
-    env_tmp = os.environ.get("TMPDIR", "").strip()
-    if env_tmp and os.path.realpath(env_tmp) != "/tmp":
-        base = Path(env_tmp)
-    else:
-        base = REPO_ROOT / "target" / "tmp"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
+    return _shared_scratch_root(REPO_ROOT)
 
 
 def _clean_env(extra: dict[str, str] | None = None, *, unset_pythonpath: bool = False) -> dict[str, str]:
