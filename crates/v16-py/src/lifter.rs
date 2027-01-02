@@ -3,15 +3,15 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pyo3::ffi;
 use pyo3::{Py, PyAny, Python};
 use v16_ir::{
-    BinaryOp, BlockId, CmpPred, Math1, Math2, PrimGraph, PrimOp, Terminator, UnaryOp, ValType,
-    ValueId, guards_in_loops, verify_graph,
+    BinaryOp, BlockId, CmpPred, ConstVal, Math1, Math2, PrimGraph, PrimOp, Terminator, UnaryOp,
+    ValType, ValueId, guards_in_loops, verify_graph,
 };
 
 use crate::island::{
@@ -92,10 +92,50 @@ fn s_err(msg: &str) -> LiftErr {
     LiftErr::Structural(msg.into())
 }
 
+/// Exact per-slot materialization rule captured before `opt.rs` rewrites numerical expressions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetSrc {
+    /// Forward the exact original argument object `args[idx]`.
+    Arg(u16),
+    /// Box a freshly computed scalar (or uncached constant).
+    Box(ValType),
+    /// Box an `I64` unless it could alias parameter `p` (`bits == raw[p]` deopts).
+    CheckSmallI64(u16),
+    /// Reuse the exact object already materialized at earlier tuple slot `slot`.
+    Share(u16),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetKind {
-    Scalar(ValType),
-    Tuple(Box<[ValType]>),
+    Scalar(RetSrc),
+    Tuple(Box<[RetSrc]>),
+}
+
+impl RetKind {
+    pub fn slots(&self) -> &[RetSrc] {
+        match self {
+            Self::Scalar(s) => std::slice::from_ref(s),
+            Self::Tuple(ss) => ss,
+        }
+    }
+
+    pub fn hot_ret_tags(&self, nargs: usize, tag_of: impl Fn(ValType) -> u8) -> Option<(u16, u8)> {
+        if let Self::Scalar(RetSrc::CheckSmallI64(p)) = *self {
+            return (usize::from(p) < nargs && nargs <= 32).then_some((p << 2, 1));
+        }
+        let slots = self.slots();
+        if slots.len() > 8 {
+            return None;
+        }
+        let mut tags = 0u16;
+        for (i, s) in slots.iter().enumerate() {
+            let RetSrc::Box(ty) = *s else {
+                return None;
+            };
+            tags |= u16::from(tag_of(ty)) << (2 * i);
+        }
+        Some((tags, slots.len() as u8))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -331,7 +371,10 @@ struct LiftCtx<'a, 'py> {
     states_per_pc: Vec<usize>,
     worklist: VecDeque<(usize, FrameShape, BlockId)>,
     watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
-    ret_kind: Option<RetKind>,
+    global_vals: BTreeMap<ValueId, Vec<(Arc<WatchedEpoch>, u64)>>,
+    const_ids: BTreeMap<ValueId, usize>,
+    fresh_vals: BTreeSet<ValueId>,
+    ret_shape: Option<(usize, Box<[ValType]>)>,
     uses_math_attr: bool,
 }
 
@@ -556,7 +599,11 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             return Err(s_err("unsupported constant"));
         };
         if let Some(s) = island::unbox_scalar(raw) {
-            frame.stack.push(self.scalar_slot(bb, s));
+            let slot = self.scalar_slot(bb, s);
+            if let StackSlot::Val(v) = slot {
+                self.const_ids.insert(v, raw as usize);
+            }
+            frame.stack.push(slot);
             Ok(())
         } else if island::is_exact_str(raw) {
             frame
@@ -680,7 +727,13 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     "loop-invariant global scalar unsupported on 3.15t".into(),
                 ));
             }
-            Ok(self.scalar_slot(bb, s))
+            let slot = self.scalar_slot(bb, s);
+            if !matches!(s, PyScalar::Bool(_))
+                && let StackSlot::Val(v) = slot
+            {
+                self.global_vals.insert(v, fail_eps);
+            }
+            Ok(slot)
         } else {
             Err(LiftErr::UnsupportedGlobal {
                 reason: "unsupported global object".into(),
@@ -723,9 +776,9 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             let val =
                 island::eval_float_from_str(self.py, CanonicalBuiltins::raw_ptr(fn_obj), s_ptr)
                     .ok_or_else(|| s_err("invalid float string constant"))?;
-            frame
-                .stack
-                .push(StackSlot::Val(self.graph.const_f64(*bb, val)));
+            let v = self.graph.const_f64(*bb, val);
+            self.fresh_vals.insert(v);
+            frame.stack.push(StackSlot::Val(v));
             return Ok(());
         }
         let args: Vec<ValueId> = raw_args
@@ -1020,7 +1073,11 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                         stop,
                         step,
                     );
-                    frame.push_val(cur);
+                    // `cur + 0` distinguishes range-item boxing from `cur`'s parameter origin;
+                    // `opt.rs` folds it back to `cur` with zero runtime instructions.
+                    let zero = self.graph.const_i64(body_pre, 0);
+                    let item = self.graph.binary(body_pre, BinaryOp::Add, cur, zero);
+                    frame.push_val(item);
                     self.emit_jump(body_pre, next_pc, &frame, &pins)?;
                     return Ok(());
                 }
@@ -1053,22 +1110,25 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     if !frame.stack.is_empty() {
                         return Err(s_err("non-empty stack on return"));
                     }
-                    let (rk, term) = match top {
+                    let (shape, term) = match top {
                         StackSlot::Val(v) => {
-                            (RetKind::Scalar(self.val_ty(v)), Terminator::Return(v))
+                            ((1, Box::from([self.val_ty(v)])), Terminator::Return(v))
                         }
                         StackSlot::Tuple(vs) => (
-                            RetKind::Tuple(vs.iter().map(|&v| self.val_ty(v)).collect()),
+                            (
+                                vs.len(),
+                                vs.iter().map(|&v| self.val_ty(v)).collect::<Box<[_]>>(),
+                            ),
                             Terminator::ReturnTuple(vs),
                         ),
                         StackSlot::RangeObj(..)
                         | StackSlot::RangeIter(..)
                         | StackSlot::Static(_) => return Err(s_err("unsupported return shape")),
                     };
-                    if self.ret_kind.as_ref().is_some_and(|prev| prev != &rk) {
+                    if self.ret_shape.as_ref().is_some_and(|prev| prev != &shape) {
                         return Err(s_err("inconsistent return shape"));
                     }
-                    self.ret_kind = Some(rk);
+                    self.ret_shape = Some(shape);
                     self.graph.set_term(bb, term);
                     return Ok(());
                 }
@@ -1371,15 +1431,25 @@ pub fn lift_function<'py, 'c>(
         states_per_pc: vec![0; n_insns],
         worklist: VecDeque::new(),
         watched_epochs: Vec::new(),
-        ret_kind: None,
+        global_vals: BTreeMap::new(),
+        const_ids: BTreeMap::new(),
+        fresh_vals: BTreeSet::new(),
+        ret_shape: None,
         uses_math_attr: false,
     };
     ctx.emit_jump(entry, 0, &entry_frame, &[])?;
     while let Some((pc, shape, bb)) = ctx.worklist.pop_front() {
         ctx.process_block(pc, &shape, bb)?;
     }
-    let ret_kind = ctx.ret_kind.ok_or_else(|| s_err("no reachable return"))?;
+    let (ret_arity, _) = ctx.ret_shape.ok_or_else(|| s_err("no reachable return"))?;
     verify_graph(&ctx.graph).map_err(|e| LiftErr::Structural(format!("verify_graph: {e:?}")))?;
+    let ret_kind = build_ret_kind(
+        &ctx.graph,
+        &ctx.global_vals,
+        &ctx.const_ids,
+        &ctx.fresh_vals,
+        ret_arity,
+    )?;
     let guards_in_loop = guards_in_loops(&ctx.graph);
     let has_safepoint = ctx
         .graph
@@ -1394,6 +1464,486 @@ pub fn lift_function<'py, 'c>(
         has_safepoint,
         uses_math_attr: ctx.uses_math_attr,
     })
+}
+
+type ConstKey = (ValType, u64, usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RetOrigin {
+    Param(u16),
+    Const(ConstKey),
+    Global,
+    Val(ValueId),
+}
+
+#[derive(Clone, Copy)]
+enum DefKind {
+    BlockParam,
+    Param(u16),
+    Const(ConstKey),
+    Global,
+    FreshVal,
+    AbsI64(ValueId),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ScalarOrig {
+    first_param: Option<u16>,
+    multi_param: bool,
+    has_const: bool,
+    has_global: bool,
+    has_val: bool,
+}
+
+impl ScalarOrig {
+    fn add_param(&mut self, p: u16) {
+        if let Some(prev) = self.first_param {
+            self.multi_param |= prev != p;
+        } else {
+            self.first_param = Some(p);
+        }
+    }
+
+    fn merge(&mut self, other: Self) -> bool {
+        let prev = *self;
+        if let Some(p) = other.first_param {
+            self.add_param(p);
+        }
+        self.multi_param |= other.multi_param;
+        self.has_const |= other.has_const;
+        self.has_global |= other.has_global;
+        self.has_val |= other.has_val;
+        *self != prev
+    }
+
+    fn from_kind(kind: DefKind) -> Self {
+        let mut s = Self::default();
+        match kind {
+            DefKind::Param(p) => s.add_param(p),
+            DefKind::Const(..) => s.has_const = true,
+            DefKind::Global => s.has_global = true,
+            DefKind::FreshVal | DefKind::AbsI64(_) => s.has_val = true,
+            DefKind::BlockParam => {}
+        }
+        s
+    }
+}
+
+struct OriginWalk<'a> {
+    def_op: &'a [DefKind],
+    preds: &'a [Vec<ValueId>],
+    stamp: Vec<u32>,
+    work: Vec<ValueId>,
+    cur_stamp: u32,
+    steps: usize,
+    max_steps: usize,
+}
+
+fn origin_deps<'a>(def_op: &'a [DefKind], preds: &'a [Vec<ValueId>], u: ValueId) -> &'a [ValueId] {
+    match &def_op[u.as_u32() as usize] {
+        DefKind::AbsI64(arg) => std::slice::from_ref(arg),
+        DefKind::BlockParam => &preds[u.as_u32() as usize],
+        DefKind::Param(_) | DefKind::Const(_) | DefKind::Global | DefKind::FreshVal => &[],
+    }
+}
+
+impl<'a> OriginWalk<'a> {
+    fn new(def_op: &'a [DefKind], preds: &'a [Vec<ValueId>], max_steps: usize) -> Self {
+        let n = if preds.is_empty() { 0 } else { def_op.len() };
+        Self {
+            def_op,
+            preds,
+            stamp: vec![0u32; n],
+            work: Vec::new(),
+            cur_stamp: 0,
+            steps: 0,
+            max_steps,
+        }
+    }
+
+    fn visit_from(
+        &mut self,
+        start: ValueId,
+        mut on_leaf: impl FnMut(DefKind, ValueId),
+    ) -> Result<(), LiftErr> {
+        self.cur_stamp = self.cur_stamp.wrapping_add(1);
+        if !self.stamp.is_empty() {
+            self.stamp[start.as_u32() as usize] = self.cur_stamp;
+        }
+        self.work.clear();
+        self.work.push(start);
+        while let Some(u) = self.work.pop() {
+            self.steps += 1;
+            if self.steps > self.max_steps {
+                return Err(LiftErr::UnsupportedArgTypes(
+                    "return identity budget exceeded".into(),
+                ));
+            }
+            let kind = self.def_op[u.as_u32() as usize];
+            match kind {
+                DefKind::AbsI64(_) => on_leaf(DefKind::FreshVal, u),
+                DefKind::Param(_) | DefKind::Const(_) | DefKind::Global | DefKind::FreshVal => {
+                    on_leaf(kind, u)
+                }
+                DefKind::BlockParam => {}
+            }
+            for &arg in origin_deps(self.def_op, self.preds, u) {
+                let ai = arg.as_u32() as usize;
+                if self.stamp[ai] != self.cur_stamp {
+                    self.stamp[ai] = self.cur_stamp;
+                    self.work.push(arg);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn const_key(val: ConstVal) -> (ValType, u64) {
+    match val {
+        ConstVal::I64(x) => (ValType::I64, x as u64),
+        ConstVal::F64(bits) => (ValType::F64, bits),
+        ConstVal::Bool(b) => (ValType::Bool, u64::from(b)),
+    }
+}
+
+fn global_err(
+    global_vals: &BTreeMap<ValueId, Vec<(Arc<WatchedEpoch>, u64)>>,
+    esc_globals: &[ValueId],
+) -> LiftErr {
+    let mut watched_epochs: Vec<(Arc<WatchedEpoch>, u64)> = Vec::new();
+    for gv in esc_globals {
+        if let Some(eps) = global_vals.get(gv) {
+            for (ep, snap) in eps {
+                if !watched_epochs.iter().any(|(e, _)| Arc::ptr_eq(e, ep)) {
+                    watched_epochs.push((Arc::clone(ep), *snap));
+                }
+            }
+        }
+    }
+    LiftErr::UnsupportedGlobal {
+        reason: "global return identity".into(),
+        watched_epochs,
+    }
+}
+
+fn classify_scalar_orig(ty: ValType, sum: ScalarOrig) -> Result<RetSrc, LiftErr> {
+    if let Some(p) = sum.first_param {
+        if !sum.multi_param && !sum.has_val && !sum.has_const && !sum.has_global {
+            return Ok(RetSrc::Arg(p));
+        }
+        return match ty {
+            ValType::F64 => Err(LiftErr::UnsupportedArgTypes(
+                "ambiguous float return identity".into(),
+            )),
+            ValType::Bool => Ok(RetSrc::Box(ValType::Bool)),
+            ValType::I64 if sum.multi_param => Err(LiftErr::UnsupportedArgTypes(
+                "ambiguous multi-param return identity".into(),
+            )),
+            ValType::I64 => Ok(RetSrc::CheckSmallI64(p)),
+        };
+    }
+    Ok(RetSrc::Box(ty))
+}
+
+fn build_ret_kind(
+    graph: &PrimGraph,
+    global_vals: &BTreeMap<ValueId, Vec<(Arc<WatchedEpoch>, u64)>>,
+    const_ids: &BTreeMap<ValueId, usize>,
+    fresh_vals: &BTreeSet<ValueId>,
+    ret_arity: usize,
+) -> Result<RetKind, LiftErr> {
+    build_ret_kind_stats(graph, global_vals, const_ids, fresh_vals, ret_arity).map(|(rk, _, _)| rk)
+}
+
+fn solve_scalar_origins(
+    def_op: &[DefKind],
+    preds: &[Vec<ValueId>],
+    rets: &[(&[ValueId], bool)],
+) -> (Vec<ScalarOrig>, usize) {
+    let nvals = def_op.len();
+    let mut users: Vec<Vec<ValueId>> = vec![Vec::new(); nvals];
+    for idx in 0..nvals {
+        let dst = ValueId::from_u32(idx as u32);
+        for &src in origin_deps(def_op, preds, dst) {
+            users[src.as_u32() as usize].push(dst);
+        }
+    }
+    let mut sums: Vec<ScalarOrig> = def_op.iter().copied().map(ScalarOrig::from_kind).collect();
+    let mut in_q = vec![false; nvals];
+    let mut q: Vec<ValueId> = Vec::new();
+    for (idx, &kind) in def_op.iter().enumerate() {
+        if !matches!(kind, DefKind::BlockParam) && !users[idx].is_empty() {
+            in_q[idx] = true;
+            q.push(ValueId::from_u32(idx as u32));
+        }
+    }
+    let mut steps = 0usize;
+    while let Some(u) = q.pop() {
+        let ui = u.as_u32() as usize;
+        in_q[ui] = false;
+        let src = sums[ui];
+        for &dst in &users[ui] {
+            steps += 1;
+            let di = dst.as_u32() as usize;
+            if sums[di].merge(src) && !in_q[di] {
+                in_q[di] = true;
+                q.push(dst);
+            }
+        }
+    }
+    steps = steps.max(rets.len());
+    (sums, steps)
+}
+
+fn build_ret_kind_stats(
+    graph: &PrimGraph,
+    global_vals: &BTreeMap<ValueId, Vec<(Arc<WatchedEpoch>, u64)>>,
+    const_ids: &BTreeMap<ValueId, usize>,
+    fresh_vals: &BTreeSet<ValueId>,
+    ret_arity: usize,
+) -> Result<(RetKind, usize, usize), LiftErr> {
+    let mut rets: Vec<(&[ValueId], bool)> = Vec::new();
+    let mut has_tuple = false;
+    for blk in graph.blocks.values() {
+        let (vals, is_tuple) = match &blk.term {
+            Terminator::Return(v) => (std::slice::from_ref(v), false),
+            Terminator::ReturnTuple(vs) => (vs.as_ref(), true),
+            Terminator::Jump { .. } | Terminator::BranchIf { .. } | Terminator::Deopt { .. } => {
+                continue;
+            }
+        };
+        if vals.len() != ret_arity {
+            return Err(s_err("inconsistent return shape"));
+        }
+        has_tuple |= is_tuple;
+        rets.push((vals, is_tuple));
+    }
+    if rets.is_empty() {
+        return Err(s_err("no reachable return"));
+    }
+    let nvals = graph.value_types.len();
+    let mut def_op = vec![DefKind::BlockParam; nvals];
+    for inst in graph.insts.values() {
+        if let Some((v, _)) = inst.result {
+            let idx = v.as_u32() as usize;
+            def_op[idx] = if global_vals.contains_key(&v) {
+                DefKind::Global
+            } else if fresh_vals.contains(&v) {
+                DefKind::FreshVal
+            } else {
+                match inst.op {
+                    PrimOp::Param { index } => DefKind::Param(index),
+                    PrimOp::Constant { val } => {
+                        let (ty, bits) = const_key(val);
+                        // `obj_id == 0` is reserved for `LoadSmallInt` singletons; `co_consts`
+                        // entries carry their pinned object pointer so distinct same-bit NaNs stay apart.
+                        let obj_id = const_ids.get(&v).copied().unwrap_or(0);
+                        DefKind::Const((ty, bits, obj_id))
+                    }
+                    PrimOp::Unary {
+                        op: UnaryOp::Abs,
+                        val,
+                    } if graph.value_types[v] == ValType::I64 => DefKind::AbsI64(val),
+                    PrimOp::Unary { .. }
+                    | PrimOp::Binary { .. }
+                    | PrimOp::Compare { .. }
+                    | PrimOp::Cast { .. }
+                    | PrimOp::Guard { .. }
+                    | PrimOp::SafepointPoll {} => DefKind::FreshVal,
+                }
+            };
+        }
+    }
+    let needs_preds = rets.iter().any(|(vals, _)| {
+        vals.iter().any(|v| {
+            matches!(
+                def_op[v.as_u32() as usize],
+                DefKind::BlockParam | DefKind::AbsI64(_)
+            )
+        })
+    });
+    let mut preds: Vec<Vec<ValueId>> = Vec::new();
+    if needs_preds {
+        preds.resize_with(nvals, Vec::new);
+        for blk in graph.blocks.values() {
+            for (tgt, args) in blk.term.succs().into_iter().flatten() {
+                for (&(pv, _), &arg) in graph.blocks[tgt].params.iter().zip(args) {
+                    preds[pv.as_u32() as usize].push(arg);
+                }
+            }
+        }
+    }
+    // Scalar single-exit walks stay O(V) via visit stamps; multi-exit scalar graphs share one
+    // bounded-lattice forward propagation (`<= 5` transitions/node). Tuple walks share one
+    // graph-relative `max_steps` budget (`2 * nvals + ret_arity`).
+    let scalar_memo = (!has_tuple && needs_preds && rets.len() > 1)
+        .then(|| solve_scalar_origins(&def_op, &preds, &rets));
+    let mut scalar_steps = scalar_memo.as_ref().map_or(0, |(_, st)| *st);
+    let max_steps = if has_tuple {
+        nvals.saturating_mul(2).saturating_add(ret_arity)
+    } else {
+        usize::MAX
+    };
+    let mut walker = OriginWalk::new(&def_op, &preds, max_steps);
+    let mut retained_entries = 0usize;
+    let mut chosen: Option<RetKind> = None;
+    for (vals, is_tuple) in rets {
+        let rk = if !has_tuple {
+            let v = vals[0];
+            let ty = graph.value_types[v];
+            let mut esc_globals = Vec::new();
+            let sum = if let Some((ref sums, _)) = scalar_memo {
+                let s = sums[v.as_u32() as usize];
+                if ty != ValType::Bool && s.has_global {
+                    walker.visit_from(v, |kind, u| {
+                        if matches!(kind, DefKind::Global) {
+                            esc_globals.push(u);
+                        }
+                    })?;
+                }
+                s
+            } else {
+                let mut s = ScalarOrig::default();
+                walker.visit_from(v, |kind, u| {
+                    if matches!(kind, DefKind::Global) {
+                        esc_globals.push(u);
+                    }
+                    let _ = s.merge(ScalarOrig::from_kind(kind));
+                })?;
+                s
+            };
+            if ty != ValType::Bool && sum.has_global {
+                return Err(global_err(global_vals, &esc_globals));
+            }
+            RetKind::Scalar(classify_scalar_orig(ty, sum)?)
+        } else {
+            let mut slot_origs: BTreeMap<ValueId, BTreeSet<RetOrigin>> = BTreeMap::new();
+            let mut esc_globals = Vec::new();
+            for &v in vals {
+                if slot_origs.contains_key(&v) {
+                    continue;
+                }
+                let mut set = BTreeSet::new();
+                walker.visit_from(v, |kind, u| {
+                    let _ = match kind {
+                        DefKind::Param(p) => set.insert(RetOrigin::Param(p)),
+                        DefKind::Const(ck) => set.insert(RetOrigin::Const(ck)),
+                        DefKind::Global => {
+                            esc_globals.push(u);
+                            set.insert(RetOrigin::Global)
+                        }
+                        DefKind::BlockParam | DefKind::FreshVal | DefKind::AbsI64(_) => {
+                            set.insert(RetOrigin::Val(u))
+                        }
+                    };
+                })?;
+                retained_entries += set.len();
+                slot_origs.insert(v, set);
+            }
+            let mut const_slots: BTreeMap<ConstKey, usize> = BTreeMap::new();
+            let mut val_slots: BTreeMap<ValueId, usize> = BTreeMap::new();
+            let mut seen_tup_vals: BTreeSet<ValueId> = BTreeSet::new();
+            for &v in vals {
+                if !seen_tup_vals.insert(v) {
+                    continue;
+                }
+                for &o in &slot_origs[&v] {
+                    match o {
+                        RetOrigin::Const(ck) if ck.0 != ValType::Bool => {
+                            *const_slots.entry(ck).or_default() += 1;
+                        }
+                        RetOrigin::Val(uv) if graph.value_types[v] != ValType::Bool => {
+                            *val_slots.entry(uv).or_default() += 1;
+                        }
+                        RetOrigin::Param(_)
+                        | RetOrigin::Const(_)
+                        | RetOrigin::Global
+                        | RetOrigin::Val(_) => {}
+                    }
+                }
+            }
+            let mut seen_consts: BTreeMap<ConstKey, u16> = BTreeMap::new();
+            let mut seen_vals: BTreeMap<ValueId, u16> = BTreeMap::new();
+            let mut slots = Vec::with_capacity(vals.len());
+            for (i, &v) in vals.iter().enumerate() {
+                let slot_idx = u16::try_from(i).map_err(|_| s_err("return tuple too wide"))?;
+                let ty = graph.value_types[v];
+                let orig = &slot_origs[&v];
+                if ty != ValType::Bool && orig.contains(&RetOrigin::Global) {
+                    return Err(global_err(global_vals, &esc_globals));
+                }
+                let single = (orig.len() == 1).then(|| orig.first()).flatten();
+                let src = match single {
+                    Some(&RetOrigin::Param(index)) => RetSrc::Arg(index),
+                    Some(&RetOrigin::Const(ck)) => {
+                        if let Some(&prev) = seen_consts.get(&ck) {
+                            RetSrc::Share(prev)
+                        } else {
+                            seen_consts.insert(ck, slot_idx);
+                            RetSrc::Box(ck.0)
+                        }
+                    }
+                    _ => {
+                        if is_tuple
+                            && ty != ValType::Bool
+                            && orig.iter().any(|o| match *o {
+                                RetOrigin::Const(ck) => {
+                                    const_slots.get(&ck).copied().unwrap_or(0) >= 2
+                                }
+                                RetOrigin::Val(uv) => val_slots.get(&uv).copied().unwrap_or(0) >= 2,
+                                RetOrigin::Param(_) | RetOrigin::Global => false,
+                            })
+                        {
+                            return Err(LiftErr::UnsupportedArgTypes(
+                                "ambiguous tuple return identity".into(),
+                            ));
+                        }
+                        let mut sum = ScalarOrig::default();
+                        for &o in orig {
+                            match o {
+                                RetOrigin::Param(p) => sum.add_param(p),
+                                RetOrigin::Const(_) => sum.has_const = true,
+                                RetOrigin::Global => sum.has_global = true,
+                                RetOrigin::Val(_) => sum.has_val = true,
+                            }
+                        }
+                        if sum.first_param.is_some() || sum.has_global {
+                            if let Some(&prev) = seen_vals.get(&v) {
+                                RetSrc::Share(prev)
+                            } else {
+                                seen_vals.insert(v, slot_idx);
+                                classify_scalar_orig(ty, sum)?
+                            }
+                        } else if let Some(&prev) = seen_vals.get(&v) {
+                            RetSrc::Share(prev)
+                        } else {
+                            seen_vals.insert(v, slot_idx);
+                            RetSrc::Box(ty)
+                        }
+                    }
+                };
+                slots.push(src);
+            }
+            if is_tuple {
+                RetKind::Tuple(slots.into_boxed_slice())
+            } else {
+                RetKind::Scalar(slots[0])
+            }
+        };
+        if chosen.as_ref().is_some_and(|prev| prev != &rk) {
+            return Err(LiftErr::UnsupportedArgTypes(
+                "inconsistent return identity recipe".into(),
+            ));
+        }
+        chosen = Some(rk);
+    }
+    scalar_steps += walker.steps;
+    Ok((
+        chosen.ok_or_else(|| s_err("no reachable return"))?,
+        scalar_steps,
+        retained_entries,
+    ))
 }
 
 #[cfg(test)]
@@ -1484,5 +2034,137 @@ mod tests {
             ins(4, CanonicalOp::ReturnValue),
         ];
         assert!(analyze_bytecode(&overlap, &offs(&overlap), 1).is_err());
+    }
+
+    fn build_chain_graph(branches: usize, ret_add: bool) -> PrimGraph {
+        let mut g = PrimGraph::new(vec![ValType::I64]);
+        let entry = g.add_block();
+        let x = g.param(entry, 0);
+        let c1 = g.const_i64(entry, 1);
+        let mut cur = x;
+        let mut bb = entry;
+        for k in 0..branches {
+            let ck = g.const_i64(bb, k as i64 + 10);
+            let cond = g.compare(bb, CmpPred::Eq, x, ck);
+            let then_bb = g.add_block();
+            let join_bb = g.add_block();
+            let jv = g.add_block_param(join_bb, ValType::I64);
+            let tv = g.const_i64(then_bb, k as i64 + 100);
+            g.set_term(
+                bb,
+                Terminator::BranchIf {
+                    cond,
+                    then_bb,
+                    then_args: Vec::new(),
+                    else_bb: join_bb,
+                    else_args: vec![cur],
+                },
+            );
+            g.set_term(
+                then_bb,
+                Terminator::Jump {
+                    target: join_bb,
+                    args: vec![tv],
+                },
+            );
+            cur = jv;
+            bb = join_bb;
+        }
+        let rv = if ret_add {
+            g.binary(bb, BinaryOp::Add, cur, c1)
+        } else {
+            cur
+        };
+        g.set_term(bb, Terminator::Return(rv));
+        g
+    }
+
+    fn build_multi_exit_graph(branches: usize) -> PrimGraph {
+        let mut g = PrimGraph::new(vec![ValType::I64, ValType::I64]);
+        let entry = g.add_block();
+        let x = g.param(entry, 0);
+        let y = g.param(entry, 1);
+        let mut cur_y = y;
+        let mut bb = entry;
+        for k in 0..branches {
+            let ck = g.const_i64(bb, k as i64);
+            let cond = g.compare(bb, CmpPred::Eq, x, ck);
+            let ret_bb = g.add_block();
+            let next_bb = g.add_block();
+            let rv = g.add_block_param(ret_bb, ValType::I64);
+            let nv = g.add_block_param(next_bb, ValType::I64);
+            g.set_term(
+                bb,
+                Terminator::BranchIf {
+                    cond,
+                    then_bb: ret_bb,
+                    then_args: vec![cur_y],
+                    else_bb: next_bb,
+                    else_args: vec![cur_y],
+                },
+            );
+            g.set_term(ret_bb, Terminator::Return(rv));
+            cur_y = nv;
+            bb = next_bb;
+        }
+        g.set_term(bb, Terminator::Return(cur_y));
+        g
+    }
+
+    #[test]
+    fn ret_origin_linear_and_tuple_cap() {
+        let (no_g, no_c, no_f) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+        // Fresh final `y + 1` stays O(1) with zero retained origin sets across 200 and 2,500 joins.
+        let (rk_a, st_a, ret_a) =
+            build_ret_kind_stats(&build_chain_graph(200, true), &no_g, &no_c, &no_f, 1).unwrap();
+        let (rk_b, st_b, ret_b) =
+            build_ret_kind_stats(&build_chain_graph(2500, true), &no_g, &no_c, &no_f, 1).unwrap();
+        assert_eq!(rk_a, RetKind::Scalar(RetSrc::Box(ValType::I64)));
+        assert_eq!(rk_b, rk_a);
+        assert_eq!((st_a, st_b, ret_a, ret_b), (1, 1, 0, 0));
+        // Returned merge scales linearly beyond 4,096 visits with zero retained origin sets.
+        let (rk_c, st_c, ret_c) =
+            build_ret_kind_stats(&build_chain_graph(200, false), &no_g, &no_c, &no_f, 1).unwrap();
+        let (rk_d, st_d, ret_d) =
+            build_ret_kind_stats(&build_chain_graph(2500, false), &no_g, &no_c, &no_f, 1).unwrap();
+        assert_eq!(rk_c, RetKind::Scalar(RetSrc::CheckSmallI64(0)));
+        assert_eq!(rk_d, rk_c);
+        assert_eq!((ret_c, ret_d), (0, 0));
+        assert!(
+            st_d <= st_c * 14,
+            "non-linear steps: 200->{st_c} 2500->{st_d}"
+        );
+        assert!(st_d > 4096, "expected >4096 linear visits, got {st_d}");
+        // Multi-exit early returns of `y` share one linear lattice pass (never O(N^2)).
+        let (rk_e, me_c, me_rc) =
+            build_ret_kind_stats(&build_multi_exit_graph(200), &no_g, &no_c, &no_f, 1).unwrap();
+        let (rk_f, me_d, me_rd) =
+            build_ret_kind_stats(&build_multi_exit_graph(2500), &no_g, &no_c, &no_f, 1).unwrap();
+        assert_eq!(rk_e, RetKind::Scalar(RetSrc::Arg(1)));
+        assert_eq!(rk_f, rk_e);
+        assert_eq!((me_rc, me_rd), (0, 0));
+        assert!(
+            me_d <= me_c * 14,
+            "quadratic multi-exit steps: 200->{me_c} 2500->{me_d}"
+        );
+        // Repeated tuple blowup (8 distinct slots wrapping one 200-branch merge) fails closed.
+        let mut tg = build_chain_graph(200, false);
+        let tail = tg
+            .blocks
+            .iter()
+            .find_map(|(id, b)| matches!(b.term, Terminator::Return(_)).then_some(id))
+            .unwrap();
+        let Terminator::Return(y_end) = tg.blocks[tail].term else {
+            unreachable!()
+        };
+        let slots: Box<[ValueId]> = (0..8)
+            .map(|_| tg.unary(tail, UnaryOp::Abs, y_end))
+            .collect();
+        tg.set_term(tail, Terminator::ReturnTuple(slots));
+        let err = build_ret_kind_stats(&tg, &no_g, &no_c, &no_f, 8);
+        assert!(
+            matches!(err, Err(LiftErr::UnsupportedArgTypes(ref m)) if m.contains("budget")),
+            "expected budget refusal, got {err:?}"
+        );
     }
 }

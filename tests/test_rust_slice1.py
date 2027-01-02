@@ -8,6 +8,7 @@ import math
 import pathlib
 import struct
 import sys
+import textwrap
 import threading
 import types
 import unittest
@@ -101,9 +102,24 @@ class TestRustSlice1B(unittest.TestCase):
         def octet(a, b, c):
             return a, b, c, a, b, c, a, b
 
+        def octet_box(a, b, c):
+            return a + 1, b + 1.0, not c, a + 2, b + 2.0, not c, a + 3, b + 3.0
+
         for _ in range(16):
             self.assertEqual(octet(1, 2.5, True), (1, 2.5, True, 1, 2.5, True, 1, 2.5))
+            got_box = octet_box(1, 2.5, True)
+            self.assertEqual(got_box, (2, 3.5, False, 3, 4.5, False, 4, 5.5))
+            self.assertIs(type(got_box[7]), float)
         assert_native_witness(self, v16.inspect(octet))
+        dh_pre = _v16.stats()["direct_hot_hits"]
+        for _ in range(8):
+            got_box = octet_box(1, 2.5, True)
+            self.assertIs(type(got_box[7]), float)
+            self.assertEqual(got_box[7], 5.5)
+        dh_post = _v16.stats()["direct_hot_hits"]
+        assert_native_witness(self, v16.inspect(octet_box))
+        if not sys._is_gil_enabled():
+            self.assertGreaterEqual(dh_post - dh_pre, 8)
 
     def test_abi_layout_contract(self) -> None:
         layout = _v16.abi_layout()
@@ -1217,6 +1233,571 @@ class TestResumeFrame(unittest.TestCase):
         t.start()
         t.join()
         self.assertEqual(out, [50])
+
+
+class TestReturnIdentityAndCredit(unittest.TestCase):
+    def setUp(self) -> None:
+        _v16.enable(warmup=1)
+
+    def tearDown(self) -> None:
+        _v16.disable()
+
+    def test_ret_identity_and_nan_lookup(self) -> None:
+        def id_fn(x):
+            return x
+
+        def dup_arg(x):
+            return x, x
+
+        def swap_id(a, b):
+            x, y = a, b
+            x, y = y, x
+            return x, y
+
+        nan = float("nan")
+        neg0 = -0.0
+        big = int("100001")
+        mid = int("1001")
+        table = {nan: 1}
+        for sample in (nan, neg0, big, mid, True):
+            got = id_fn(sample)
+            self.assertIs(got, sample, f"id_fn({sample!r}) lost object identity")
+            pair = dup_arg(sample)
+            self.assertIs(pair[0], sample, f"dup_arg[0]({sample!r}) lost identity")
+            self.assertIs(pair[1], sample, f"dup_arg[1]({sample!r}) lost identity")
+        self.assertEqual(table[id_fn(nan)], 1)
+        self.assertEqual(table[dup_arg(nan)[0]], 1)
+        self.assertEqual(_fhex(id_fn(neg0)), _fhex(-0.0))
+        sw = swap_id(nan, big)
+        self.assertIs(sw[0], big)
+        self.assertIs(sw[1], nan)
+        self.assertEqual(table[sw[1]], 1)
+        for name, fn, n in (("id_fn", id_fn, 7), ("dup_arg", dup_arg, 6), ("swap_id", swap_id, 1)):
+            assert_native_witness(self, _v16.inspect(fn), min_calls=n, label=name)
+
+    def test_ret_share_vs_fresh_eval(self) -> None:
+        def shared_f(x: float) -> tuple[float, float]:
+            y = x + 1.0
+            return y, y
+
+        def fresh_f(x: float) -> tuple[float, float]:
+            return x + 1.0, x + 1.0
+
+        def shared_i(x: int) -> tuple[int, int]:
+            y = x + 1
+            return y, y
+
+        def fresh_i(x: int) -> tuple[int, int]:
+            return x + 1, x + 1
+
+        def add_zero(x: int) -> int:
+            return x + 0
+
+        def mul_one(x: int) -> int:
+            return x * 1
+
+        def const_pair() -> tuple[int, int]:
+            p = 100001
+            q = 100001
+            return p, q
+
+        def zero_signs() -> tuple[float, float]:
+            a = -0.0
+            b = 0.0
+            return a, b
+
+        sf = shared_f(1.5)
+        ff = fresh_f(1.5)
+        big_in = int("100000")
+        big = int("100001")
+        si = shared_i(big_in)
+        fi = fresh_i(big_in)
+        self.assertIs(sf[0], sf[1], "shared_f must share one object")
+        self.assertIsNot(ff[0], ff[1], "fresh_f must not GVN-merge distinct evals")
+        self.assertIs(si[0], si[1], "shared_i must share one object")
+        self.assertIsNot(fi[0], fi[1], "fresh_i must not GVN-merge distinct evals")
+        self.assertIsNot(add_zero(big), big, "add_zero must return fresh int")
+        self.assertIs(type(add_zero(True)), int)
+        self.assertIsNot(mul_one(big), big, "mul_one must return fresh int")
+        cp = const_pair()
+        self.assertIs(cp[0], cp[1], "const_pair must share co_consts int")
+        zs = zero_signs()
+        self.assertIsNot(zs[0], zs[1])
+        self.assertNotEqual(_fhex(zs[0]), _fhex(zs[1]))
+        for fn in (shared_f, fresh_f, shared_i, fresh_i, add_zero, mul_one, const_pair, zero_signs):
+            assert_native_witness(self, _v16.inspect(fn), min_calls=1, label=fn.__name__)
+
+    def test_ret_phi_identity_and_credit(self) -> None:
+        def pick_phi_f(x: float, c: bool) -> float:
+            return x if c else 0.0
+
+        def pick_phi_i(x: int, c: bool) -> int:
+            return x if c else 0
+
+        def loop_phi_i(x: int, lim: int) -> int:
+            while x < lim:
+                x += 2
+            return x
+
+        def const_phi_tup(c: bool) -> tuple[float, float]:
+            x = 1.5
+            y = x if c else 2.5
+            return x, y
+
+        def branch_recipe(x: float, c: bool) -> tuple[float, float]:
+            a = x + 1.0
+            return (a, a) if c else (x + 1.0, x + 1.0)
+
+        nan = float("nan")
+        big = int("100001")
+        self.assertIs(pick_phi_f(nan, True), nan)
+        self.assertEqual({nan: 1}[pick_phi_f(nan, True)], 1)
+        self.assertIs(pick_phi_i(big, True), big)
+        ct = const_phi_tup(True)
+        self.assertIs(ct[0], ct[1])
+        br_t = branch_recipe(1.5, True)
+        br_f = branch_recipe(1.5, False)
+        self.assertIs(br_t[0], br_t[1])
+        self.assertIsNot(br_f[0], br_f[1])
+        # Small int succeeds natively; uncached int falls back without native credit.
+        self.assertEqual(loop_phi_i(1, 5), 5)
+        pre = _v16.inspect(loop_phi_i)
+        assert_native_witness(self, pre, min_calls=1, label="loop_phi_i_small")
+        got_big = loop_phi_i(big, 10)
+        post = _v16.inspect(loop_phi_i)
+        self.assertIs(got_big, big)
+        self.assertEqual(
+            post["native_ok_returns"],
+            pre["native_ok_returns"],
+            f"CheckSmallI64 fallback must not credit native_ok_returns: pre={pre} post={post}",
+        )
+        self.assertEqual(
+            post["deopt_exits"],
+            pre["deopt_exits"] + 1,
+            f"CheckSmallI64 fallback must record deopt_exit: pre={pre} post={post}",
+        )
+
+    def test_ret_global_abs_and_tup(self) -> None:
+        ns: dict[str, object] = {
+            "G_BIG": int("100001"),
+            "G_FLT": 1.5,
+        }
+        exec(
+            textwrap.dedent("""
+                def ret_g_big():
+                    return G_BIG
+
+                def ret_g_flt():
+                    return G_FLT
+
+                def use_g_big(x: int) -> int:
+                    return x + G_BIG
+
+                def abs_i(x: int) -> int:
+                    return abs(x)
+
+                def abs_g():
+                    return abs(G_BIG)
+
+                def abs_after_add(x: int) -> tuple[int, int]:
+                    y = x + 1
+                    return y, abs(y)
+
+                def abs_dup_eval(x: int) -> tuple[int, int]:
+                    y = x + 1
+                    return abs(y), abs(y)
+
+                def phi_val_pair(x: int, c: bool) -> tuple[int, int]:
+                    a = x + 1
+                    b = a if c else x + 2
+                    return a, b
+
+                def tup_ambig_const(c: bool) -> tuple[int, int]:
+                    a = 100001 if c else 100002
+                    b = 100001 if c else 100003
+                    return a, b
+            """),
+            ns,
+        )
+        big = ns["G_BIG"]
+        flt = ns["G_FLT"]
+        ret_g_big = ns["ret_g_big"]
+        ret_g_flt = ns["ret_g_flt"]
+        use_g_big = ns["use_g_big"]
+        abs_i = ns["abs_i"]
+        abs_g = ns["abs_g"]
+        abs_after_add = ns["abs_after_add"]
+        abs_dup_eval = ns["abs_dup_eval"]
+        phi_val_pair = ns["phi_val_pair"]
+        tup_ambig_const = ns["tup_ambig_const"]
+        for fn, want in ((ret_g_big, big), (ret_g_flt, flt), (abs_g, big)):
+            got = fn()  # type: ignore[operator]
+            self.assertIs(got, want, f"{fn.__name__}() lost global identity")
+            nat = _v16.inspect(fn)["native_ok_returns"]
+            self.assertEqual(nat, 0, f"{fn.__name__}() native_ok_returns={nat} want=0")
+        self.assertEqual(use_g_big(2), 100003)  # type: ignore[operator]
+        assert_native_witness(self, _v16.inspect(use_g_big), min_calls=1, label="use_g_big")
+        self.assertEqual(abs_i(-100001), 100001)  # type: ignore[operator]
+        pre = _v16.inspect(abs_i)
+        assert_native_witness(self, pre, min_calls=1, label="abs_i_neg")
+        self.assertIs(abs_i(big), big)  # type: ignore[operator]
+        post = _v16.inspect(abs_i)
+        self.assertEqual(post["native_ok_returns"], pre["native_ok_returns"])
+        self.assertEqual(post["deopt_exits"], pre["deopt_exits"] + 1)
+        self.assertIs(type(abs_i(True)), int)  # type: ignore[operator]
+        def multi_abs(x: int, flag: bool) -> int:
+            if flag:
+                return abs(x)
+            return abs(abs(x))
+
+        self.assertEqual(multi_abs(-100001, True), 100001)
+        self.assertEqual(multi_abs(-100001, False), 100001)
+        ma_pre = _v16.inspect(multi_abs)
+        assert_native_witness(self, ma_pre, min_calls=2, label="multi_abs_neg")
+        self.assertIs(multi_abs(big, True), big)
+        self.assertIs(multi_abs(big, False), big)
+        ma_post = _v16.inspect(multi_abs)
+        self.assertEqual(ma_post["native_ok_returns"], ma_pre["native_ok_returns"], ma_post)
+        self.assertEqual(ma_post["deopt_exits"], ma_pre["deopt_exits"] + 2, ma_post)
+        for fn, args in (
+            (abs_after_add, (100000,)),
+            (abs_dup_eval, (100000,)),
+            (phi_val_pair, (100000, True)),
+            (tup_ambig_const, (True,)),
+        ):
+            pair = fn(*args)  # type: ignore[operator]
+            self.assertIs(pair[0], pair[1], f"{fn.__name__}{args!r} must preserve tuple identity")
+            nat = _v16.inspect(fn)["native_ok_returns"]
+            self.assertEqual(nat, 0, f"{fn.__name__}{args!r} native_ok_returns={nat} want=0")
+
+    def test_ret_fresh_float_and_range(self) -> None:
+        def two_nan() -> tuple[float, float]:
+            return float("nan"), float("nan")
+
+        def two_hex_nan() -> tuple[float, float]:
+            return float.fromhex("nan"), float.fromhex("nan")
+
+        def conv_and_lit() -> tuple[float, float]:
+            return float("1.5"), 1.5
+
+        def shared_nan() -> tuple[float, float]:
+            y = float("nan")
+            return y, y
+
+        def range_first_phi(x: int) -> int:
+            i = x
+            for i in range(x, x + 1):
+                break
+            return i
+
+        def range_first_only(x: int) -> int:
+            for i in range(x, x + 1):
+                break
+            return i
+
+        def range_empty(x: int) -> int:
+            i = x
+            for i in range(x, x):
+                break
+            return i
+
+        def range_later(x: int) -> int:
+            i = x
+            for i in range(x, x + 3):
+                pass
+            return i
+
+        a, b = two_nan()
+        self.assertIsNot(a, b)
+        self.assertNotIn(b, {a: 1})
+        ha, hb = two_hex_nan()
+        self.assertIsNot(ha, hb)
+        self.assertNotIn(hb, {ha: 1})
+        ca, cb = conv_and_lit()
+        self.assertIsNot(ca, cb)
+        sa, sb = shared_nan()
+        self.assertIs(sa, sb)
+        self.assertIn(sb, {sa: 1})
+        for fn in (two_nan, two_hex_nan, conv_and_lit, shared_nan):
+            assert_native_witness(self, _v16.inspect(fn), min_calls=1, label=fn.__name__)
+        big = int("100001")
+        for sample in (5, big):
+            want_is = sample == 5
+            for fn in (range_first_only, range_first_phi):
+                got = fn(sample)
+                self.assertIs(
+                    got is sample,
+                    want_is,
+                    f"{fn.__name__}({sample!r}) returned {got!r} (id={id(got)}), "
+                    f"sample_id={id(sample)}, want_is={want_is}",
+                )
+            self.assertIs(range_empty(sample), sample)
+            self.assertEqual(range_later(sample), sample + 2)
+        self.assertEqual(range_first_phi(5), 5)
+        self.assertEqual(range_first_only(big), big)
+        self.assertEqual(_v16.inspect(range_first_only)["native_ok_returns"], 0)
+        self.assertEqual(_v16.inspect(range_empty)["native_ok_returns"], 0)
+
+    def test_ret_global_recover_and_swap(self) -> None:
+        ns: dict[str, object] = {"FLAG": True}
+        exec(
+            textwrap.dedent("""
+                def flag_fn():
+                    return FLAG
+
+                def swap_loop(a: int, b: int, n: int) -> int:
+                    for _ in range(n):
+                        a, b = b, a
+                    return a
+            """),
+            ns,
+        )
+        flag_fn = ns["flag_fn"]
+        swap_loop = ns["swap_loop"]
+        self.assertIs(flag_fn(), True)  # type: ignore[operator]
+        assert_native_witness(self, _v16.inspect(flag_fn), min_calls=1, label="flag_true")
+        big = int("100001")
+        ns["FLAG"] = big
+        pre = _v16.inspect(flag_fn)
+        for _ in range(2):
+            self.assertIs(flag_fn(), big)  # type: ignore[operator]
+        mid = _v16.inspect(flag_fn)
+        self.assertEqual(mid["native_ok_returns"], pre["native_ok_returns"], mid)
+        ns["FLAG"] = True
+        self.assertIs(flag_fn(), True)  # type: ignore[operator]
+        self.assertIs(flag_fn(), True)  # type: ignore[operator]
+        post = _v16.inspect(flag_fn)
+        self.assertGreater(post["native_ok_returns"], mid["native_ok_returns"], post)
+        x = int("100001")
+        y = int("100001")
+        self.assertIsNot(x, y)
+        for _ in range(3):
+            self.assertIs(swap_loop(x, y, 2), x)  # type: ignore[operator]
+            self.assertIs(swap_loop(x, y, 3), y)  # type: ignore[operator]
+        sw_info = _v16.inspect(swap_loop)
+        self.assertEqual(sw_info["native_ok_returns"], 0, sw_info)
+        self.assertEqual(sw_info["deopt_exits"], 0, sw_info)
+
+    def test_ret_branch_budget_and_phi(self) -> None:
+        lines = ["def many_add(x: int) -> int:", "    y = -1"]
+        for k in range(128):
+            lines.append(f"    if x == {k}:")
+            lines.append(f"        y = {k}")
+        lines.append("    return y + 1")
+        ns: dict[str, object] = {}
+        exec("\n".join(lines), ns)
+        many_add = ns["many_add"]
+        self.assertEqual(many_add(50), 51)  # type: ignore[operator]
+        assert_native_witness(self, _v16.inspect(many_add), min_calls=1, label="many_add")
+        # LV-BJ: distinct same-bit NaN objects in `co_consts` must not share identity.
+        def const_nan_tpl() -> tuple[float, float]:
+            a = 1.25
+            b = 2.5
+            return a, b
+
+        n1 = float("nan")
+        n2 = float("nan")
+        base_consts = const_nan_tpl.__code__.co_consts
+        distinct_fn = types.FunctionType(
+            const_nan_tpl.__code__.replace(
+                co_consts=tuple(n1 if c == 1.25 else (n2 if c == 2.5 else c) for c in base_consts)
+            ),
+            const_nan_tpl.__globals__,
+        )
+        da, db = distinct_fn()
+        self.assertIsNot(da, db)
+        self.assertNotIn(db, {da: 1})
+        assert_native_witness(self, _v16.inspect(distinct_fn), min_calls=1, label="distinct_nan_const")
+        shared_fn = types.FunctionType(
+            const_nan_tpl.__code__.replace(
+                co_consts=tuple(n1 if c in (1.25, 2.5) else c for c in base_consts)
+            ),
+            const_nan_tpl.__globals__,
+        )
+        # Bytecode references two distinct `co_consts` slots holding the same `n1` object.
+        sa, sb = shared_fn()
+        self.assertIs(sa, sb)
+        self.assertIn(sb, {sa: 1})
+        assert_native_witness(self, _v16.inspect(shared_fn), min_calls=1, label="shared_nan_const")
+        # LV-BR: CheckSmallI64 arg-index boundaries 15, 16, 31 inside DirectHot256 (nargs <= 32).
+        for p_idx in (15, 16, 31):
+            if p_idx == 31:
+                params = ", ".join(f"a{i}" for i in range(32))
+                src = (
+                    f"def phi_p({params}):\n"
+                    "    x = a31\n"
+                    "    while x < 100005:\n"
+                    "        x += 2\n"
+                    "    return x\n"
+                )
+                other_args = [10 + i for i in range(32)]
+                run_args = list(other_args)
+                run_args[31] = 100001
+                zero_big = int("100010")
+                zero_args = list(other_args)
+                zero_args[31] = zero_big
+            else:
+                params = ", ".join(f"a{i}" for i in range(p_idx + 1)) + ", lim"
+                src = (
+                    f"def phi_p({params}):\n"
+                    f"    x = a{p_idx}\n"
+                    "    while x < lim:\n"
+                    "        x += 2\n"
+                    "    return x\n"
+                )
+                other_args = [10 + i for i in range(p_idx + 1)]
+                run_args = [*other_args, 100005]
+                run_args[p_idx] = 100001
+                zero_big = int("100001")
+                zero_args = [*other_args, 10]
+                zero_args[p_idx] = zero_big
+            p_ns: dict[str, object] = {}
+            exec(src, p_ns)
+            phi_p = p_ns["phi_p"]
+            # Call twice so the second call hits DirectHot256 on both GIL and 3.15t.
+            for call_no in (1, 2):
+                got_run = phi_p(*run_args)  # type: ignore[operator]
+                self.assertEqual(
+                    got_run,
+                    100005,
+                    f"p={p_idx} call={call_no} args={run_args!r}: got={got_run!r} want=100005",
+                )
+            pre = _v16.inspect(phi_p)
+            assert_native_witness(self, pre, min_calls=2, label=f"phi_p{p_idx}_run")
+            got_zero = phi_p(*zero_args)  # type: ignore[operator]
+            self.assertIs(got_zero, zero_big, f"p={p_idx}: {got_zero!r} is not {zero_big!r}")
+            post = _v16.inspect(phi_p)
+            self.assertEqual(post["native_ok_returns"], pre["native_ok_returns"], f"p={p_idx}: {pre}->{post}")
+            self.assertEqual(post["deopt_exits"], pre["deopt_exits"] + 1, f"p={p_idx}: {pre}->{post}")
+
+    def test_ret_box_oom_no_credit(self) -> None:
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+
+        cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        self.assertIsNotNone(cc, "C compiler required for OOM allocator probe")
+        assert cc is not None
+        c_src = textwrap.dedent("""
+            #include <stdatomic.h>
+            #include <stddef.h>
+            typedef struct {
+                void *ctx;
+                void *(*malloc)(void *, size_t);
+                void *(*calloc)(void *, size_t, size_t);
+                void *(*realloc)(void *, void *, size_t);
+                void (*free)(void *, void *);
+            } PyMemAllocatorEx;
+            extern void PyMem_GetAllocator(int domain, PyMemAllocatorEx *allocator);
+            extern void PyMem_SetAllocator(int domain, PyMemAllocatorEx *allocator);
+            extern void *PyObject_CallOneArg(void *callable, void *arg);
+            extern void *PyLong_FromLongLong(long long v);
+            extern void *PyTuple_New(long n);
+            extern void PyErr_Clear(void);
+            extern int PyErr_ExceptionMatches(void *exc);
+            extern void *PyExc_MemoryError;
+            extern void Py_DecRef(void *op);
+            static PyMemAllocatorEx g_orig;
+            static _Atomic int g_on = 0, g_left = 0, g_fired = 0;
+            static void *oom_malloc(void *ctx, size_t size) {
+                if (atomic_load(&g_on) && atomic_load(&g_left) > 0 &&
+                    atomic_fetch_sub(&g_left, 1) == 1) {
+                    atomic_store(&g_fired, 1);
+                    return NULL;
+                }
+                return g_orig.malloc(ctx, size);
+            }
+            int probe_oom(void *fn, void *arg, int k) {
+                void *keep[96];
+                for (int i = 0; i < 32; i++) keep[i] = PyLong_FromLongLong((1LL << 40) + i);
+                for (int i = 32; i < 64; i++) keep[i] = PyTuple_New(2);
+                for (int i = 64; i < 96; i++) keep[i] = PyTuple_New(3);
+                PyMem_GetAllocator(2, &g_orig);
+                PyMemAllocatorEx hook = g_orig;
+                hook.malloc = oom_malloc;
+                PyMem_SetAllocator(2, &hook);
+                atomic_store(&g_fired, 0);
+                atomic_store(&g_left, k);
+                atomic_store(&g_on, 1);
+                void *r = PyObject_CallOneArg(fn, arg);
+                atomic_store(&g_on, 0);
+                atomic_store(&g_left, 0);
+                int fired = atomic_load(&g_fired);
+                int is_mem = (r == NULL && PyErr_ExceptionMatches(PyExc_MemoryError));
+                if (r != NULL) Py_DecRef(r);
+                else PyErr_Clear();
+                PyMem_SetAllocator(2, &g_orig);
+                for (int i = 0; i < 96; i++) {
+                    if (keep[i] != NULL) Py_DecRef(keep[i]);
+                }
+                return (is_mem && fired) ? 1 : (r != NULL ? 0 : -1);
+            }
+        """)
+        base_tmp = os.environ.get("TMPDIR") or None
+        with tempfile.TemporaryDirectory(dir=base_tmp) as td:
+            c_path = pathlib.Path(td) / "oom_probe.c"
+            so_path = pathlib.Path(td) / "oom_probe.so"
+            c_path.write_text(c_src)
+            link = ["-bundle", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared"]
+            subprocess.check_call([cc, "-fPIC", *link, "-O2", str(c_path), "-o", str(so_path)])
+            probe = textwrap.dedent("""
+                import ctypes, sys
+                from v16 import _v16
+                lib = ctypes.PyDLL(sys.argv[1])
+                lib.probe_oom.argtypes = [ctypes.py_object, ctypes.py_object, ctypes.c_int]
+                lib.probe_oom.restype = ctypes.c_int
+                def slow_tup(x):
+                    return x, x + (1 << 40)
+                def hot_i(x):
+                    return x + (1 << 40)
+                def hot_tup(x):
+                    return x + (1 << 40), x + (1 << 41), x + (1 << 42)
+                _v16.enable(warmup=1)
+                big_arg = int("100001")
+                try:
+                    for fn in (slow_tup, hot_i, hot_tup):
+                        for _ in range(3):
+                            fn(big_arg)
+                    is_ft = not sys._is_gil_enabled()
+                    for name, fn, ks in (
+                        ("slow_tup", slow_tup, (1, 2)),
+                        ("hot_i", hot_i, (1,)),
+                        ("hot_tup", hot_tup, (1, 2, 3)),
+                    ):
+                        for k in ks:
+                            pre = _v16.inspect(fn)
+                            dh_pre = _v16.stats()["direct_hot_hits"]
+                            rc_pre = sys.getrefcount(big_arg)
+                            rc = lib.probe_oom(fn, big_arg, k)
+                            post = _v16.inspect(fn)
+                            dh_post = _v16.stats()["direct_hot_hits"]
+                            if rc != 1:
+                                raise AssertionError(f"{name} k={k}: expected MemoryError, rc={rc}")
+                            if post["native_ok_returns"] != pre["native_ok_returns"]:
+                                raise AssertionError(f"{name} k={k}: credited OOM {pre} -> {post}")
+                            if is_ft and dh_post != dh_pre:
+                                raise AssertionError(f"{name} k={k}: credited direct_hot_hits {dh_pre} -> {dh_post}")
+                            if sys.getrefcount(big_arg) != rc_pre:
+                                raise AssertionError(f"{name} k={k}: arg rc {rc_pre} -> {sys.getrefcount(big_arg)}")
+                        pre_ok = _v16.inspect(fn)
+                        fn(big_arg)
+                        post_ok = _v16.inspect(fn)
+                        if post_ok["native_ok_returns"] != pre_ok["native_ok_returns"] + 1:
+                            raise AssertionError(f"{name}: post-OOM ok delta {pre_ok} -> {post_ok}")
+                finally:
+                    _v16.disable()
+            """)
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            proc = subprocess.run(
+                [sys.executable, "-c", probe, str(so_path)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
 
 
 if __name__ == "__main__":

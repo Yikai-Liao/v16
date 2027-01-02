@@ -29,8 +29,8 @@ use v16_ir::{
 use crate::ffi_guard;
 use crate::island::{self, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked};
 use crate::lifter::{
-    CanonicalBuiltins, LiftErr, LiftedFn, RetKind, WatchFn, WatchedEpoch, is_scalar_candidate,
-    lift_function,
+    CanonicalBuiltins, LiftErr, LiftedFn, RetKind, RetSrc, WatchFn, WatchedEpoch,
+    is_scalar_candidate, lift_function,
 };
 
 const PY_VECTORCALL_ARGUMENTS_OFFSET: usize = 1usize << (usize::BITS - 1);
@@ -354,13 +354,53 @@ const _: () = {
     assert!(std::mem::offset_of!(HotSlotView, has_safepoint) == 60);
 };
 
+/// # Safety
+/// Caller must be attached to Python outside any `V16Mutex`.
+unsafe fn box_scalar(bits: u64, ty: ValType) -> *mut PyObj {
+    // SAFETY: Caller is attached outside any `V16Mutex`.
+    unsafe {
+        match ty {
+            ValType::I64 => ffi::PyLong_FromLongLong(bits as i64),
+            ValType::F64 => ffi::PyFloat_FromDouble(f64::from_bits(bits)),
+            ValType::Bool => ffi::PyBool_FromLong(std::ffi::c_long::from(bits != 0)),
+        }
+    }
+}
+
+/// # Safety
+/// Caller must be attached outside locks, with `out.len() >= usize::from(ret_arity)`
+/// and `ret_arity >= 1`.
+unsafe fn box_hot_result(out: &[u64], ret_tags: u16, ret_arity: u8) -> *mut PyObj {
+    let tag_ty = |k: usize| match (ret_tags >> (2 * k)) & 3 {
+        0 | 1 => ValType::I64,
+        2 => ValType::F64,
+        _ => ValType::Bool,
+    };
+    // SAFETY: Caller is attached outside locks with `out.len() >= ret_arity`.
+    unsafe {
+        if ret_arity == 1 {
+            return box_scalar(out[0], tag_ty(0));
+        }
+        let tup = ffi::PyTuple_New(ffi::Py_ssize_t::from(ret_arity));
+        if tup.is_null() {
+            return ptr::null_mut();
+        }
+        for (k, &bits) in out.iter().enumerate().take(usize::from(ret_arity)) {
+            let item = box_scalar(bits, tag_ty(k));
+            if item.is_null() || ffi::PyTuple_SetItem(tup, k as ffi::Py_ssize_t, item) != 0 {
+                ffi::Py_DECREF(tup);
+                return ptr::null_mut();
+            }
+        }
+        tup
+    }
+}
+
 extern "C" fn hot_exec_315t(
     slot_ptr: *const std::ffi::c_void,
     raw: *const u64,
     rt: *const std::ffi::c_void,
-    out: *mut u64,
-    ret_tags: *mut u16,
-    ret_arity: *mut u8,
+    out_res: *mut *mut PyObj,
 ) -> i32 {
     ffi_guard!(island::HOT_MISS, {
         // Enter seize SMR before rechecking global_epoch or dereferencing any PublishedSpec field.
@@ -377,14 +417,23 @@ extern "C" fn hot_exec_315t(
                 return island::HOT_MISS;
             }
             let entry: island::JitEntryFn = std::mem::transmute(slot.entry);
-            let st = entry(raw, rt, out);
+            let mut out = [0u64; 8];
+            let st = entry(raw, rt, out.as_mut_ptr());
             if st == 0 {
-                (*slot.counters).inc(C_NATIVE);
-                engine()
-                    .stat_direct_hot_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                *ret_tags = slot.ret_tags;
-                *ret_arity = slot.ret_arity;
+                if slot.ret_arity == 1
+                    && (slot.ret_tags & 3) == 0
+                    && out[0] == *raw.add(usize::from((slot.ret_tags >> 2) & 31))
+                {
+                    return STATUS_DEOPT;
+                }
+                let res = box_hot_result(&out, slot.ret_tags, slot.ret_arity);
+                if !res.is_null() {
+                    (*slot.counters).inc(C_NATIVE);
+                    engine()
+                        .stat_direct_hot_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                *out_res = res;
             }
             st
         }
@@ -978,36 +1027,103 @@ fn watch_dict_key(
     Ok((ep, snap))
 }
 
+enum BoxErr {
+    PyErr,
+    Fallback,
+}
+
+/// # Safety
+/// Caller must be attached outside locks; `cf.args[..nargs]` and `prev_objs` must stay
+/// live, and any `RetSrc::Share(prev)` must satisfy `usize::from(prev) < prev_objs.len()`.
+unsafe fn box_src(
+    src: RetSrc,
+    bits: u64,
+    raw_args: &[u64],
+    cf: CallFrame,
+    nargs: usize,
+    prev_objs: &[*mut PyObj],
+) -> Result<*mut PyObj, BoxErr> {
+    // SAFETY: Caller is attached outside locks; `cf.args[..nargs]` and `prev_objs` stay live.
+    unsafe {
+        match src {
+            RetSrc::Arg(idx) => {
+                let i = usize::from(idx);
+                if i < nargs {
+                    Ok(ffi::Py_NewRef(*cf.args.add(i)))
+                } else {
+                    Err(BoxErr::Fallback)
+                }
+            }
+            RetSrc::Box(ty) => {
+                let p = box_scalar(bits, ty);
+                if p.is_null() {
+                    Err(BoxErr::PyErr)
+                } else {
+                    Ok(p)
+                }
+            }
+            RetSrc::CheckSmallI64(p) => {
+                if usize::from(p) < raw_args.len() && bits != raw_args[usize::from(p)] {
+                    let obj = ffi::PyLong_FromLongLong(bits as i64);
+                    if obj.is_null() {
+                        Err(BoxErr::PyErr)
+                    } else {
+                        Ok(obj)
+                    }
+                } else {
+                    Err(BoxErr::Fallback)
+                }
+            }
+            RetSrc::Share(prev) => {
+                let p = prev_objs[usize::from(prev)];
+                Ok(ffi::Py_NewRef(p))
+            }
+        }
+    }
+}
+
 #[inline]
-fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
+fn box_result(
+    out_bits: &[u64],
+    raw_args: &[u64],
+    ret_kind: &RetKind,
+    cf: CallFrame,
+    nargs: usize,
+) -> Result<*mut PyObj, BoxErr> {
     assert_unlocked();
     // SAFETY: Invoked outside locks with active Python thread state; `PyTuple_SetItem` steals refs.
     unsafe {
-        let mk = |bits: u64, ty: ValType| match ty {
-            ValType::I64 => ffi::PyLong_FromLongLong(bits as i64),
-            ValType::F64 => ffi::PyFloat_FromDouble(f64::from_bits(bits)),
-            ValType::Bool => ffi::PyBool_FromLong(std::ffi::c_long::from(bits != 0)),
-        };
         match ret_kind {
-            RetKind::Scalar(t) => mk(out_bits[0], *t),
-            RetKind::Tuple(tys) => {
-                let tup = ffi::PyTuple_New(tys.len() as ffi::Py_ssize_t);
+            RetKind::Scalar(src) => box_src(*src, out_bits[0], raw_args, cf, nargs, &[]),
+            RetKind::Tuple(srcs) => {
+                let tup = ffi::PyTuple_New(srcs.len() as ffi::Py_ssize_t);
                 if tup.is_null() {
-                    return ptr::null_mut();
+                    return Err(BoxErr::PyErr);
                 }
-                for (i, (&bits, &ty)) in out_bits.iter().zip(tys.iter()).enumerate() {
-                    let item = mk(bits, ty);
-                    if item.is_null() {
-                        ffi::Py_DECREF(tup);
-                        return ptr::null_mut();
-                    }
+                let mut stack_ptrs = [ptr::null_mut(); 8];
+                let mut heap_ptrs;
+                let ptrs: &mut [*mut PyObj] = if srcs.len() <= 8 {
+                    &mut stack_ptrs[..srcs.len()]
+                } else {
+                    heap_ptrs = vec![ptr::null_mut(); srcs.len()];
+                    &mut heap_ptrs
+                };
+                for (i, (&bits, &src)) in out_bits.iter().zip(srcs.iter()).enumerate() {
+                    let item = match box_src(src, bits, raw_args, cf, nargs, &ptrs[..i]) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            ffi::Py_DECREF(tup);
+                            return Err(e);
+                        }
+                    };
+                    ptrs[i] = item;
                     // `PyTuple_SetItem` steals `item` even on error; decref only `tup`.
                     if ffi::PyTuple_SetItem(tup, i as ffi::Py_ssize_t, item) != 0 {
                         ffi::Py_DECREF(tup);
-                        return ptr::null_mut();
+                        return Err(BoxErr::PyErr);
                     }
                 }
-                tup
+                Ok(tup)
             }
         }
     }
@@ -1550,9 +1666,11 @@ fn dispatch_slow(
         .get()
         .and_then(|c| c.math_mod.as_ref())
         .is_none_or(|m| island::is_exact_module(m.bind(py)));
+    let mut in_verify = false;
     let (found, compile_args, orig_vc, restore) = {
         let mut reg = eng.registry.lock();
         if let Some(rec) = reg.get_mut(&key) {
+            in_verify = rec.verify_depth > 0;
             let orig = if explicit {
                 non_hook_vc(rec.orig_vc)
             } else {
@@ -1669,24 +1787,18 @@ fn dispatch_slow(
 
     let guard = comp.unit.guard();
     let entry_addr = guard.rx_ptr() as usize;
-    let ret_types = match &comp.ret_kind {
-        RetKind::Scalar(ty) => std::slice::from_ref(ty),
-        RetKind::Tuple(tys) => tys,
-    };
-    if let Some(pub_h) = comp.published.get()
+    if enabled
+        && !paused
+        && !in_verify
+        && let Some(pub_h) = comp.published.get()
         && !pub_h.is_retired()
         && !explicit
         && !comp.uses_math_attr
         && nargs <= 32
-        && ret_types.len() <= 8
         && no_forced_deopt
+        && let Some((ret_tags, ret_arity)) = comp.ret_kind.hot_ret_tags(nargs, val_type_tag)
     {
         let (fn_ep_ptr, pub_epoch, pub_entry, pub_cnt) = pub_h.hot_fields();
-        let ret_tags = ret_types.iter().enumerate().fold(0u16, |bits, (i, ty)| {
-            let tag = u16::from(val_type_tag(*ty));
-            bits | (tag << (2 * i))
-        });
-        let ret_arity = ret_types.len() as u8;
         island::hot_put(
             key,
             (comp.sig.inline_tags, nargs as u8),
@@ -1743,10 +1855,21 @@ fn dispatch_slow(
     };
     let math_ok = is_gil() || math_guard_mod.is_none_or(|m| island::is_exact_module(m.bind(py)));
     if status == STATUS_OK && math_ok {
-        counters.inc(C_NATIVE);
-        let res = box_result(out_slice, &comp.ret_kind);
-        drop(smr);
-        res
+        match box_result(out_slice, raw, &comp.ret_kind, cf, nargs) {
+            Ok(res) => {
+                counters.inc(C_NATIVE);
+                drop(smr);
+                res
+            }
+            Err(BoxErr::PyErr) => {
+                drop(smr);
+                ptr::null_mut()
+            }
+            Err(BoxErr::Fallback) => {
+                drop(smr);
+                finish_non_ok_exit(cf, STATUS_DEOPT, Some(&counters), orig_vc)
+            }
+        }
     } else {
         // Release `LocalGuard` before invoking arbitrary Python via `orig_vc`.
         drop(smr);
@@ -2475,7 +2598,7 @@ mod tests {
             unit,
             published: OnceLock::new(),
             sig,
-            ret_kind: RetKind::Scalar(ValType::I64),
+            ret_kind: RetKind::Scalar(RetSrc::Box(ValType::I64)),
             has_safepoint: false,
             uses_math_attr: false,
             epoch_checks,

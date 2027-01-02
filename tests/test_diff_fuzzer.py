@@ -1238,15 +1238,23 @@ class DiffFuzzerTests(unittest.TestCase):
         # identical inputs before the feedback histories can diverge.
         with patch.dict(os.environ, V16_DEOPT_EVERY_N="0", V16_MAX_COMPILES="128"):
             control = _isolated_feedback(DEFAULT_SEED, 2, ("scalar",), None)
-            os.environ["V16_DEOPT_EVERY_N"] = "7"
+            # Case 1 (`f_tfx1`) is legitimately declined by F2, leaving 6 native calls in prefix 2.
+            os.environ["V16_DEOPT_EVERY_N"] = "5"
             forced = _isolated_feedback(DEFAULT_SEED, 2, ("scalar",), None)
+            os.environ["V16_DEOPT_EVERY_N"] = "7"
             first = _isolated_feedback(DEFAULT_SEED, 32, ("scalar",), None)
         self.assertFalse(control["timed_out"], control)
         self.assertFalse(forced["timed_out"], forced)
         self.assertFalse(first["timed_out"], first)
         self.assertEqual(control["parents"], [None, 0], control)
         self.assertEqual(forced["parents"], control["parents"], forced)
-        self.assertEqual(control["jit_states"], {"compiled+native_ok_returns": 2}, control)
+        # Case 1 (`f_tfx1`) merges Param(5) and Neg(Param(0)) into an ambiguous F64 return,
+        # which F2 legitimately declines without breaking scalar object identity.
+        self.assertEqual(
+            control["jit_states"],
+            {"compiled+native_ok_returns": 1, "stock_fallbacks": 1},
+            control,
+        )
         self.assertTrue(any("deopt_exits" in k for k in forced["jit_states"]), forced)
         module, cadence, fuel, python, script, *args = shlex.split(first["repro"])
         env = dict(os.environ, **dict(pair.split("=", 1) for pair in (module, cadence, fuel)))
