@@ -29,9 +29,11 @@ LEGACY_WITNESS = frozenset({
     "tests/test_formal_soundness.py", "tests/test_wheel_compat.py",
 })
 LEGACY_UNSCHEDULED_TESTS = frozenset({
+    # Triage (497e81c): 5/8 pass; 3 fail on deleted cwheel_probe, retired_units_pending, 1-call warmup.
     "tests/test_315t_reclaim_stress.py",
-    "tests/test_formal_soundness.py",
+    # Triage (497e81c): 17/30 pass; 13 fail/error incl. live math.__class__ bug (L866), cpp/ refs, pending PR #171.
     "tests/test_v16.py",
+    # Triage (497e81c): dead C++-era file (top-level import cwheel_probe); deletion awaits [test-integrity] retirement rule.
     "tests/test_wheel_compat.py",
 })
 WITNESS_KEYS = ("native_ok_returns", "stock_fallbacks", "deopt_exits")

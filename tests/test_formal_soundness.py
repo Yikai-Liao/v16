@@ -19,6 +19,7 @@ import types
 import unittest
 
 import v16
+from _witness import assert_counter_deltas, assert_native_witness
 
 
 def _f64_bits(x: float) -> bytes:
@@ -59,15 +60,25 @@ class TestFormalSoundness(unittest.TestCase):
 
         for _ in range(4):
             self.assertEqual(norm(3.0, 4.0), 5.0)
-        self.assertTrue(v16.inspect(norm)["compiled"])
+        assert_native_witness(self, v16.inspect(norm), min_calls=1, label="math.hypot warmup")
         for x, y, bits in witnesses:
             args = (float.fromhex(x), float.fromhex(y))
             expected = struct.pack("!Q", bits)
             with self.subTest(x=x, y=y):
+                before_case = v16.inspect(norm)
                 with v16.disabled():
                     self.assertEqual(_f64_bits(norm(*args)), expected)
                 for _ in range(4):
                     self.assertEqual(_f64_bits(norm(*args)), expected)
+                assert_counter_deltas(
+                    self,
+                    before_case,
+                    v16.inspect(norm),
+                    native_ok_returns=4,
+                    stock_fallbacks=0,
+                    deopt_exits=0,
+                    label=f"math.hypot ({x}, {y})",
+                )
         self.assertTrue(v16.verify(norm, (3.0, 4.0))["ok"])
 
     def test_prim_export_mixed_compare(self):
@@ -272,21 +283,38 @@ class TestFormalSoundness(unittest.TestCase):
         # Warm up add_i64 so it executes compiled native code
         for _ in range(4):
             self.assertEqual(add_i64(1, 2), 3)
-        self.assertTrue(v16.inspect(add_i64)["compiled"])
+        assert_native_witness(self, v16.inspect(add_i64), min_calls=1, label="add_i64 warmup")
+        self.assertIs(add_i64(20, 22), 42)
 
         # V16 int boxing identity MUST match Stock CPython across the entire old [-256, 2048] range:
         # same immortal singleton where CPython interns, and distinct fresh objects where CPython does not!
         def stock_add(a: int, b: int) -> int:
             return a + b
 
-        for v in (-256, -200, -6, -5, -1, 0, 1, 42, 255, 256, 257, 500, 1024, 1025, 1500, 2048):
-            s1, s2 = stock_add(v - 1, 1), stock_add(v - 1, 1)
-            r1, r2 = add_i64(v - 1, 1), add_i64(v - 1, 1)
-            self.assertEqual(r1, v)
-            self.assertEqual(r2, v)
-            self.assertEqual(r1 is r2, s1 is s2, f"identity mismatch vs Stock CPython for int {v}")
-            if s1 is s2:
-                self.assertIs(r1, s1, f"V16 singleton for {v} differs from Stock CPython singleton")
+        vals = (-256, -200, -6, -5, -1, 0, 1, 42, 255, 256, 257, 500, 1024, 1025, 1500, 2048)
+        for v in vals:
+            with self.subTest(v=v):
+                with v16.disabled():
+                    s1, s2 = stock_add(v - 1, 1), stock_add(v - 1, 1)
+                before_v = v16.inspect(add_i64)
+                r1, r2 = add_i64(v - 1, 1), add_i64(v - 1, 1)
+                self.assertEqual(r1, v)
+                self.assertEqual(r2, v)
+                self.assertEqual(r1 is r2, s1 is s2, f"identity mismatch vs Stock CPython for int {v}")
+                if s1 is s2:
+                    self.assertIs(r1, s1, f"V16 singleton for {v} differs from Stock CPython singleton")
+                assert_counter_deltas(
+                    self,
+                    before_v,
+                    v16.inspect(add_i64),
+                    native_ok_returns=2,
+                    stock_fallbacks=0,
+                    deopt_exits=0,
+                    label=f"add_i64 ({v})",
+                )
+        stock_info = v16.inspect(stock_add)
+        self.assertIs(stock_info["compiled"], False, stock_info)
+        self.assertEqual(stock_info["native_ok_returns"], 0, stock_info)
         # Explicitly verify values outside CPython 3.15's small-int range (-200, -6, 1025, 2048) are NOT privately interned
         for v in (-200, -6, 1025, 2048):
             self.assertIsNot(add_i64(v - 1, 1), add_i64(v - 1, 1), f"int {v} must not be privately interned")

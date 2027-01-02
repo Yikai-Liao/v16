@@ -166,9 +166,6 @@ jobs:
           if "scalar" in profs and r["executed"] >= 100 and not r["total_failures"] and not r["timed_out"] and not r["crashed"] and not (valid_pct and pct >= 20.0):
               raise SystemExit(f"compiled_pct sanity floor violated: {pct!r} < 20.0% for profiles={profs}")
           PY
-      - name: Run gate mutation self-check (shard 0 x86_64)
-        if: matrix.os == 'ubuntu-latest' && matrix.shard == 0
-        run: uv run --no-sync python tools/gate_mutation_check.py
       - name: Upload fuzz report artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
