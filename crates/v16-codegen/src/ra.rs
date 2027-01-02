@@ -250,22 +250,25 @@ impl RaFunc {
         let (mut consts, mut uses, mut raw_preds) =
             (vec![None; nv], vec![0usize; nv], vec![0usize; nb]);
         let mut needs_rt = false;
-        for inst in graph.insts.values() {
-            if let (
-                PrimOp::Constant {
-                    val: ConstVal::I64(c),
-                },
-                Some((dst, _)),
-            ) = (inst.op, inst.result)
-            {
-                consts[dst.index()] = Some(c);
+        for blk in graph.blocks.values() {
+            for &iid in &blk.insts {
+                let inst = &graph.insts[iid];
+                if let (
+                    PrimOp::Constant {
+                        val: ConstVal::I64(c),
+                    },
+                    Some((dst, _)),
+                ) = (inst.op, inst.result)
+                {
+                    consts[dst.index()] = Some(c);
+                }
+                for u in inst.op.uses().into_iter().flatten() {
+                    uses[u.index()] += 1;
+                }
+                let op_ty = op_operand_type(graph, inst.op, inst.result);
+                needs_rt |=
+                    matches!(inst.op, PrimOp::SafepointPoll {}) || I::calls_runtime(inst.op, op_ty);
             }
-            for u in inst.op.uses().into_iter().flatten() {
-                uses[u.index()] += 1;
-            }
-            let op_ty = op_operand_type(graph, inst.op, inst.result);
-            needs_rt |=
-                matches!(inst.op, PrimOp::SafepointPoll {}) || I::calls_runtime(inst.op, op_ty);
         }
         for blk in graph.blocks.values() {
             for &u in blk.term.direct_uses() {
@@ -279,13 +282,16 @@ impl RaFunc {
             }
         }
         let mut rem_uses = uses.clone();
-        for inst in graph.insts.values() {
-            let op_ty = op_operand_type(graph, inst.op, inst.result);
-            let (_, _, imm, flipped) = fold_i64_imm::<I>(inst.op, op_ty, &consts);
-            if imm.is_some()
-                && let Some(d) = inst.op.uses()[usize::from(!flipped)]
-            {
-                rem_uses[d.index()] -= 1;
+        for blk in graph.blocks.values() {
+            for &iid in &blk.insts {
+                let inst = &graph.insts[iid];
+                let op_ty = op_operand_type(graph, inst.op, inst.result);
+                let (_, _, imm, flipped) = fold_i64_imm::<I>(inst.op, op_ty, &consts);
+                if imm.is_some()
+                    && let Some(d) = inst.op.uses()[usize::from(!flipped)]
+                {
+                    rem_uses[d.index()] -= 1;
+                }
             }
         }
 

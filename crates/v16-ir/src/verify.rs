@@ -351,3 +351,73 @@ pub fn guards_in_loops(graph: &PrimGraph) -> u64 {
         })
         .sum()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::algebra::{BinaryOp, CmpPred};
+    use crate::stdlib_math::Math1;
+
+    #[test]
+    fn guards_in_loops_single_digest() {
+        for (op, count) in [(Math1::Sqrt, 1usize), (Math1::Log, 8), (Math1::Sqrt, 64)] {
+            let mut g = PrimGraph::new(vec![ValType::I64, ValType::F64]);
+            let (e, n, x0) = (g.entry, g.param(g.entry, 0), g.param(g.entry, 1));
+            let (zero, one) = (g.const_i64(e, 0), g.const_i64(e, 1));
+            let (hdr, body, exit) = (g.add_block(), g.add_block(), g.add_block());
+            let (i, x) = (
+                g.add_block_param(hdr, ValType::I64),
+                g.add_block_param(hdr, ValType::F64),
+            );
+            g.set_term(
+                e,
+                Terminator::Jump {
+                    target: hdr,
+                    args: vec![zero, x0],
+                },
+            );
+            let cond = g.compare(hdr, CmpPred::Lt, i, n);
+            g.set_term(
+                hdr,
+                Terminator::BranchIf {
+                    cond,
+                    then_bb: body,
+                    then_args: vec![],
+                    else_bb: exit,
+                    else_args: vec![],
+                },
+            );
+            let mut cur = x;
+            for _ in 0..count {
+                cur = g.unary(body, UnaryOp::Math(op), cur);
+            }
+            let ni = g.binary(body, BinaryOp::Add, i, one);
+            g.set_term(
+                body,
+                Terminator::Jump {
+                    target: hdr,
+                    args: vec![ni, cur],
+                },
+            );
+            g.set_term(exit, Terminator::Return(x));
+            let _ = PrimGraph::take_digest_calls();
+            let raw = guards_in_loops(&g);
+            assert!(PrimGraph::take_digest_calls() <= 1, "raw count={count}");
+            assert_eq!(raw, count as u64, "raw {op:?} count={count}");
+            crate::lower_domain_guards(&mut g);
+            let _ = PrimGraph::take_digest_calls();
+            let lowered = guards_in_loops(&g);
+            assert!(PrimGraph::take_digest_calls() <= 1, "lowered count={count}");
+            assert_eq!(lowered, count as u64, "lowered {op:?} count={count}");
+            let _ = g.unary(body, UnaryOp::Math(op), cur);
+            let _ = PrimGraph::take_digest_calls();
+            let edited = guards_in_loops(&g);
+            assert!(PrimGraph::take_digest_calls() <= 1, "edited count={count}");
+            assert_eq!(
+                edited,
+                (count * 2 + 1) as u64,
+                "edited {op:?} count={count}"
+            );
+        }
+    }
+}

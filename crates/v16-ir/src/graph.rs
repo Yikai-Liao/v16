@@ -115,6 +115,11 @@ impl Block {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIGEST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Multi-block SSA CFG primitive graph.
 #[derive(Debug, Clone)]
 pub struct PrimGraph {
@@ -142,7 +147,25 @@ impl PrimGraph {
 
     fn structural_digest(&self) -> u64 {
         use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        #[cfg(test)]
+        DIGEST_CALLS.with(|c| c.set(c.get() + 1));
+        struct FastHasher(u64);
+        impl Hasher for FastHasher {
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                let mut h = self.0;
+                for &b in bytes {
+                    h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+                }
+                self.0 = h;
+            }
+            fn write_u64(&mut self, i: u64) {
+                self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+        }
+        let mut h = FastHasher(0);
         self.param_types.hash(&mut h);
         self.value_types.len().hash(&mut h);
         for v in self.value_types.values() {
@@ -162,11 +185,17 @@ impl PrimGraph {
 
     /// Return `true` only if `self` is unchanged since domain guards were lowered.
     pub fn domain_guards_lowered(&self) -> bool {
-        self.domain_guards_seal == Some(self.structural_digest())
+        self.domain_guards_seal
+            .is_some_and(|seal| seal == self.structural_digest())
     }
 
     pub(crate) fn seal_domain_guards(&mut self) {
         self.domain_guards_seal = Some(self.structural_digest());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_digest_calls() -> usize {
+        DIGEST_CALLS.with(|c| c.replace(0))
     }
 
     pub fn new_i64(param_count: u16) -> Self {

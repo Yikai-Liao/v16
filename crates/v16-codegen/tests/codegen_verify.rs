@@ -2666,38 +2666,67 @@ fn post_opt_sqrt_still_guarded() {
 #[test]
 fn dead_const_keeps_div_guard() {
     for op in [BinaryOp::FloorDiv, BinaryOp::Mod] {
-        let mut g = PrimGraph::new_i64(2);
-        let (e, x) = (g.entry, g.param(g.entry, 0));
-        let two = g.const_i64(e, 2);
-        let q = g.binary(e, op, x, two);
-        g.set_term(e, Terminator::Return(q));
-        // Replace the live constant instruction in-block with a Param reusing `two`'s ValueId.
-        let param_iid = g.insts.push(v16_ir::Inst {
-            op: PrimOp::Param { index: 1 },
-            result: Some((two, ValType::I64)),
-        });
-        g.blocks[e].insts[1] = param_iid;
-        let _ = compile_graph(&g, TargetArch::AArch64)
-            .unwrap_or_else(|e| panic!("{op:?} aarch64 compile failed: {e:?}"));
-        let _ = compile_graph(&g, TargetArch::X86_64)
-            .unwrap_or_else(|e| panic!("{op:?} x86_64 compile failed: {e:?}"));
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            let eb = 0usize;
-            let tbl = LibmTable::default();
-            let rt = JitRuntime {
-                eval_breaker_ptr: &eb,
-                clean_eval_breaker: 0,
-                libm_table: &tbl,
-            };
-            for d in [-1i64, 0] {
-                assert_eq!(
-                    run_host(&g, &[Val::I64(i64::MIN), Val::I64(d)], &rt).0,
-                    STATUS_DEOPT,
-                    "{op:?} MIN, {d} must deopt"
-                );
+        for replace_rhs in [true, false] {
+            let mut g = PrimGraph::new_i64(2);
+            let (e, p0) = (g.entry, g.param(g.entry, 0));
+            let two = g.const_i64(e, 2);
+            let (lhs, rhs) = if replace_rhs { (p0, two) } else { (two, p0) };
+            let q = g.binary(e, op, lhs, rhs);
+            g.set_term(e, Terminator::Return(q));
+            // Replace the live constant instruction in-block with a Param reusing `two`'s ValueId.
+            let param_iid = g.insts.push(v16_ir::Inst {
+                op: PrimOp::Param { index: 1 },
+                result: Some((two, ValType::I64)),
+            });
+            g.blocks[e].insts[1] = param_iid;
+            let _ = compile_graph(&g, TargetArch::AArch64).unwrap_or_else(|e| {
+                panic!("{op:?} replace_rhs={replace_rhs} aarch64 compile failed: {e:?}")
+            });
+            let _ = compile_graph(&g, TargetArch::X86_64).unwrap_or_else(|e| {
+                panic!("{op:?} replace_rhs={replace_rhs} x86_64 compile failed: {e:?}")
+            });
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            {
+                let eb = 0usize;
+                let tbl = LibmTable::default();
+                let rt = JitRuntime {
+                    eval_breaker_ptr: &eb,
+                    clean_eval_breaker: 0,
+                    libm_table: &tbl,
+                };
+                let args_for = |a: i64, b: i64| {
+                    if replace_rhs {
+                        [Val::I64(a), Val::I64(b)]
+                    } else {
+                        [Val::I64(b), Val::I64(a)]
+                    }
+                };
+                for (a, b) in [(i64::MIN, -1i64), (i64::MIN, 0)] {
+                    let st = run_host(&g, &args_for(a, b), &rt).0;
+                    assert_eq!(
+                        st, STATUS_DEOPT,
+                        "{op:?} replace_rhs={replace_rhs} ({a}, {b}) expected STATUS_DEOPT, got {st}"
+                    );
+                }
+                for (a, b) in [(i64::MIN, 2i64), (2, -1)] {
+                    let pair = args_for(a, b);
+                    let (st, got) = run_host(&g, &pair, &rt);
+                    let exp = eval_reference(&g, &pair, 16)
+                        .unwrap_or_else(|ex| {
+                            panic!("{op:?} replace_rhs={replace_rhs} ({a}, {b}) ref exit {ex:?}")
+                        })
+                        .unwrap_single()
+                        .to_bits();
+                    assert_eq!(
+                        st, STATUS_OK,
+                        "{op:?} replace_rhs={replace_rhs} ({a}, {b}) expected STATUS_OK, got {st}"
+                    );
+                    assert_eq!(
+                        got, exp,
+                        "{op:?} replace_rhs={replace_rhs} ({a}, {b}) got {got:#x}, exp {exp:#x}"
+                    );
+                }
             }
-            assert_matches_ref(&g, &[Val::I64(i64::MIN), Val::I64(2)], 16);
         }
     }
 }
