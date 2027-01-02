@@ -1668,11 +1668,13 @@ class TestV16Conformance(unittest.TestCase):
         t_fast_samples = []
         for _ in range(3):
             t0 = _time.perf_counter()
-            self.assertTrue(oracle_mod.values_equal(s_big_a, s_big_b))
+            fast_ok = oracle_mod.values_equal(s_big_a, s_big_b)
+            self.assertTrue(fast_ok, f"values_equal rejected equal int sets (len={len(s_big_a)}): {fast_ok!r}")
             t_fast_samples.append(_time.perf_counter() - t0)
         t_fast = sorted(t_fast_samples)[1]
         t0 = _time.perf_counter()
-        self.assertTrue(list_remove_eq(s_big_a, s_big_b))
+        quad_ok = list_remove_eq(s_big_a, s_big_b)
+        self.assertTrue(quad_ok, f"list_remove_eq rejected equal int sets (len={len(s_big_a)}): {quad_ok!r}")
         t_quad = _time.perf_counter() - t0
         self.assertLess(
             t_fast * 5.0,
@@ -1790,12 +1792,14 @@ class TestV16Conformance(unittest.TestCase):
             real = os.path.realpath(path)
             return any(real == r or real.startswith(r + os.sep) for r in sys_roots)
 
-        seen_dirs: list[str] = []
+        seen_dirs: list[tuple[object, str]] = []
         orig_tmp = v16.debug.tempfile.TemporaryDirectory
 
         def spy_tmp(*args, **kwargs):
-            seen_dirs.append(str(kwargs.get("dir", "")))
-            return orig_tmp(*args, **kwargs)
+            raw_dir = kwargs["dir"] if "dir" in kwargs else (args[2] if len(args) > 2 else None)
+            td = orig_tmp(*args, **kwargs)
+            seen_dirs.append((raw_dir, td.name))
+            return td
 
         # 1. TMPDIR=/tmp falls through to a writable non-system directory.
         with (
@@ -1805,7 +1809,11 @@ class TestV16Conformance(unittest.TestCase):
             res = v16.debug.bisect_command([sys.executable, "-c", "print('ok')"], warmup=2, timeout_sec=15.0)
         self.assertEqual(res["status"], "clean", res)
         self.assertEqual(len(seen_dirs), 1, seen_dirs)
-        self.assertTrue(seen_dirs[0] and not is_sys_tmp(seen_dirs[0]), seen_dirs)
+        raw0, actual0 = seen_dirs[0]
+        self.assertTrue(
+            isinstance(raw0, str) and raw0 and not is_sys_tmp(raw0) and not is_sys_tmp(actual0),
+            seen_dirs,
+        )
 
         # 2. Symlink into /tmp and existing read-only TMPDIR both fall through cleanly.
         with v16.debug._scratch_tmpdir(prefix="v16_ro_test_") as base:

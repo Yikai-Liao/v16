@@ -30,6 +30,14 @@ def _rollback_seen(seen: dict[tuple[int, int], None], mark: int) -> None:
         seen.popitem()
 
 
+def _all_exact_hashable(items: Any) -> bool:
+    for x in items:
+        tx = type(x)
+        if tx is not int and tx is not str and tx is not bytes:
+            return False
+    return True
+
+
 def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None = None) -> bool:
     """Compare two Python values strictly by exact type, float bits, and container structure."""
     exp_ty = type(exp)
@@ -83,14 +91,12 @@ def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None =
         s_iter = set.__iter__ if is_set else frozenset.__iter__
         if s_len(exp) != s_len(got):
             return False
+        if (exp_ty is set or exp_ty is frozenset) and _all_exact_hashable(s_iter(exp)) and _all_exact_hashable(s_iter(got)):
+            return (set.__eq__ if is_set else frozenset.__eq__)(exp, got)
         e_items = tuple(s_iter(exp))
         g_items = tuple(s_iter(got))
-        if all(type(x) is int or type(x) is str or type(x) is bytes for x in e_items) and all(
-            type(x) is int or type(x) is str or type(x) is bytes for x in g_items
-        ):
-            return (set.__eq__ if is_set else frozenset.__eq__)(exp, got) if (
-                exp_ty is set or exp_ty is frozenset
-            ) else (set(e_items) == set(g_items))
+        if _all_exact_hashable(e_items) and _all_exact_hashable(g_items):
+            return set(e_items) == set(g_items)
         seen = {} if _seen is None else _seen
         pair = (id(exp), id(got))
         if pair in seen:
