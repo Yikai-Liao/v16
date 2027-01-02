@@ -133,6 +133,7 @@ enum StaticSlot {
     NoneConst,
     StrConst(*mut PyObj),
     Builtin(BuiltinKind),
+    SlottedType(*mut PyObj),
     FloatFromHex,
     MathMod,
     Math1(Math1),
@@ -140,6 +141,9 @@ enum StaticSlot {
     IterTag,
     Null,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct VirtId(u32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Step<T> {
@@ -153,6 +157,8 @@ enum Slot<T> {
     Tuple(Box<[T]>),
     RangeObj(T, T, Step<T>),
     RangeIter(T, T, Step<T>),
+    VirtRef(VirtId),
+    BoundMethod(VirtId, *mut PyObj),
     Static(StaticSlot),
 }
 
@@ -164,9 +170,12 @@ impl<T: Copy> Slot<T> {
     fn into_val(self) -> Result<T, LiftErr> {
         match self {
             Self::Val(v) => Ok(v),
-            Self::Tuple(_) | Self::RangeObj(..) | Self::RangeIter(..) | Self::Static(_) => {
-                Err(LiftErr::UnsupportedArgTypes("expected scalar value".into()))
-            }
+            Self::Tuple(_)
+            | Self::RangeObj(..)
+            | Self::RangeIter(..)
+            | Self::VirtRef(_)
+            | Self::BoundMethod(..)
+            | Self::Static(_) => Err(LiftErr::UnsupportedArgTypes("expected scalar value".into())),
         }
     }
 
@@ -180,7 +189,21 @@ impl<T: Copy> Slot<T> {
             Self::Tuple(vs) => Slot::Tuple(vs.into_iter().map(f).collect()),
             Self::RangeObj(a, b, s) => Slot::RangeObj(f(a), f(b), ms(s, &mut f)),
             Self::RangeIter(a, b, s) => Slot::RangeIter(f(a), f(b), ms(s, &mut f)),
+            Self::VirtRef(vid) => Slot::VirtRef(vid),
+            Self::BoundMethod(vid, func) => Slot::BoundMethod(vid, func),
             Self::Static(s) => Slot::Static(s),
+        }
+    }
+
+    fn remap_virt(self, id_map: &BTreeMap<VirtId, VirtId>) -> Self {
+        match self {
+            Self::VirtRef(old) => Self::VirtRef(id_map[&old]),
+            Self::BoundMethod(old, func) => Self::BoundMethod(id_map[&old], func),
+            other @ (Self::Val(_)
+            | Self::Tuple(_)
+            | Self::RangeObj(..)
+            | Self::RangeIter(..)
+            | Self::Static(_)) => other,
         }
     }
 
@@ -194,15 +217,29 @@ impl<T: Copy> Slot<T> {
                     out.push(c);
                 }
             }
-            Self::Static(_) => {}
+            Self::VirtRef(_) | Self::BoundMethod(..) | Self::Static(_) => {}
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FieldKey {
+    SlotOff(usize),
+    DictKey(*mut PyObj),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct VirtObj<T> {
+    tp: *mut PyObj,
+    tp_ver: u32,
+    fields: BTreeMap<FieldKey, Slot<T>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Frame<T> {
-    locals: Vec<Option<T>>,
+    locals: Vec<Option<Slot<T>>>,
     stack: Vec<Slot<T>>,
+    virt_objs: BTreeMap<VirtId, VirtObj<T>>,
 }
 
 type FrameShape = Frame<ValType>;
@@ -210,17 +247,111 @@ type FrameShape = Frame<ValType>;
 impl<T: Copy> Frame<T> {
     fn map<U>(&self, mut f: impl FnMut(T) -> U) -> Frame<U> {
         Frame {
-            locals: self.locals.iter().map(|o| o.map(&mut f)).collect(),
+            locals: self
+                .locals
+                .iter()
+                .map(|o| o.clone().map(|s| s.map(&mut f)))
+                .collect(),
             stack: self.stack.iter().cloned().map(|s| s.map(&mut f)).collect(),
+            virt_objs: self
+                .virt_objs
+                .iter()
+                .map(|(&vid, obj)| {
+                    let fields = obj
+                        .fields
+                        .iter()
+                        .map(|(&off, s)| (off, s.clone().map(&mut f)))
+                        .collect();
+                    (
+                        vid,
+                        VirtObj {
+                            tp: obj.tp,
+                            tp_ver: obj.tp_ver,
+                            fields,
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 
     fn values(&self) -> Vec<T> {
-        let mut out: Vec<T> = self.locals.iter().flatten().copied().collect();
+        let mut out = Vec::new();
+        for slot in self.locals.iter().flatten() {
+            slot.push_into(&mut out);
+        }
         for slot in &self.stack {
             slot.push_into(&mut out);
         }
+        for obj in self.virt_objs.values() {
+            for slot in obj.fields.values() {
+                slot.push_into(&mut out);
+            }
+        }
         out
+    }
+
+    fn gc_and_renumber_virts(&mut self) {
+        if self.virt_objs.is_empty() {
+            return;
+        }
+        fn visit<T>(
+            slot: &Slot<T>,
+            virts: &BTreeMap<VirtId, VirtObj<T>>,
+            map: &mut BTreeMap<VirtId, VirtId>,
+            next: &mut u32,
+        ) {
+            let old = match *slot {
+                Slot::VirtRef(old) | Slot::BoundMethod(old, _) => old,
+                Slot::Val(_)
+                | Slot::Tuple(_)
+                | Slot::RangeObj(..)
+                | Slot::RangeIter(..)
+                | Slot::Static(_) => return,
+            };
+            if map.contains_key(&old) {
+                return;
+            }
+            let new = VirtId(*next);
+            *next += 1;
+            map.insert(old, new);
+            if let Some(obj) = virts.get(&old) {
+                for f in obj.fields.values() {
+                    visit(f, virts, map, next);
+                }
+            }
+        }
+        let mut id_map = BTreeMap::new();
+        let mut next = 0u32;
+        for slot in self.locals.iter().flatten().chain(self.stack.iter()) {
+            visit(slot, &self.virt_objs, &mut id_map, &mut next);
+        }
+        for slot in self.locals.iter_mut().flatten() {
+            *slot = slot.clone().remap_virt(&id_map);
+        }
+        self.stack = self
+            .stack
+            .drain(..)
+            .map(|s| s.remap_virt(&id_map))
+            .collect();
+        let old = std::mem::take(&mut self.virt_objs);
+        for (old_id, obj) in old {
+            if let Some(&new_id) = id_map.get(&old_id) {
+                let fields = obj
+                    .fields
+                    .into_iter()
+                    .map(|(off, s)| (off, s.remap_virt(&id_map)))
+                    .collect();
+                self.virt_objs.insert(
+                    new_id,
+                    VirtObj {
+                        tp: obj.tp,
+                        tp_ver: obj.tp_ver,
+                        fields,
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -249,10 +380,10 @@ impl Frame<ValueId> {
         self.pop_slot("stack underflow")?.into_val()
     }
 
-    fn load_local(&self, idx: u16) -> Result<ValueId, LiftErr> {
+    fn load_local_slot(&self, idx: u16) -> Result<StackSlot, LiftErr> {
         self.locals
             .get(usize::from(idx))
-            .copied()
+            .cloned()
             .flatten()
             .ok_or_else(|| s_err("local OOB or uninit"))
     }
@@ -266,16 +397,24 @@ impl Frame<ValueId> {
             .ok_or_else(|| s_err(what))
     }
 
-    fn store_local(&mut self, idx: u16, v: ValueId) -> Result<(), LiftErr> {
+    fn store_local_slot(&mut self, idx: u16, s: StackSlot) -> Result<(), LiftErr> {
         *self
             .locals
             .get_mut(usize::from(idx))
-            .ok_or_else(|| s_err("local OOB"))? = Some(v);
+            .ok_or_else(|| s_err("local OOB"))? = Some(s);
         Ok(())
     }
 }
 
 pub type WatchFn = fn(*mut PyObj, *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String>;
+pub type WatchObjFn = fn(*mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String>;
+
+#[derive(Clone, Copy)]
+pub struct LiftHooks {
+    pub watch_key: WatchFn,
+    pub watch_type: WatchObjFn,
+    pub watch_fn: WatchObjFn,
+}
 
 struct LoopInfo {
     end_pc: usize,
@@ -317,13 +456,15 @@ struct LiftCtx<'a, 'py> {
     globals_dict: *mut PyObj,
     builtins_dict: *mut PyObj,
     canon: &'a CanonicalBuiltins,
-    watch_key: Option<WatchFn>,
+    hooks: Option<LiftHooks>,
     graph: PrimGraph,
     blocks_by_key: BTreeMap<(usize, FrameShape), Vec<BlockId>>,
     header_pins: BTreeMap<BlockId, Vec<Pin>>,
     states_per_pc: Vec<usize>,
     worklist: VecDeque<(usize, FrameShape, BlockId)>,
     watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    pinned_refs: Vec<pyo3::Bound<'py, PyAny>>,
+    next_virt_id: u32,
     ret_kind: Option<RetKind>,
 }
 
@@ -339,24 +480,50 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             .ok_or_else(|| s_err("bad branch target"))
     }
 
-    fn watch_dict_key(
-        &mut self,
-        dict: *mut PyObj,
-        key: *mut PyObj,
-    ) -> Result<Option<(Arc<WatchedEpoch>, u64)>, LiftErr> {
-        let Some(hook) = self.watch_key else {
-            return Ok(None);
-        };
-        let (ep, snap) = hook(dict, key).map_err(LiftErr::Structural)?;
+    fn alloc_virt_id(&mut self) -> VirtId {
+        let id = VirtId(self.next_virt_id);
+        self.next_virt_id = self.next_virt_id.checked_add(1).expect("virt id overflow");
+        id
+    }
+
+    fn record_epoch(&mut self, ep: Arc<WatchedEpoch>, snap: u64) -> (Arc<WatchedEpoch>, u64) {
         if let Some(existing) = self
             .watched_epochs
             .iter()
             .find(|(e, _)| Arc::ptr_eq(e, &ep))
         {
-            return Ok(Some(existing.clone()));
+            return existing.clone();
         }
         self.watched_epochs.push((Arc::clone(&ep), snap));
-        Ok(Some((ep, snap)))
+        (ep, snap)
+    }
+
+    fn watch_dict_key(
+        &mut self,
+        dict: *mut PyObj,
+        key: *mut PyObj,
+    ) -> Result<Option<(Arc<WatchedEpoch>, u64)>, LiftErr> {
+        let Some(hooks) = self.hooks else {
+            return Ok(None);
+        };
+        let (ep, snap) = (hooks.watch_key)(dict, key).map_err(LiftErr::Structural)?;
+        Ok(Some(self.record_epoch(ep, snap)))
+    }
+
+    fn watch_type_epoch(&mut self, tp: *mut PyObj) -> Result<(), LiftErr> {
+        if let Some(hooks) = self.hooks {
+            let (ep, snap) = (hooks.watch_type)(tp).map_err(LiftErr::Structural)?;
+            self.record_epoch(ep, snap);
+        }
+        Ok(())
+    }
+
+    fn watch_fn_epoch(&mut self, func: *mut PyObj) -> Result<(), LiftErr> {
+        if let Some(hooks) = self.hooks {
+            let (ep, snap) = (hooks.watch_fn)(func).map_err(LiftErr::Structural)?;
+            self.record_epoch(ep, snap);
+        }
+        Ok(())
     }
 
     fn is_loop_header(&self, pc: usize) -> bool {
@@ -383,12 +550,14 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                 *slot = None;
             }
         }
+        pruned.gc_and_renumber_virts();
         let key = (pc, pruned.map(|v| self.val_ty(v)));
         if let Some(cands) = self.blocks_by_key.get(&key)
             && let Some(&bb) = cands.iter().find(|&&bb| {
-                self.header_pins
-                    .get(&bb)
-                    .is_none_or(|ps| ps.iter().all(|&(_, _, i, v)| pruned.locals[i] == Some(v)))
+                self.header_pins.get(&bb).is_none_or(|ps| {
+                    ps.iter()
+                        .all(|&(_, _, i, v)| pruned.locals[i] == Some(Slot::Val(v)))
+                })
             })
         {
             if let Some(ps) = self.header_pins.get(&bb) {
@@ -404,14 +573,16 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         let mut pins: Vec<Pin> = caller_pins
             .iter()
             .copied()
-            .filter(|&(h, end, i, v)| h <= pc && pc <= end && pruned.locals[i] == Some(v))
+            .filter(|&(h, end, i, v)| {
+                h <= pc && pc <= end && pruned.locals[i] == Some(Slot::Val(v))
+            })
             .collect();
         if self.states_per_pc[pc] == 0
             && let Some(lp) = self.analysis.loops.get(&pc)
             && lp.fwd_preds == 1
         {
             for (i, slot) in pruned.locals.iter().enumerate() {
-                if let Some(v) = *slot
+                if let Some(Slot::Val(v)) = *slot
                     && !lp.is_assigned(i)
                     && !pins.iter().any(|&(_, _, s, _)| s == i)
                 {
@@ -649,6 +820,11 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             Ok(StackSlot::Static(StaticSlot::Builtin(b)))
         } else if CanonicalBuiltins::is_obj(&self.canon.math_mod, raw) {
             Ok(StackSlot::Static(StaticSlot::MathMod))
+        } else if island::slotted_type_check(self.py, raw).is_some() {
+            self.watch_type_epoch(raw)?;
+            // Keep type strongly owned for all downstream descriptor checks and VirtObj.tp reads.
+            self.pinned_refs.push(obj);
+            Ok(StackSlot::Static(StaticSlot::SlottedType(raw)))
         } else if !push_null
             && let Some(s) = island::unbox_scalar(raw)
             && !matches!(s, PyScalar::None)
@@ -662,11 +838,325 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         }
     }
 
+    fn exec_load_attr(
+        &mut self,
+        bb: &mut BlockId,
+        meta: &CodeMeta<'py>,
+        name_idx: u32,
+        load_method: bool,
+        frame: &mut Frame<ValueId>,
+        depth: usize,
+    ) -> Result<(), LiftErr> {
+        let name = meta.name_at(name_idx).ok_or_else(|| s_err("attr OOB"))?;
+        let slot = match frame.pop_slot("LOAD_ATTR underflow")? {
+            StackSlot::Static(StaticSlot::MathMod) => {
+                let md = CanonicalBuiltins::raw_ptr(&self.canon.math_dict);
+                let m_eps: Vec<(Arc<WatchedEpoch>, u64)> =
+                    self.watch_dict_key(md, name)?.into_iter().collect();
+                let attr = self.lookup_dict(md, name, "math", &m_eps)?.ok_or_else(|| {
+                    LiftErr::UnsupportedGlobal {
+                        reason: "math attr missing".into(),
+                        watched_epochs: m_eps.clone(),
+                    }
+                })?;
+                let mslot =
+                    self.canon
+                        .math_slot(&attr)
+                        .ok_or_else(|| LiftErr::UnsupportedGlobal {
+                            reason: "unsupported math attr".into(),
+                            watched_epochs: m_eps,
+                        })?;
+                StackSlot::Static(mslot)
+            }
+            StackSlot::Static(StaticSlot::Builtin(BuiltinKind::Float)) => {
+                let fd = CanonicalBuiltins::raw_ptr(&self.canon.float_dict);
+                let attr = self
+                    .lookup_dict(fd, name, "float", &[])?
+                    .ok_or_else(|| s_err("float attr missing"))?;
+                if !CanonicalBuiltins::is_obj(&self.canon.float_fromhex_desc, attr.as_ptr()) {
+                    return Err(s_err("unsupported float attr"));
+                }
+                StackSlot::Static(StaticSlot::FloatFromHex)
+            }
+            StackSlot::VirtRef(vid) => {
+                let (tp, tp_ver) = {
+                    let obj = frame
+                        .virt_objs
+                        .get(&vid)
+                        .ok_or_else(|| s_err("dangling virtual object"))?;
+                    (obj.tp, obj.tp_ver)
+                };
+                self.watch_type_epoch(tp)?;
+                let (descr, fn_opt) = island::slot_descr_info(self.py, tp, name, false)
+                    .filter(|(d, _)| d.tp_version == tp_ver)
+                    .ok_or_else(|| s_err("unsupported virtual LOAD_ATTR"))?;
+                match descr.kind {
+                    island::SLOT_KIND_OBJECT_EX | island::SLOT_KIND_OBJECT => {
+                        let key = FieldKey::SlotOff(descr.offset);
+                        if let Some(val) = frame.virt_objs[&vid].fields.get(&key) {
+                            val.clone()
+                        } else if descr.kind == island::SLOT_KIND_OBJECT {
+                            StackSlot::Static(StaticSlot::NoneConst)
+                        } else {
+                            return Err(s_err("unset slot attribute"));
+                        }
+                    }
+                    island::SLOT_KIND_INLINE_DICT => frame.virt_objs[&vid]
+                        .fields
+                        .get(&FieldKey::DictKey(name))
+                        .cloned()
+                        .ok_or_else(|| s_err("unset instance attribute"))?,
+                    island::SLOT_KIND_METHOD => {
+                        if let Some(val) = frame.virt_objs[&vid]
+                            .fields
+                            .get(&FieldKey::DictKey(name))
+                            .cloned()
+                        {
+                            val
+                        } else {
+                            let func = fn_opt.ok_or_else(|| s_err("missing method func"))?;
+                            let fptr = func.as_ptr();
+                            self.pinned_refs.push(func);
+                            StackSlot::BoundMethod(vid, fptr)
+                        }
+                    }
+                    island::SLOT_KIND_PROPERTY => {
+                        let getter = fn_opt.ok_or_else(|| s_err("missing property getter"))?;
+                        let gptr = getter.as_ptr();
+                        self.pinned_refs.push(getter);
+                        let call = (vid, depth + 1, false);
+                        self.inline_py_method(bb, gptr, call, &[], frame)?
+                    }
+                    _ => return Err(s_err("unsupported attr kind")),
+                }
+            }
+            StackSlot::Val(_)
+            | StackSlot::Tuple(_)
+            | StackSlot::RangeObj(..)
+            | StackSlot::RangeIter(..)
+            | StackSlot::BoundMethod(..)
+            | StackSlot::Static(_) => return Err(s_err("LOAD_ATTR non-math")),
+        };
+        frame.push_with_null(slot, load_method);
+        Ok(())
+    }
+
+    fn exec_store_attr(
+        &mut self,
+        bb: &mut BlockId,
+        meta: &CodeMeta<'py>,
+        name_idx: u32,
+        frame: &mut Frame<ValueId>,
+        depth: usize,
+    ) -> Result<(), LiftErr> {
+        let name = meta.name_at(name_idx).ok_or_else(|| s_err("attr OOB"))?;
+        let target = frame.pop_slot("STORE_ATTR target underflow")?;
+        let val = frame.pop_slot("STORE_ATTR value underflow")?;
+        let StackSlot::VirtRef(vid) = target else {
+            return Err(s_err("STORE_ATTR non-virtual target"));
+        };
+        let (tp, tp_ver) = {
+            let obj = frame
+                .virt_objs
+                .get(&vid)
+                .ok_or_else(|| s_err("dangling virtual object"))?;
+            (obj.tp, obj.tp_ver)
+        };
+        self.watch_type_epoch(tp)?;
+        let (descr, fn_opt) = island::slot_descr_info(self.py, tp, name, true)
+            .filter(|(d, _)| d.tp_version == tp_ver && (d.flags & island::SLOT_FLAG_READONLY) == 0)
+            .ok_or_else(|| s_err("unsupported virtual STORE_ATTR"))?;
+        match descr.kind {
+            island::SLOT_KIND_OBJECT_EX | island::SLOT_KIND_OBJECT => {
+                frame
+                    .virt_objs
+                    .get_mut(&vid)
+                    .expect("virt obj")
+                    .fields
+                    .insert(FieldKey::SlotOff(descr.offset), val);
+                Ok(())
+            }
+            island::SLOT_KIND_INLINE_DICT => {
+                frame
+                    .virt_objs
+                    .get_mut(&vid)
+                    .expect("virt obj")
+                    .fields
+                    .insert(FieldKey::DictKey(name), val);
+                Ok(())
+            }
+            island::SLOT_KIND_PROPERTY => {
+                let setter = fn_opt.ok_or_else(|| s_err("missing property setter"))?;
+                let sptr = setter.as_ptr();
+                self.pinned_refs.push(setter);
+                // CPython ignores the return value of property.fset.
+                let call = (vid, depth + 1, false);
+                let _ = self.inline_py_method(bb, sptr, call, &[val], frame)?;
+                Ok(())
+            }
+            _ => Err(s_err("unsupported STORE_ATTR kind")),
+        }
+    }
+
+    fn inline_py_method(
+        &mut self,
+        bb: &mut BlockId,
+        fn_ptr: *mut PyObj,
+        call: (VirtId, usize, bool),
+        raw_args: &[StackSlot],
+        caller: &mut Frame<ValueId>,
+    ) -> Result<StackSlot, LiftErr> {
+        use CanonicalOp as Op;
+        let (self_vid, depth, expect_none) = call;
+        if depth >= 4 {
+            return Err(LiftErr::BudgetExhausted("virtual method inline depth"));
+        }
+        self.watch_fn_epoch(fn_ptr)?;
+        let fi = island::fn_info(self.py, fn_ptr)
+            .filter(|i| i.is_plain && i.has_exception_table == 0)
+            .ok_or_else(|| s_err("non-plain virtual method"))?;
+        let code = fi
+            .code
+            .clone()
+            .ok_or_else(|| s_err("missing virtual method code"))?;
+        let meta = island::code_meta(self.py, code.as_ptr())
+            .filter(|m| m.is_plain_scalar_sig() && m.argcount() == 1 + raw_args.len())
+            .ok_or_else(|| s_err("unsupported virtual method signature"))?;
+        self.pinned_refs.push(code);
+        let mut locals = vec![None; meta.nlocals()];
+        locals[0] = Some(StackSlot::VirtRef(self_vid));
+        for (i, arg) in raw_args.iter().enumerate() {
+            locals[i + 1] = Some(arg.clone());
+        }
+        let mut callee = Frame {
+            locals,
+            stack: Vec::new(),
+            virt_objs: std::mem::take(&mut caller.virt_objs),
+        };
+        let mut ret_slot = None;
+        for item in meta.decode() {
+            let ins = item.map_err(s_err)?;
+            match ins.op {
+                Op::Nop => {}
+                Op::LoadFast(i) => callee.stack.push(callee.load_local_slot(i)?),
+                Op::LoadFastPair(a, b) => {
+                    callee.stack.push(callee.load_local_slot(a)?);
+                    callee.stack.push(callee.load_local_slot(b)?);
+                }
+                Op::StoreFast(i) => {
+                    let s = callee.pop_slot("init STORE_FAST underflow")?;
+                    callee.store_local_slot(i, s)?;
+                }
+                Op::StoreFastPair(a, b) => {
+                    let s1 = callee.pop_slot("init STORE_FAST_PAIR underflow")?;
+                    let s2 = callee.pop_slot("init STORE_FAST_PAIR underflow")?;
+                    callee.store_local_slot(a, s1)?;
+                    callee.store_local_slot(b, s2)?;
+                }
+                Op::StoreLoadFast(st, ld) => {
+                    let s = callee.pop_slot("init STORE_LOAD_FAST underflow")?;
+                    callee.store_local_slot(st, s)?;
+                    callee.stack.push(callee.load_local_slot(ld)?);
+                }
+                Op::LoadConst(idx) => self.push_py_const(*bb, meta.const_at(idx), &mut callee)?,
+                Op::LoadSmallInt(i) => {
+                    let s = self.scalar_slot(*bb, PyScalar::I64(i));
+                    callee.stack.push(s);
+                }
+                Op::LoadObject(obj) => self.push_py_const(*bb, Some(obj), &mut callee)?,
+                Op::LoadAttr(ni, lm) => {
+                    self.exec_load_attr(bb, &meta, ni, lm, &mut callee, depth)?
+                }
+                Op::StoreAttr(ni) => self.exec_store_attr(bb, &meta, ni, &mut callee, depth)?,
+                Op::BinaryOp(op) => {
+                    let (rhs, lhs) = (callee.pop_val()?, callee.pop_val()?);
+                    let res = self.emit_binop(bb, op, lhs, rhs)?;
+                    callee.push_val(res);
+                }
+                Op::UnaryNeg => {
+                    let v = callee.pop_val()?;
+                    let arg = if self.val_ty(v) == ValType::Bool {
+                        self.coerce_i64(*bb, v)
+                    } else {
+                        v
+                    };
+                    callee.push_val(self.graph.unary(*bb, UnaryOp::Neg, arg));
+                }
+                Op::UnaryInvert => {
+                    let v = callee.pop_val()?;
+                    if self.val_ty(v) == ValType::F64 {
+                        return Err(LiftErr::UnsupportedArgTypes("invert float".into()));
+                    }
+                    let i = self.coerce_i64(*bb, v);
+                    callee.push_val(self.graph.unary(*bb, UnaryOp::BitNot, i));
+                }
+                Op::UnaryNot => {
+                    let v = callee.pop_val()?;
+                    callee.push_val(self.cmp_zero(*bb, CmpPred::Eq, v));
+                }
+                Op::CompareOp(pred) => {
+                    let (rhs, lhs) = (callee.pop_val()?, callee.pop_val()?);
+                    let res = self.emit_cmp(bb, pred, lhs, rhs);
+                    callee.push_val(res);
+                }
+                Op::ToBool => {
+                    let v = callee.pop_val()?;
+                    callee.push_val(self.coerce_bool(*bb, v));
+                }
+                Op::Copy(d) => {
+                    let idx = callee.stack_idx(d, "COPY OOB")?;
+                    callee.stack.push(callee.stack[idx].clone());
+                }
+                Op::Swap(d) => {
+                    let idx = callee.stack_idx(d, "SWAP OOB")?;
+                    let top = callee.stack.len() - 1;
+                    callee.stack.swap(top, idx);
+                }
+                Op::PopTop => {
+                    callee.pop_slot("stack underflow")?;
+                }
+                Op::BuildTuple(n) if n >= 2 => {
+                    let mut elems: Vec<ValueId> =
+                        (0..n).map(|_| callee.pop_val()).collect::<Result<_, _>>()?;
+                    elems.reverse();
+                    callee
+                        .stack
+                        .push(StackSlot::Tuple(elems.into_boxed_slice()));
+                }
+                Op::Call(argc) => self.emit_call(bb, argc, &mut callee, depth + 1)?,
+                Op::ReturnValue => {
+                    let ret = callee.pop_slot("method RETURN_VALUE underflow")?;
+                    if !callee.stack.is_empty()
+                        || (expect_none && ret != StackSlot::Static(StaticSlot::NoneConst))
+                    {
+                        return Err(s_err("invalid virtual method return"));
+                    }
+                    ret_slot = Some(ret);
+                    break;
+                }
+                Op::LoadGlobal(..)
+                | Op::PopJumpIf(..)
+                | Op::PopJumpNone(..)
+                | Op::Jump(..)
+                | Op::GetIter
+                | Op::ForIter(_)
+                | Op::PopIter
+                | Op::PushNull
+                | Op::BuildTuple(_)
+                | Op::Unsupported(_) => return Err(s_err("unsupported op in virtual method")),
+            }
+        }
+        let ret = ret_slot.ok_or_else(|| s_err("virtual method fell off end"))?;
+        caller.virt_objs = callee.virt_objs;
+        Ok(ret)
+    }
+
     fn emit_call(
         &mut self,
         bb: &mut BlockId,
         argc: u32,
         frame: &mut Frame<ValueId>,
+        depth: usize,
     ) -> Result<(), LiftErr> {
         let mut raw_args: Vec<_> = (0..argc)
             .map(|_| frame.pop_slot("call arg underflow"))
@@ -679,9 +1169,40 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             frame.stack.pop_if(|s| *s == StackSlot::NULL);
             top
         };
+        if let StackSlot::BoundMethod(vid, fn_ptr) = callee {
+            let ret = self.inline_py_method(bb, fn_ptr, (vid, depth, false), &raw_args, frame)?;
+            frame.stack.push(ret);
+            return Ok(());
+        }
         let StackSlot::Static(target) = callee else {
             return Err(s_err("unsupported call target or arity"));
         };
+        if let StaticSlot::SlottedType(tp) = target {
+            self.watch_type_epoch(tp)?;
+            let info = island::slotted_type_check(self.py, tp)
+                .ok_or_else(|| s_err("slotted type check failed"))?;
+            let vid = self.alloc_virt_id();
+            frame.virt_objs.insert(
+                vid,
+                VirtObj {
+                    tp,
+                    tp_ver: info.tp_version,
+                    fields: BTreeMap::new(),
+                },
+            );
+            match info.init_fn {
+                None if raw_args.is_empty() => {}
+                None => return Err(s_err("object.__init__ takes no arguments")),
+                Some(init_bound) => {
+                    let iptr = init_bound.as_ptr();
+                    self.pinned_refs.push(init_bound);
+                    let _ =
+                        self.inline_py_method(bb, iptr, (vid, depth, true), &raw_args, frame)?;
+                }
+            }
+            frame.stack.push(StackSlot::VirtRef(vid));
+            return Ok(());
+        }
         let float_eval_fn = match (target, raw_args.as_slice()) {
             (
                 StaticSlot::Builtin(BuiltinKind::Float),
@@ -764,6 +1285,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             }
             StaticSlot::NoneConst
             | StaticSlot::StrConst(_)
+            | StaticSlot::SlottedType(_)
             | StaticSlot::FloatFromHex
             | StaticSlot::MathMod
             | StaticSlot::IterTag
@@ -790,7 +1312,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         let mut frame = Frame::from_block_params(shape, &params);
         let pins: Vec<Pin> = self.header_pins.get(&start_bb).cloned().unwrap_or_default();
         for &(_, _, i, v) in &pins {
-            frame.locals[i] = Some(v);
+            frame.locals[i] = Some(Slot::Val(v));
         }
         let mut bb = start_bb;
         if self.is_loop_header(start_pc) {
@@ -804,24 +1326,25 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             let (ins, next_pc) = (self.insns[pc], pc + 1);
             match ins.op {
                 Op::Nop => {}
-                Op::LoadFast(i) => frame.push_val(frame.load_local(i)?),
+                Op::LoadFast(i) => frame.stack.push(frame.load_local_slot(i)?),
                 Op::LoadFastPair(a, b) => {
-                    frame.push_val(frame.load_local(a)?);
-                    frame.push_val(frame.load_local(b)?);
+                    frame.stack.push(frame.load_local_slot(a)?);
+                    frame.stack.push(frame.load_local_slot(b)?);
                 }
                 Op::StoreFast(i) => {
-                    let v = frame.pop_val()?;
-                    frame.store_local(i, v)?;
+                    let s = frame.pop_slot("STORE_FAST underflow")?;
+                    frame.store_local_slot(i, s)?;
                 }
                 Op::StoreFastPair(a, b) => {
-                    let (v1, v2) = (frame.pop_val()?, frame.pop_val()?);
-                    frame.store_local(a, v1)?;
-                    frame.store_local(b, v2)?;
+                    let s1 = frame.pop_slot("STORE_FAST_PAIR underflow")?;
+                    let s2 = frame.pop_slot("STORE_FAST_PAIR underflow")?;
+                    frame.store_local_slot(a, s1)?;
+                    frame.store_local_slot(b, s2)?;
                 }
                 Op::StoreLoadFast(st, ld) => {
-                    let v = frame.pop_val()?;
-                    frame.store_local(st, v)?;
-                    frame.push_val(frame.load_local(ld)?);
+                    let s = frame.pop_slot("STORE_LOAD_FAST underflow")?;
+                    frame.store_local_slot(st, s)?;
+                    frame.stack.push(frame.load_local_slot(ld)?);
                 }
                 Op::LoadConst(idx) => {
                     self.push_py_const(bb, self.meta.const_at(idx), &mut frame)?
@@ -836,50 +1359,10 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     frame.push_with_null(gs, push_null);
                 }
                 Op::LoadAttr(name_idx, load_method) => {
-                    let name = self
-                        .meta
-                        .name_at(name_idx)
-                        .ok_or_else(|| s_err("attr OOB"))?;
-                    let slot = match frame.pop_slot("LOAD_ATTR underflow")? {
-                        StackSlot::Static(StaticSlot::MathMod) => {
-                            let md = CanonicalBuiltins::raw_ptr(&self.canon.math_dict);
-                            let m_eps: Vec<(Arc<WatchedEpoch>, u64)> =
-                                self.watch_dict_key(md, name)?.into_iter().collect();
-                            let attr =
-                                self.lookup_dict(md, name, "math", &m_eps)?.ok_or_else(|| {
-                                    LiftErr::UnsupportedGlobal {
-                                        reason: "math attr missing".into(),
-                                        watched_epochs: m_eps.clone(),
-                                    }
-                                })?;
-                            let mslot = self.canon.math_slot(&attr).ok_or_else(|| {
-                                LiftErr::UnsupportedGlobal {
-                                    reason: "unsupported math attr".into(),
-                                    watched_epochs: m_eps,
-                                }
-                            })?;
-                            StackSlot::Static(mslot)
-                        }
-                        StackSlot::Static(StaticSlot::Builtin(BuiltinKind::Float)) => {
-                            let fd = CanonicalBuiltins::raw_ptr(&self.canon.float_dict);
-                            let attr = self
-                                .lookup_dict(fd, name, "float", &[])?
-                                .ok_or_else(|| s_err("float attr missing"))?;
-                            if !CanonicalBuiltins::is_obj(
-                                &self.canon.float_fromhex_desc,
-                                attr.as_ptr(),
-                            ) {
-                                return Err(s_err("unsupported float attr"));
-                            }
-                            StackSlot::Static(StaticSlot::FloatFromHex)
-                        }
-                        StackSlot::Val(_)
-                        | StackSlot::Tuple(_)
-                        | StackSlot::RangeObj(..)
-                        | StackSlot::RangeIter(..)
-                        | StackSlot::Static(_) => return Err(s_err("LOAD_ATTR non-math")),
-                    };
-                    frame.push_with_null(slot, load_method);
+                    self.exec_load_attr(&mut bb, self.meta, name_idx, load_method, &mut frame, 0)?;
+                }
+                Op::StoreAttr(name_idx) => {
+                    self.exec_store_attr(&mut bb, self.meta, name_idx, &mut frame, 0)?;
                 }
                 Op::BinaryOp(op) => {
                     let (rhs, lhs) = (frame.pop_val()?, frame.pop_val()?);
@@ -1013,7 +1496,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     let (idx, top) = (frame.stack_idx(d, "SWAP OOB")?, frame.stack.len() - 1);
                     frame.stack.swap(top, idx);
                 }
-                Op::Call(argc) => self.emit_call(&mut bb, argc, &mut frame)?,
+                Op::Call(argc) => self.emit_call(&mut bb, argc, &mut frame, 0)?,
                 Op::BuildTuple(n) if n >= 2 => {
                     let mut elems: Vec<ValueId> =
                         (0..n).map(|_| frame.pop_val()).collect::<Result<_, _>>()?;
@@ -1035,6 +1518,8 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                         ),
                         StackSlot::RangeObj(..)
                         | StackSlot::RangeIter(..)
+                        | StackSlot::VirtRef(_)
+                        | StackSlot::BoundMethod(..)
                         | StackSlot::Static(_) => return Err(s_err("unsupported return shape")),
                     };
                     if self.ret_kind.as_ref().is_some_and(|prev| prev != &rk) {
@@ -1072,7 +1557,11 @@ fn op_live(op: CanonicalOp, next: Option<usize>, off: &BTreeMap<u32, usize>) -> 
         Op::LoadFast(a) => (fall, [Some(a), None], nl),
         Op::LoadFastPair(a, b) => (fall, [Some(a), Some(b)], nl),
         Op::Nop | Op::LoadConst(_) | Op::LoadSmallInt(_) | Op::LoadObject(_) => (fall, nl, nl),
-        Op::LoadGlobal(..) | Op::LoadAttr(..) | Op::Call(_) | Op::BuildTuple(_) => (fall, nl, nl),
+        Op::LoadGlobal(..)
+        | Op::LoadAttr(..)
+        | Op::StoreAttr(_)
+        | Op::Call(_)
+        | Op::BuildTuple(_) => (fall, nl, nl),
         Op::BinaryOp(_) | Op::UnaryNeg | Op::UnaryInvert | Op::UnaryNot => (fall, nl, nl),
         Op::CompareOp(_) | Op::ToBool | Op::GetIter | Op::PopIter | Op::PopTop => (fall, nl, nl),
         Op::PushNull | Op::Copy(_) | Op::Swap(_) => (fall, nl, nl),
@@ -1266,19 +1755,52 @@ pub fn is_scalar_candidate(meta: &CodeMeta<'_>) -> bool {
     if !meta.is_plain_scalar_sig() {
         return false;
     }
-    let mut prev_global = false;
+    let (mut prev_global, mut has_global, mut has_instance_attr) = (false, false, false);
     for item in meta.decode() {
         let Ok(ins) = item else { return false };
-        if matches!(ins.op, Op::Unsupported(_) | Op::BuildTuple(0 | 1))
-            || (!prev_global && matches!(ins.op, Op::LoadAttr(..)))
-        {
+        if matches!(ins.op, Op::Unsupported(_) | Op::BuildTuple(0 | 1)) {
             return false;
+        }
+        match ins.op {
+            Op::LoadGlobal(..) => has_global = true,
+            Op::LoadAttr(..) if !prev_global => has_instance_attr = true,
+            Op::StoreAttr(..) => has_instance_attr = true,
+            Op::Nop
+            | Op::LoadFast(_)
+            | Op::LoadFastPair(..)
+            | Op::StoreFast(_)
+            | Op::StoreFastPair(..)
+            | Op::StoreLoadFast(..)
+            | Op::LoadConst(_)
+            | Op::LoadSmallInt(_)
+            | Op::LoadObject(_)
+            | Op::LoadAttr(..)
+            | Op::BinaryOp(_)
+            | Op::UnaryNeg
+            | Op::UnaryInvert
+            | Op::UnaryNot
+            | Op::CompareOp(_)
+            | Op::ToBool
+            | Op::PopJumpIf(..)
+            | Op::PopJumpNone(..)
+            | Op::Jump(..)
+            | Op::GetIter
+            | Op::ForIter(_)
+            | Op::PopIter
+            | Op::PopTop
+            | Op::PushNull
+            | Op::Copy(_)
+            | Op::Swap(_)
+            | Op::Call(_)
+            | Op::BuildTuple(_)
+            | Op::ReturnValue
+            | Op::Unsupported(_) => {}
         }
         if !matches!(ins.op, Op::Nop) {
             prev_global = matches!(ins.op, Op::LoadGlobal(..));
         }
     }
-    true
+    !has_instance_attr || has_global
 }
 
 /// Lift a plain Python function specialized for `arg_types` into a verified [`PrimGraph`].
@@ -1288,7 +1810,7 @@ pub fn lift_function<'py>(
     meta: &CodeMeta<'py>,
     arg_types: &[ValType],
     canon: &CanonicalBuiltins,
-    watch_key: Option<WatchFn>,
+    hooks: Option<LiftHooks>,
 ) -> Result<LiftedFn, LiftErr> {
     if info.has_exception_table != 0 {
         return Err(LiftErr::UnsupportedExceptionTable);
@@ -1321,9 +1843,10 @@ pub fn lift_function<'py>(
     let entry = graph.entry;
     let entry_frame = Frame {
         locals: (0..meta.nlocals())
-            .map(|i| (i < arg_types.len()).then(|| graph.param(entry, i as u16)))
+            .map(|i| (i < arg_types.len()).then(|| StackSlot::Val(graph.param(entry, i as u16))))
             .collect(),
         stack: Vec::new(),
+        virt_objs: BTreeMap::new(),
     };
     let n_insns = insns.len();
     let mut ctx = LiftCtx {
@@ -1336,13 +1859,15 @@ pub fn lift_function<'py>(
         globals_dict,
         builtins_dict,
         canon,
-        watch_key,
+        hooks,
         graph,
         blocks_by_key: BTreeMap::new(),
         header_pins: BTreeMap::new(),
         states_per_pc: vec![0; n_insns],
         worklist: VecDeque::new(),
         watched_epochs: Vec::new(),
+        pinned_refs: Vec::new(),
+        next_virt_id: 0,
         ret_kind: None,
     };
     ctx.emit_jump(entry, 0, &entry_frame, &[])?;

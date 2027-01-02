@@ -4,17 +4,19 @@
 from __future__ import annotations
 
 import array
+import dataclasses
 import importlib
 import math
 import os
 import struct
 import sys
+import threading
 import types
 import unittest
 from collections.abc import Callable
 from typing import Any
 
-from _witness import assert_native_witness
+from _witness import assert_counter_deltas, assert_native_witness
 
 
 def _load_v16() -> Any:
@@ -1004,6 +1006,646 @@ class TestProtocolParity(unittest.TestCase):
         strided_mv.release()
         rw_mv.release()
         self.assertEqual(_snapshot_obj(rw_mv), ("mv", "<released>"))
+
+
+@dataclasses.dataclass(slots=True)
+class _SlotVec2:
+    x: float
+    y: float
+
+
+class _SlotBase:
+    __slots__ = ("a",)
+
+    def __init__(self, a: int) -> None:
+        self.a = a
+
+
+class _SlotEmptyMixin:
+    __slots__ = ()
+
+
+class _SlotMulti(_SlotBase, _SlotEmptyMixin):
+    __slots__ = ("b",)
+
+    def __init__(self, a: int, b: int) -> None:
+        self.a = a
+        self.b = b
+
+
+class _SlotMaybe:
+    __slots__ = ("x",)
+
+    def __init__(self, flag: bool) -> None:
+        if flag:
+            self.x = 7
+
+
+class _SlotUnset:
+    __slots__ = ("x",)
+
+    def __init__(self, _unused: int) -> None:
+        pass
+
+
+class _SlotBadRet:
+    __slots__ = ("x",)
+
+    def __init__(self, x: int):
+        self.x = x
+        return 1  # type: ignore[misc]
+
+
+class _SlotWithDict:
+    __slots__ = ("x", "__dict__")
+
+    def __init__(self, x: int) -> None:
+        self.x = x
+
+
+class _SlotCustomGet:
+    __slots__ = ("x",)
+
+    def __init__(self, x: int) -> None:
+        self.x = x
+
+    def __getattribute__(self, name: str) -> Any:
+        return object.__getattribute__(self, name)
+
+
+class _SlotCustomNew:
+    __slots__ = ("x",)
+
+    def __new__(cls, x: int) -> _SlotCustomNew:
+        inst = object.__new__(cls)
+        inst.x = x + 10
+        return inst
+
+
+class _SlotWithDel:
+    __slots__ = ("x",)
+
+    def __init__(self, x: int) -> None:
+        self.x = x
+
+    def __del__(self) -> None:
+        pass
+
+
+class _SlotNode:
+    __slots__ = ("x", "y")
+
+    def __init__(self, x: int, y: Any) -> None:
+        self.x = x
+        self.y = y
+
+
+class TestSlottedAttr(unittest.TestCase):
+    def setUp(self) -> None:
+        _V16.enable(warmup=1)
+
+    def tearDown(self) -> None:
+        _V16.disable()
+
+    def test_slotted_loop_zero_guards(self) -> None:
+        """Dataclass slots loop compiles natively with zero guards in loop."""
+
+        def slotted_sum(seed: int) -> tuple[float, float]:
+            point = _SlotVec2(seed * 0.125, 0.5)
+            for i in range(64):
+                point.x += point.y
+                point.y = i * 0.125
+            return point.x, point.y
+
+        with _V16.disabled():
+            want = slotted_sum(5)
+        got = slotted_sum(5)
+        self.assertEqual(got, want)
+        info = _V16.inspect(slotted_sum)
+        assert_native_witness(self, info)
+        metrics = info.get("compile_metrics") or {}
+        self.assertEqual(metrics.get("guards_in_loop", -1), 0, info)
+
+    def test_slotted_alias_mutation(self) -> None:
+        """Aliased references to the same virtual instance observe stores."""
+
+        def aliased(a: int, b: int) -> int:
+            p = _SlotNode(a, b)
+            alias = p
+            alias.x = p.x + 10
+            p.y = alias.y * 2
+            return p.x + alias.y
+
+        with _V16.disabled():
+            want = aliased(3, 4)
+        self.assertEqual(aliased(3, 4), want)
+        assert_native_witness(self, _V16.inspect(aliased))
+
+    def test_slotted_multi_inheritance(self) -> None:
+        """Inherited __slots__ descriptors resolve via MRO byte offsets."""
+
+        def run_mi(seed: int) -> int:
+            item = _SlotMulti(seed, 5)
+            acc = 0
+            for i in range(32):
+                item.a += i
+                item.b = (item.b + i) & 1023
+                acc += item.a + item.b
+            return acc
+
+        with _V16.disabled():
+            want = run_mi(9)
+        self.assertEqual(run_mi(9), want)
+        info = _V16.inspect(run_mi)
+        assert_native_witness(self, info)
+        self.assertEqual((info.get("compile_metrics") or {}).get("guards_in_loop", -1), 0, info)
+
+    def test_slotted_nested_and_with_dict(self) -> None:
+        """Nested virtual instances and slot data descriptors with __dict__ work."""
+
+        def nested(seed: int) -> int:
+            outer = _SlotNode(seed, _SlotNode(seed + 1, seed + 2))
+            outer.y.x += 10
+            return outer.x + outer.y.x + outer.y.y
+
+        def hybrid(seed: int) -> int:
+            h = _SlotWithDict(seed)
+            h.x += 5
+            return h.x
+
+        with _V16.disabled():
+            wn = nested(7)
+            wh = hybrid(11)
+        self.assertEqual(nested(7), wn)
+        self.assertEqual(hybrid(11), wh)
+        assert_native_witness(self, _V16.inspect(nested))
+        assert_native_witness(self, _V16.inspect(hybrid))
+
+    def test_slotted_unset_and_rejects(self) -> None:
+        """Unset slots and custom object protocols keep exact stock semantics."""
+
+        def read_unset(n: int) -> Any:
+            return _SlotUnset(n).x
+
+        def call_bad_ret(n: int) -> Any:
+            return _SlotBadRet(n).x
+
+        def call_custom_get(n: int) -> Any:
+            return _SlotCustomGet(n).x
+
+        def call_custom_new(n: int) -> Any:
+            return _SlotCustomNew(n).x
+
+        def call_with_del(n: int) -> Any:
+            return _SlotWithDel(n).x
+
+        def call_maybe(flag: bool) -> Any:
+            return _SlotMaybe(flag).x
+
+        with self.assertRaises(AttributeError):
+            read_unset(1)
+        with self.assertRaises(TypeError):
+            call_bad_ret(1)
+        self.assertEqual(call_custom_get(4), 4)
+        self.assertEqual(call_custom_new(4), 14)
+        self.assertEqual(call_with_del(4), 4)
+        self.assertEqual(call_maybe(True), 7)
+        with self.assertRaises(AttributeError):
+            call_maybe(False)
+
+    def test_slotted_type_mutation_invalid(self) -> None:
+        """Mutating slot descriptor or __init__ invalidates immediately."""
+        local_ns: dict[str, Any] = {}
+        exec(
+            "class Dyn:\n"
+            "    __slots__ = ('x', 'y')\n"
+            "    def __init__(self, x, y):\n"
+            "        self.x = x\n"
+            "        self.y = y\n"
+            "def f(a, b):\n"
+            "    p = Dyn(a, b)\n"
+            "    return p.x + p.y\n",
+            local_ns,
+        )
+        cls, fn = local_ns["Dyn"], local_ns["f"]
+        self.assertEqual(fn(2, 3), 5)
+        before = _V16.inspect(fn)
+        assert_native_witness(self, before)
+
+        orig_init = cls.__init__
+
+        def new_init(self: Any, x: int, y: int) -> None:
+            self.x = x * 10
+            self.y = y
+
+        cls.__init__ = new_init
+        # First call after type mutation retires stale spec; second recompiles natively.
+        self.assertEqual(fn(2, 3), 23)
+        after_retire = _V16.inspect(fn)
+        assert_counter_deltas(self, before, after_retire, native_ok_returns=0, stock_fallbacks=1)
+        self.assertEqual(fn(2, 3), 23)
+        after_recomp = _V16.inspect(fn)
+        assert_counter_deltas(
+            self, after_retire, after_recomp, native_ok_returns=1, stock_fallbacks=0
+        )
+
+        cls.__init__ = orig_init
+        orig_x = cls.x
+        cls.x = property(lambda self: 99, lambda self, v: None)
+        self.assertEqual(fn(2, 3), 102)
+        after_prop = _V16.inspect(fn)
+        assert_counter_deltas(
+            self, after_recomp, after_prop, native_ok_returns=0, stock_fallbacks=1
+        )
+        cls.x = orig_x
+
+    def test_slotted_base_and_code_mut(self) -> None:
+        """Mutating parent class descriptor or __init__.__code__ invalidates."""
+        local_ns: dict[str, Any] = {}
+        exec(
+            "class Parent:\n"
+            "    __slots__ = ('a',)\n"
+            "class Child(Parent):\n"
+            "    __slots__ = ('b',)\n"
+            "    def __init__(self, a, b):\n"
+            "        self.a = a\n"
+            "        self.b = b\n"
+            "def g(a, b):\n"
+            "    c = Child(a, b)\n"
+            "    return c.a + c.b\n",
+            local_ns,
+        )
+        parent, child, fn = local_ns["Parent"], local_ns["Child"], local_ns["g"]
+        self.assertEqual(fn(3, 4), 7)
+        assert_native_witness(self, _V16.inspect(fn))
+
+        orig_a = parent.a
+        parent.a = property(lambda self: 100, lambda self, v: None)
+        self.assertEqual(fn(3, 4), 104)
+        parent.a = orig_a
+
+        def alt_init(self: Any, a: int, b: int) -> None:
+            self.a = a
+            self.b = b * 100
+
+        child.__init__.__code__ = alt_init.__code__
+        self.assertEqual(fn(3, 4), 403)
+
+    def test_slotted_gc_and_thread_race(self) -> None:
+        """Concurrent threads calling slotted constructor + mutations stay exact."""
+
+        def compute(seed: int) -> float:
+            p = _SlotVec2(seed * 0.25, 1.0)
+            for i in range(64):
+                p.x += p.y
+                p.y = i * 0.25
+            return p.x
+
+        errors: list[BaseException] = []
+
+        def worker(tid: int) -> None:
+            try:
+                for k in range(32):
+                    s = tid * 100 + k
+                    with _V16.disabled():
+                        want = compute(s)
+                    got = compute(s)
+                    if got != want:
+                        raise AssertionError((tid, k, got, want))
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+            self.assertFalse(t.is_alive(), "slotted worker thread hung")
+        self.assertEqual(errors, [])
+
+    def test_slotted_dead_loop_alloc(self) -> None:
+        """Per-iteration virtual allocation converges via VirtId GC."""
+
+        def loop_alloc(seed: int) -> float:
+            acc = 0.0
+            for i in range(64):
+                p = _SlotVec2(seed + i * 0.5, i * 0.25)
+                acc += p.x + p.y
+            return acc
+
+        with _V16.disabled():
+            want = loop_alloc(3)
+        self.assertEqual(loop_alloc(3), want)
+        assert_native_witness(self, _V16.inspect(loop_alloc))
+
+    def test_slotted_readonly_rejected(self) -> None:
+        """C member_descriptor with Py_READONLY rejects STORE_ATTR cleanly."""
+        local_ns: dict[str, Any] = {}
+        exec(
+            "class ReadOnlySlot:\n"
+            "    __slots__ = ('x',)\n"
+            "    def __init__(self, x):\n"
+            "        self.x = x\n"
+            "ReadOnlySlot.ro = slice.start\n"
+            "def write_ro(n):\n"
+            "    s = ReadOnlySlot(n)\n"
+            "    s.ro = 9\n"
+            "    return s.x\n",
+            local_ns,
+        )
+        fn = local_ns["write_ro"]
+        with self.assertRaises(TypeError):
+            fn(5)
+        self.assertEqual(_V16.inspect(fn)["native_ok_returns"], 0)
+
+    def test_slotted_new_setattr_del_mut(self) -> None:
+        """Overriding __new__/__setattr__ or deleting a slot invalidates."""
+        local_ns: dict[str, Any] = {}
+        exec(
+            "class Mut:\n"
+            "    __slots__ = ('x',)\n"
+            "    def __init__(self, x):\n"
+            "        self.x = x\n"
+            "def f(n):\n"
+            "    return Mut(n).x\n",
+            local_ns,
+        )
+        cls, fn = local_ns["Mut"], local_ns["f"]
+        self.assertEqual(fn(3), 3)
+        assert_native_witness(self, _V16.inspect(fn))
+
+        cls.__setattr__ = lambda self, k, v: object.__setattr__(self, k, v + 50)
+        self.assertEqual(fn(3), 53)
+        del cls.__setattr__
+        self.assertEqual(fn(3), 3)
+        self.assertEqual(fn(4), 4)
+
+        seen: list[int] = []
+
+        def alt_new(sub_cls: Any, x: int) -> Any:
+            seen.append(x)
+            return object.__new__(sub_cls)
+
+        cls.__new__ = staticmethod(alt_new)
+        self.assertEqual(fn(3), 3)
+        self.assertEqual(seen, [3])
+
+        del cls.x
+        with self.assertRaises(AttributeError):
+            fn(3)
+
+    def test_slotted_empty_init_and_unicode(self) -> None:
+        """Zero-arg object.__init__ and non-ASCII slot names work and invalidate."""
+        local_ns: dict[str, Any] = {}
+        exec(
+            "class Empty:\n"
+            "    __slots__ = ('x',)\n"
+            "def make_empty(n):\n"
+            "    e = Empty()\n"
+            "    e.x = n + 7\n"
+            "    return e.x\n"
+            "def bad_empty(n):\n"
+            "    return Empty(n).x\n"
+            "class Uni:\n"
+            "    __slots__ = ('α',)\n"
+            "    def __init__(self, v):\n"
+            "        self.α = v\n"
+            "def read_uni(n):\n"
+            "    return Uni(n + 1).α\n",
+            local_ns,
+        )
+        self.assertEqual(local_ns["make_empty"](5), 12)
+        assert_native_witness(self, _V16.inspect(local_ns["make_empty"]))
+        with self.assertRaises(TypeError):
+            local_ns["bad_empty"](5)
+        self.assertEqual(_V16.inspect(local_ns["bad_empty"])["native_ok_returns"], 0)
+        self.assertEqual(local_ns["read_uni"](5), 6)
+        assert_native_witness(self, _V16.inspect(local_ns["read_uni"]))
+        local_ns["Uni"].α = property(lambda self: 999, lambda self, v: None)
+        self.assertEqual(local_ns["read_uni"](5), 999)
+
+
+class _PlainProp:
+    def __init__(self, x: int) -> None:
+        self._x = x
+
+    @property
+    def x(self) -> int:
+        return self._x
+
+    @x.setter
+    def x(self, value: int) -> None:
+        self._x = value
+
+    def add_scaled(self, k: int) -> int:
+        return self._x + k * 3
+
+
+class _ReadOnlyProp:
+    def __init__(self, x: int) -> None:
+        self._x = x
+
+    @property
+    def x(self) -> int:
+        return self._x
+
+
+class _WriteOnlyProp:
+    def __init__(self, x: int) -> None:
+        self._x = x
+
+    def _set_x(self, v: int) -> None:
+        self._x = v
+
+    x = property(None, _set_x)
+
+
+class TestSplitDictAndProperty(unittest.TestCase):
+    def setUp(self) -> None:
+        _V16.enable(warmup=1)
+
+    def tearDown(self) -> None:
+        _V16.disable()
+
+    def test_split_dict_property_loop(self) -> None:
+        """Plain split-dict class with @property getter/setter hits 0 loop guards."""
+
+        def prop_loop(seed: int) -> int:
+            obj = _PlainProp(seed)
+            for i in range(64):
+                obj.x = obj.x + i
+            return obj.x
+
+        with _V16.disabled():
+            want = prop_loop(5)
+        self.assertEqual(prop_loop(5), want)
+        info = _V16.inspect(prop_loop)
+        assert_native_witness(self, info)
+        self.assertEqual((info.get("compile_metrics") or {}).get("guards_in_loop", -1), 0, info)
+
+    def test_split_dict_method_and_shadow(self) -> None:
+        """Bound methods inline natively and instance dict shadows method lookup."""
+
+        def call_method(seed: int) -> int:
+            obj = _PlainProp(seed)
+            acc = 0
+            for i in range(32):
+                acc += obj.add_scaled(i & 7)
+                obj.x = obj.x + 1
+            return acc
+
+        def stored_bound(seed: int) -> int:
+            obj = _PlainProp(seed)
+            m = obj.add_scaled
+            obj.x = seed + 10
+            return m(4)
+
+        def shadowed(seed: int) -> int:
+            obj = _PlainProp(seed)
+            obj.add_scaled = seed + 99
+            return obj.add_scaled
+
+        for fn, args in ((call_method, (7,)), (stored_bound, (3,)), (shadowed, (2,))):
+            with _V16.disabled():
+                want = fn(*args)
+            self.assertEqual(fn(*args), want)
+            assert_native_witness(self, _V16.inspect(fn))
+
+    def test_split_dict_prop_mut_invalid(self) -> None:
+        """Mutating property descriptor or fget/fset __code__ invalidates safely."""
+        local_ns: dict[str, Any] = {}
+        exec(
+            "class Box:\n"
+            "    def __init__(self, x):\n"
+            "        self._x = x\n"
+            "    @property\n"
+            "    def x(self):\n"
+            "        return self._x\n"
+            "    @x.setter\n"
+            "    def x(self, v):\n"
+            "        self._x = v\n"
+            "def f(n):\n"
+            "    b = Box(n)\n"
+            "    b.x = b.x + 1\n"
+            "    return b.x\n",
+            local_ns,
+        )
+        cls, fn = local_ns["Box"], local_ns["f"]
+        self.assertEqual(fn(4), 5)
+        before = _V16.inspect(fn)
+        assert_native_witness(self, before)
+
+        def alt_get(self: Any) -> int:
+            return self._x * 10
+
+        cls.x.fget.__code__ = alt_get.__code__
+        # b.x reads 4 * 10 = 40, sets _x = 41, final b.x reads 41 * 10 = 410.
+        self.assertEqual(fn(4), 410)
+        after_retire = _V16.inspect(fn)
+        assert_counter_deltas(self, before, after_retire, native_ok_returns=0, stock_fallbacks=1)
+        self.assertEqual(fn(4), 410)
+        after_recomp = _V16.inspect(fn)
+        assert_counter_deltas(
+            self, after_retire, after_recomp, native_ok_returns=1, stock_fallbacks=0
+        )
+
+        def ro_write(n: int) -> int:
+            r = _ReadOnlyProp(n)
+            r.x = 1  # type: ignore[misc]
+            return r.x
+
+        def wo_read(n: int) -> int:
+            w = _WriteOnlyProp(n)
+            return w.x  # type: ignore[no-any-return]
+
+        with self.assertRaises(AttributeError):
+            ro_write(2)
+        with self.assertRaises(AttributeError):
+            wo_read(2)
+
+        local_ns2: dict[str, Any] = {}
+        exec(
+            "class RetSetter:\n"
+            "    def __init__(self, v):\n"
+            "        self._v = v\n"
+            "    @property\n"
+            "    def v(self):\n"
+            "        return self._v\n"
+            "    @v.setter\n"
+            "    def v(self, val):\n"
+            "        self._v = val + 3\n"
+            "        return 999\n"
+            "def call_ret_setter(n):\n"
+            "    obj = RetSetter(n)\n"
+            "    obj.v = n\n"
+            "    return obj.v\n",
+            local_ns2,
+        )
+        rs_fn = local_ns2["call_ret_setter"]
+        self.assertEqual(rs_fn(4), 7)
+        assert_native_witness(self, _V16.inspect(rs_fn))
+
+        # Non-interned attribute name in co_names must fall back safely rather than miss shadowing.
+        non_intern = ("add_" + "scaled").encode("ascii").decode("ascii")
+        self.assertIsNot(non_intern, sys.intern("add_scaled"))
+
+        def read_shadowed(seed: int) -> Any:
+            obj = _PlainProp(seed)
+            obj.add_scaled = seed + 42
+            return obj.add_scaled
+
+        ni_code = read_shadowed.__code__.replace(co_names=("_PlainProp", non_intern))
+        # CPython 3.15 code.replace() re-interns co_names; py315.c still checks CHECK_INTERNED.
+        self.assertIs(ni_code.co_names[1], sys.intern("add_scaled"))
+        ni_fn = types.FunctionType(ni_code, read_shadowed.__globals__)
+        self.assertEqual(ni_fn(3), 45)
+        assert_native_witness(self, _V16.inspect(ni_fn))
+
+    def test_split_dict_method_mut_and_race(self) -> None:
+        """Replacing a method invalidates and concurrent 3.15t calls stay exact."""
+        local_ns: dict[str, Any] = {}
+        exec(
+            "class Calc:\n"
+            "    def __init__(self, v):\n"
+            "        self.v = v\n"
+            "    def step(self, k):\n"
+            "        return self.v + k\n"
+            "def run(v, k):\n"
+            "    c = Calc(v)\n"
+            "    return c.step(k)\n",
+            local_ns,
+        )
+        cls, fn = local_ns["Calc"], local_ns["run"]
+        self.assertEqual(fn(3, 4), 7)
+        assert_native_witness(self, _V16.inspect(fn))
+        cls.step = lambda self, k: self.v * k
+        self.assertEqual(fn(3, 4), 12)
+
+        def call_prop(s: int, k: int) -> int:
+            obj = _PlainProp(s)
+            return obj.add_scaled(k)
+
+        self.assertEqual(call_prop(5, 2), 11)
+        assert_native_witness(self, _V16.inspect(call_prop))
+        errors: list[BaseException] = []
+
+        def worker(tid: int) -> None:
+            try:
+                for k in range(32):
+                    s = tid * 50 + k
+                    got = call_prop(s, k)
+                    if got != s + k * 3:
+                        raise AssertionError((tid, k, got, s + k * 3))
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+            self.assertFalse(t.is_alive(), "split-dict worker thread hung")
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":
