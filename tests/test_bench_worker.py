@@ -565,6 +565,171 @@ class TestBenchWorker(unittest.TestCase):
         finally:
             v16.disable()
 
+    def test_async_monitoring_retry_contract(self) -> None:
+        """Retry only on early exit; live miss, stale baseline, exhaustion, and timeout fail."""
+        import v16
+        from v16 import debug
+
+        sys.path.insert(0, str(REPO_ROOT / "bench/tools"))
+        try:
+            import audit_conformance
+        finally:
+            sys.path.pop(0)
+
+        def snap(nat: int, fb: int, deopt: int, cuts: int) -> dict[str, object]:
+            return {
+                "compiled": True,
+                "native_ok_returns": nat,
+                "stock_fallbacks": fb,
+                "deopt_exits": deopt,
+                "compile_metrics": {"cutpoint_hits": cuts},
+            }
+
+        def make_probe_fn(label: str):
+            def spin_while(n: int) -> int:
+                i = 0
+                acc = 1
+                while i < n:
+                    acc = (acc + i) ^ 3
+                    i += 1
+                return acc
+
+            def spin_for(n: int) -> int:
+                acc = 1
+                for i in range(n):
+                    acc = (acc + i) ^ 3
+                return acc
+
+            return spin_while if label == "spin_while" else spin_for
+
+        def run_case(
+            label: str,
+            schedule: list[tuple[bool, str]],
+            inspect_seq: list[dict[str, object]],
+            *,
+            run_n: int = 80_000_000,
+        ) -> list[int]:
+            # Each entry: (alive_at_enable, outcome) with outcome in {"miss", "hit", "hang"}.
+            real_fn = make_probe_fn(label)
+            saved_cb: list[object] = [None]
+            seen_ns: list[int] = []
+            idx = [0]
+            real_set_events = sys.monitoring.set_events
+
+            class _Driver:
+                __code__ = real_fn.__code__
+
+                def __call__(self, n_arg: int) -> int:
+                    if idx[0] == 0:
+                        return 0
+                    seen_ns.append(n_arg)
+                    cur_entry = schedule[idx[0] - 1]
+                    if cur_entry[1] == "hit" and n_arg != 32:
+                        cb = saved_cb[0]
+                        assert cb is not None
+                        for _ in range(64):
+                            cb(real_fn.__code__, 1)  # type: ignore[operator]
+                    return 0
+
+            driver = _Driver()
+
+            class _FakeThread:
+                def __init__(self, target: object, daemon: bool = True) -> None:
+                    self._target = target
+                    self._entry = schedule[idx[0]]
+                    idx[0] += 1
+                    self._joined = False
+
+                def start(self) -> None:
+                    if self._entry[1] == "miss":
+                        self._target()  # type: ignore[operator]
+
+                def join(self, timeout: float | None = None) -> None:
+                    self._joined = True
+                    if self._entry[1] == "hit":
+                        self._target()  # type: ignore[operator]
+
+                def is_alive(self) -> bool:
+                    return self._entry[0] if not self._joined else (self._entry[1] == "hang")
+
+            class _FakeStarted:
+                def set(self) -> None:
+                    pass
+
+                def wait(self, timeout: float | None = None) -> bool:
+                    return True
+
+            def capture_cb(_tid: int, _ev: int, cb: object) -> None:
+                saved_cb[0] = cb
+
+            def noop_events(tid: int, events: int) -> None:
+                if events == 0:
+                    real_set_events(tid, 0)
+
+            with (
+                mock.patch.object(v16, "inspect", side_effect=inspect_seq),
+                mock.patch.object(audit_conformance, "verify_dual_isa_zero_nop", return_value=None),
+                mock.patch.object(audit_conformance, "verify_hot_loop_zero_c_calls", return_value=None),
+                mock.patch.object(audit_conformance.threading, "Thread", _FakeThread),
+                mock.patch.object(audit_conformance.threading, "Event", _FakeStarted),
+                mock.patch.object(audit_conformance.time, "sleep", return_value=None),
+                mock.patch.object(sys.monitoring, "register_callback", side_effect=capture_cb),
+                mock.patch.object(sys.monitoring, "set_events", side_effect=noop_events),
+            ):
+                audit_conformance._check_async_monitoring_interrupt(
+                    v16, debug, driver, label, run_n=run_n
+                )
+            return seen_ns
+
+        for label in ("spin_while", "spin_for"):
+            # 1. Worker alive at enable that misses must fail on attempt 1 even if attempt 2 would hit.
+            with self.subTest(loop=label, case="live_miss_no_retry"):
+                with self.assertRaisesRegex(AssertionError, r"attempts=1.*n=80000000.*alive_at_enable=True"):
+                    run_case(
+                        label,
+                        [(True, "miss"), (True, "hit")],
+                        [snap(3, 0, 0, 0), snap(3, 0, 0, 0), snap(3, 1, 0, 1)],
+                    )
+            # 2. Early exit retries with doubled n and fresh baseline; valid attempt 2 passes.
+            with self.subTest(loop=label, case="early_retry_recovers"):
+                seen = run_case(
+                    label,
+                    [(False, "miss"), (True, "hit")],
+                    [
+                        snap(3, 0, 0, 0),  # warmup
+                        snap(3, 0, 0, 0),  # attempt 1 before
+                        snap(3, 0, 0, 5),  # attempt 2 fresh before
+                        snap(3, 1, 0, 6),  # after: fb=+1 cut=+1
+                        snap(3, 1, 0, 6),  # recovery before
+                        snap(4, 1, 0, 6),  # recovery after
+                    ],
+                )
+                self.assertEqual(seen, [80_000_000, 160_000_000, 32, 32], f"{label}: seen={seen!r}")
+            # 3. Early exit followed by bad final accounting still fails on the exact delta error.
+            with self.subTest(loop=label, case="early_retry_bad_delta"):
+                with self.assertRaisesRegex(AssertionError, r"stock_fallbacks delta=0.*cutpoint_hits delta=1"):
+                    run_case(
+                        label,
+                        [(False, "miss"), (True, "hit")],
+                        [snap(3, 0, 0, 0), snap(3, 0, 0, 0), snap(3, 0, 0, 5), snap(3, 0, 0, 6)],
+                    )
+            # 4. Exhaustion stops cleanly after exactly 4 attempts at 640_000_000.
+            with self.subTest(loop=label, case="exhaust_four_attempts"):
+                with self.assertRaisesRegex(AssertionError, r"attempts=4.*n=640000000.*alive_at_enable=False"):
+                    run_case(
+                        label,
+                        [(False, "miss")] * 5,
+                        [snap(3, 0, 0, 0)] * 6,
+                    )
+            # 5. Timeout after one early finish identifies loop, attempt 2, n=160000000, and 3s limit.
+            with self.subTest(loop=label, case="timeout_attempt_2_diag"):
+                with self.assertRaisesRegex(AssertionError, rf"{label}.*attempt=2.*n=160000000.*hung > 3s"):
+                    run_case(
+                        label,
+                        [(False, "miss"), (True, "hang")],
+                        [snap(3, 0, 0, 0)] * 4,
+                    )
+
     def test_ood_rejects_bad_counters(self) -> None:
         """OOD generalization rejects missing or bool counters on both sum_while and sum_for."""
         import v16

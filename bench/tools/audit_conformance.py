@@ -287,20 +287,29 @@ def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_00
         before_fb = _require_counter_int(before, 'stock_fallbacks', f'{label}.before')
         before_nat = _require_counter_int(before, 'native_ok_returns', f'{label}.before')
         tool_reserved = False
+        alive_at_enable = False
         worker = threading.Thread(target=runner, daemon=True)
         # Start the worker before reserving a monitoring tool id; registering a tool
         # name alone counts as an observer in py315.c and forces stock entry.
         worker.start()
         try:
-            assert started.wait(timeout=2.0), f'{label} worker failed to start'
+            assert started.wait(timeout=2.0), (
+                f'{label} worker failed to start (attempt={attempts}, n={cur_n})'
+            )
             time.sleep(0.002)
             sys.monitoring.use_tool_id(tool, f'v16-safepoint-{label}')
             tool_reserved = True
             sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, _on_line)
             sys.monitoring.set_local_events(tool, fn.__code__, sys.monitoring.events.LINE)
+            # Only retry if the worker already exited before LINE monitoring was activated;
+            # a worker still running under active LINE events that misses must fail immediately.
+            alive_at_enable = worker.is_alive()
             sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
             worker.join(timeout=3.0)
-            assert not worker.is_alive(), f'{label} ignored async eval_breaker / safepoint_poll (hung > 3s)'
+            assert not worker.is_alive(), (
+                f'{label} ignored async eval_breaker / safepoint_poll '
+                f'(attempt={attempts}, n={cur_n}, hung > 3s)'
+            )
         finally:
             if tool_reserved:
                 sys.monitoring.set_events(tool, 0)
@@ -311,7 +320,7 @@ def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_00
                 worker.join(timeout=1.0)
         if err:
             raise err[0]
-        if hits or stopped[0] or cur_n >= max_n or attempts >= 4:
+        if hits or stopped[0] or alive_at_enable or cur_n >= max_n or attempts >= 4:
             break
         cur_n = min(cur_n * 2, max_n)
     after = v16.inspect(fn)
@@ -321,9 +330,12 @@ def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_00
     nat_delta = _require_counter_int(after, 'native_ok_returns', f'{label}.after') - before_nat
     assert len(hits) > 0, (
         f'{label} never responded to live async sys.monitoring LINE events '
-        f'(attempts={attempts}, max_n={cur_n})'
+        f'(attempts={attempts}, n={cur_n}, max_n={max_n}, alive_at_enable={alive_at_enable})'
     )
-    assert stopped[0], f'{label} returned normally without propagating _StopSpin (hits={len(hits)})'
+    assert stopped[0], (
+        f'{label} returned normally without propagating _StopSpin '
+        f'(attempt={attempts}, n={cur_n}, hits={len(hits)})'
+    )
     assert cut_delta > deopt_delta, (
         f'{label} did not interrupt a native loop via safepoint poll '
         f'(cutpoint_hits delta={cut_delta}, deopt_exits delta={deopt_delta}, hits={len(hits)})'
