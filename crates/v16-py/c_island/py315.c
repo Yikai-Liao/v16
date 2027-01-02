@@ -1,13 +1,25 @@
 // SPDX-License-Identifier: MIT
 // Sole Py_BUILD_CORE translation unit for CPython 3.15 / 3.15t (defined via build.rs).
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define PY_SSIZE_T_CLEAN
 
 #include "v16_py_island.h"
 
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#ifdef __linux__
+#include <link.h>
+#endif
 #include <opcode.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #pragma GCC diagnostic push
@@ -385,12 +397,16 @@ typedef struct V16HotSlot {
     V16JitEntry        entry;
     _Atomic(uint64_t) *counters;
     uint64_t           sig_bits;
+    PyObject          *exact_mod_key;
     uint16_t           ret_tags;
     uint8_t            arity;
     uint8_t            ret_arity;
     uint8_t            has_safepoint;
-    uint8_t            _padding[19];
+    uint8_t            exact_mod_builtin;
+    uint8_t            _padding[10];
 } V16HotSlot;
+
+_Static_assert(sizeof(V16HotSlot) == 64, "V16HotSlot must fit in one 64-byte cache line");
 
 _Alignas(64) static V16HotSlot g_hot_cache[256];
 static uint64_t    g_hot_epoch = 1u;
@@ -450,7 +466,9 @@ static V16_NOINLINE PyObject *trampoline_wide(
         const uintptr_t key = (uintptr_t)func;
         const V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig, (uint8_t)nargs)];
         if (slot->epoch == g_hot_epoch && slot->func_key == key &&
-            slot->arity == (uint8_t)nargs && slot->sig_bits == sig) {
+            slot->arity == (uint8_t)nargs && slot->sig_bits == sig &&
+            (slot->exact_mod_key == NULL ||
+             v16_fn_binding_is_exact_module(func, slot->exact_mod_key, slot->exact_mod_builtin))) {
             const uintptr_t *eb_ptr = NULL;
             uint64_t clean_val = 0u;
             if (!slot->has_safepoint || v16_eval_breaker_snapshot(&eb_ptr, &clean_val)) {
@@ -500,7 +518,11 @@ static PyObject *vectorcall_trampoline(
                 const uintptr_t key = (uintptr_t)func;
                 const V16HotSlot *slot = &g_hot_cache[hot_slot_idx(key, sig, (uint8_t)nargs)];
                 if (slot->epoch == g_hot_epoch && slot->func_key == key &&
-                    slot->arity == (uint8_t)nargs && slot->sig_bits == sig) {
+                    slot->arity == (uint8_t)nargs && slot->sig_bits == sig &&
+                    (slot->exact_mod_key == NULL ||
+                     v16_fn_binding_is_exact_module(
+                         func, slot->exact_mod_key, slot->exact_mod_builtin
+                     ))) {
                     const uintptr_t *eb_ptr = NULL;
                     uint64_t clean_val = 0u;
                     if (!slot->has_safepoint || v16_eval_breaker_snapshot(&eb_ptr, &clean_val)) {
@@ -553,7 +575,8 @@ void v16_hot_bump(void) {
 
 void v16_hot_put(
     uintptr_t key, uint64_t sig, uint8_t arity, V16JitEntry entry, void *counters,
-    uint16_t ret_tags, uint8_t ret_arity, uint8_t has_safepoint
+    uint16_t ret_tags, uint8_t ret_arity, uint8_t has_safepoint,
+    PyObject *exact_mod_key, uint8_t exact_mod_builtin
 ) {
 #ifndef Py_GIL_DISABLED
     g_hot_cache[hot_slot_idx(key, sig, arity)] = (V16HotSlot){
@@ -562,13 +585,16 @@ void v16_hot_put(
         .entry = entry,
         .counters = (_Atomic(uint64_t) *)counters,
         .sig_bits = sig,
+        .exact_mod_key = exact_mod_key,
         .ret_tags = ret_tags,
         .arity = arity,
         .ret_arity = ret_arity,
         .has_safepoint = has_safepoint,
+        .exact_mod_builtin = exact_mod_builtin,
     };
 #else
-    (void)(key + sig + arity + ret_tags + ret_arity + has_safepoint + (uintptr_t)entry + (uintptr_t)counters);
+    (void)(key + sig + arity + ret_tags + ret_arity + has_safepoint + exact_mod_builtin +
+           (uintptr_t)entry + (uintptr_t)counters + (uintptr_t)exact_mod_key);
 #endif
 }
 
@@ -633,22 +659,276 @@ int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val) {
 // A module attribute can be replaced before the first JIT call. Identify the
 // implementation by its entry in the owning extension's method table instead.
 const char *v16_module_method(PyObject *obj, PyObject *owner, const char *module) {
-    if (!PyCFunction_CheckExact(obj)) return NULL;
+    if (obj == NULL || owner == NULL || module == NULL || !PyCFunction_CheckExact(obj))
+        return NULL;
     PyObject *self = PyCFunction_GET_SELF(obj);
-    if (self == NULL || (owner != NULL && self != owner) || !PyModule_CheckExact(self)) return NULL;
+    if (self == NULL || self != owner || !PyModule_CheckExact(self)) return NULL;
     PyModuleDef *def = PyModule_GetDef(self);
-    if (def == NULL || def->m_methods == NULL || strcmp(def->m_name, module) != 0) return NULL;
+    if (def == NULL || def->m_name == NULL || def->m_methods == NULL ||
+        strcmp(def->m_name, module) != 0)
+        return NULL;
     for (PyMethodDef *m = def->m_methods; m->ml_name != NULL; ++m) {
         if (m == ((PyCFunctionObject *)obj)->m_ml) return m->ml_name;
     }
     return NULL;
 }
 
+static PyObject *encode_fs_wchar_obj(const wchar_t *w) {
+    if (w == NULL) return NULL;
+    PyObject *u = PyUnicode_FromWideChar(w, -1);
+    if (u == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    PyObject *b = PyUnicode_EncodeFSDefault(u);
+    Py_DECREF(u);
+    if (b == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    if (PyBytes_GET_SIZE(b) <= 0) {
+        Py_DECREF(b);
+        return NULL;
+    }
+    return b;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static char *alloc_fmt(const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        va_end(ap2);
+        return NULL;
+    }
+    const size_t cap = (size_t)n + 1u;
+    char *buf = malloc(cap);
+    if (buf != NULL && vsnprintf(buf, cap, fmt, ap2) != n) {
+        free(buf);
+        buf = NULL;
+    }
+    va_end(ap2);
+    return buf;
+}
+
+static int format_math_lookup_paths(
+    const char *prefix, const char *plat, int major, int minor,
+    const char *abi_thread, const char *abi_debug, char **dir_out, char **pfx_out
+) {
+    *dir_out = NULL;
+    *pfx_out = NULL;
+    if (prefix == NULL || plat == NULL || abi_thread == NULL || abi_debug == NULL) return 0;
+    char *dir = alloc_fmt(
+        "%s/%s/python%d.%d%s/lib-dynload", prefix, plat, major, minor, abi_thread
+    );
+    char *pfx = alloc_fmt("math.cpython-%d%d%s%s-", major, minor, abi_thread, abi_debug);
+    if (dir == NULL || pfx == NULL) {
+        free(dir);
+        free(pfx);
+        return 0;
+    }
+    *dir_out = dir;
+    *pfx_out = pfx;
+    return 1;
+}
+
+static int has_suffix(const char *s, const char *suffix) {
+    const size_t n = strlen(s), m = strlen(suffix);
+    return n >= m && strcmp(s + (n - m), suffix) == 0;
+}
+
+// Identify genuine stdlib math strictly by matching the already-loaded PyModuleDef's
+// originating loaded image base (`dladdr` vs `PyImport_Inittab` for built-in math, or
+// `dlopen(..., RTLD_NOLOAD)` link_map/dli_fbase for lib-dynload extensions). Returns:
+//   1 = verified stdlib math, 0 = verified non-math, -1 = transient lookup failure (retry).
+static int math_def_matches_runtime(PyModuleDef *def) {
+    if (def == NULL || def->m_name == NULL || strcmp(def->m_name, "math") != 0) return 0;
+    static _Atomic(PyModuleDef *) g_math_def = NULL;
+    if (def == atomic_load_explicit(&g_math_def, memory_order_acquire)) return 1;
+    Dl_info info = {0};
+    if (!dladdr((const void *)def, &info) || info.dli_fbase == NULL) return 0;
+    int matched = 0;
+    int transient = 0;
+    for (struct _inittab *t = PyImport_Inittab; t != NULL && t->name != NULL; ++t) {
+        if (strcmp(t->name, "math") == 0 && t->initfunc != NULL) {
+            void *init_ptr = NULL;
+            memcpy(&init_ptr, &t->initfunc, sizeof(init_ptr));
+            Dl_info bi = {0};
+            if (dladdr(init_ptr, &bi) && bi.dli_fbase == info.dli_fbase) matched = 1;
+            break;
+        }
+    }
+    if (!matched) {
+        PyThreadState *ts = current_tstate();
+        const PyConfig *cfg = (ts != NULL && ts->interp != NULL) ? &ts->interp->config : NULL;
+        PyObject *prefix_b = cfg != NULL ? encode_fs_wchar_obj(cfg->base_exec_prefix) : NULL;
+        PyObject *plat_b = cfg != NULL ? encode_fs_wchar_obj(cfg->platlibdir) : NULL;
+        if (prefix_b == NULL || plat_b == NULL) {
+            transient = (cfg != NULL);
+        } else {
+#ifdef Py_GIL_DISABLED
+            const char *const abi_thread = "t";
+#else
+            const char *const abi_thread = "";
+#endif
+#ifdef Py_DEBUG
+            const char *const abi_debug = "d";
+#else
+            const char *const abi_debug = "";
+#endif
+            char *dir = NULL;
+            char *mod_pfx = NULL;
+            if (!format_math_lookup_paths(
+                    PyBytes_AS_STRING(prefix_b),
+                    PyBytes_AS_STRING(plat_b),
+                    PY_MAJOR_VERSION,
+                    PY_MINOR_VERSION,
+                    abi_thread,
+                    abi_debug,
+                    &dir,
+                    &mod_pfx
+                )) {
+                transient = 1;
+            } else {
+                errno = 0;
+                DIR *dp = opendir(dir);
+                if (dp == NULL) {
+                    if (errno == EMFILE || errno == ENFILE || errno == ENOMEM ||
+                        errno == EAGAIN || errno == EINTR)
+                        transient = 1;
+                } else {
+                    const size_t plen = strlen(mod_pfx);
+                    for (;;) {
+                        errno = 0;
+                        struct dirent *ent = readdir(dp);
+                        if (ent == NULL) {
+                            if (errno != 0) transient = 1;
+                            break;
+                        }
+                        if (strncmp(ent->d_name, mod_pfx, plen) != 0 ||
+                            !has_suffix(ent->d_name, ".so"))
+                            continue;
+                        char *path = alloc_fmt("%s/%s", dir, ent->d_name);
+                        if (path == NULL) {
+                            transient = 1;
+                            break;
+                        }
+                        void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+                        free(path);
+                        if (h == NULL) continue;
+                        int same = 0;
+#ifdef __linux__
+                        struct link_map *lm = NULL;
+                        if (dlinfo(h, RTLD_DI_LINKMAP, &lm) == 0 && lm != NULL)
+                            same = ((const void *)lm->l_addr == info.dli_fbase);
+#else
+                        void *sym = dlsym(h, "PyInit_math");
+                        Dl_info ci = {0};
+                        if (sym != NULL && dladdr(sym, &ci) && ci.dli_fbase == info.dli_fbase)
+                            same = 1;
+#endif
+                        dlclose(h);
+                        if (same) {
+                            matched = 1;
+                            break;
+                        }
+                    }
+                    closedir(dp);
+                }
+            }
+            free(mod_pfx);
+            free(dir);
+        }
+        Py_XDECREF(plat_b);
+        Py_XDECREF(prefix_b);
+    }
+    if (matched) {
+        atomic_store_explicit(&g_math_def, def, memory_order_release);
+        return 1;
+    }
+    return transient ? -1 : 0;
+}
+
+static int is_exact_module_obj(PyObject *obj) {
+#ifdef Py_GIL_DISABLED
+    return obj != NULL &&
+           _Py_atomic_load_ptr_relaxed(&obj->ob_type) == (void *)&PyModule_Type;
+#else
+    return obj != NULL && PyModule_CheckExact(obj);
+#endif
+}
+
+int v16_is_math_module_any(PyObject *obj) {
+    if (obj == NULL || !PyModule_Check(obj)) return 0;
+    return math_def_matches_runtime(PyModule_GetDef(obj));
+}
+
+int v16_is_math_module(PyObject *obj) {
+    if (!is_exact_module_obj(obj)) return 0;
+    return v16_is_math_module_any(obj);
+}
+
+int v16_is_module_data_descr(PyObject *name) {
+    if (name == NULL || !PyUnicode_CheckExact(name)) return 0;
+    PyObject *descr = _PyType_Lookup(&PyModule_Type, name);
+    return descr != NULL && PyDescr_IsData(descr);
+}
+
+int v16_fn_binding_is_exact_module(PyObject *fn, PyObject *key, int from_builtins) {
+    if (fn == NULL || key == NULL || !PyFunction_Check(fn)) return 0;
+    PyFunctionObject *fo = (PyFunctionObject *)fn;
+    PyObject *d = NULL;
+#ifdef Py_GIL_DISABLED
+    Py_BEGIN_CRITICAL_SECTION(fn);
+    d = Py_XNewRef(from_builtins ? fo->func_builtins : fo->func_globals);
+    Py_END_CRITICAL_SECTION();
+#else
+    d = Py_XNewRef(from_builtins ? fo->func_builtins : fo->func_globals);
+#endif
+    if (d == NULL) return 0;
+    PyObject *val = NULL;
+    int rc = v16_dict_lookup(d, key, &val);
+    Py_DECREF(d);
+    if (rc != 1 || val == NULL) return 0;
+    int exact = is_exact_module_obj(val);
+    Py_DECREF(val);
+    return exact;
+}
+
+PyObject *v16_module_dict(PyObject *mod) {
+    if (!is_exact_module_obj(mod)) return NULL;
+    PyObject *d = PyModule_GetDict(mod);
+    if (d == NULL) {
+        PyErr_Clear();
+        return NULL;
+    }
+    return Py_NewRef(d);
+}
+
 uint32_t v16_classify_builtin(PyObject *obj) {
     if (obj == (PyObject *)&PyRange_Type) return V16_BUILTIN_RANGE;
     if (obj == (PyObject *)&PyLong_Type) return V16_BUILTIN_INT;
     if (obj == (PyObject *)&PyFloat_Type) return V16_BUILTIN_FLOAT;
-    const char *name = v16_module_method(obj, NULL, "builtins");
+    PyThreadState *ts = current_tstate();
+    if (ts == NULL || ts->interp == NULL || ts->interp->builtins == NULL ||
+        obj == NULL || !PyCFunction_CheckExact(obj))
+        return V16_BUILTIN_NONE;
+    PyObject *self = Py_XNewRef(PyCFunction_GET_SELF(obj));
+    if (self == NULL || !PyModule_CheckExact(self)) {
+        Py_XDECREF(self);
+        return V16_BUILTIN_NONE;
+    }
+    if (PyModule_GetDict(self) != ts->interp->builtins) {
+        Py_DECREF(self);
+        return V16_BUILTIN_NONE;
+    }
+    const char *name = v16_module_method(obj, self, "builtins");
+    Py_DECREF(self);
     if (name != NULL && strcmp(name, "abs") == 0) return V16_BUILTIN_ABS;
     return V16_BUILTIN_NONE;
 }

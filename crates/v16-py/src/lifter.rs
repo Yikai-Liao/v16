@@ -64,6 +64,8 @@ pub enum LiftErr {
     UnsupportedGlobal {
         reason: String,
         watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+        retry_mods: Option<Arc<dyn ExactModsCheck>>,
+        transient: bool,
     },
     UnsupportedArgTypes(String),
     Structural(String),
@@ -99,8 +101,6 @@ pub struct CanonicalBuiltins {
     pub float_dict: Option<Py<PyAny>>,
     pub float_fromhex_desc: Option<Py<PyAny>>,
     pub float_fromhex_fn: Option<Py<PyAny>>,
-    pub math_mod: Option<Py<PyAny>>,
-    pub math_dict: Option<Py<PyAny>>,
 }
 
 impl CanonicalBuiltins {
@@ -112,11 +112,40 @@ impl CanonicalBuiltins {
         !raw.is_null() && Self::raw_ptr(obj) == raw
     }
 
-    fn math_slot(&self, attr: &pyo3::Bound<'_, PyAny>) -> Option<StaticSlot> {
-        island::classify_math(attr, self.math_mod.as_ref()?).map(|op| match op {
+    fn math_slot(
+        attr: &pyo3::Bound<'_, PyAny>,
+        owner: &pyo3::Bound<'_, PyAny>,
+    ) -> Option<StaticSlot> {
+        island::classify_math(attr, owner).map(|op| match op {
             island::MathOp::Unary(op) => StaticSlot::Math1(op),
             island::MathOp::Binary(op) => StaticSlot::Math2(op),
         })
+    }
+}
+
+/// Opaque binding-key guard checking exact `PyModule_Type` without strong refs or weakrefs.
+pub trait ExactModsCheck: std::fmt::Debug + Send + Sync {
+    fn all_valid(&self, func: *mut PyObj) -> bool;
+    /// Returns `Some((null, false))` for 0, `Some((key_ptr, from_builtins))` for 1, or `None` for >1.
+    fn hot_exact_mod(&self) -> Option<(*mut PyObj, bool)>;
+}
+
+#[derive(Debug)]
+struct ExactMods(Vec<(Py<PyAny>, bool)>);
+
+impl ExactModsCheck for ExactMods {
+    fn all_valid(&self, func: *mut PyObj) -> bool {
+        self.0
+            .iter()
+            .all(|(k, b)| island::fn_binding_is_exact_module(func, k.as_ptr(), *b))
+    }
+
+    fn hot_exact_mod(&self) -> Option<(*mut PyObj, bool)> {
+        match self.0.as_slice() {
+            [] => Some((std::ptr::null_mut(), false)),
+            [(k, b)] => Some((k.as_ptr(), *b)),
+            _ => None,
+        }
     }
 }
 
@@ -124,6 +153,7 @@ pub struct LiftedFn {
     pub graph: PrimGraph,
     pub ret_kind: RetKind,
     pub epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
+    pub exact_mods: Option<Arc<dyn ExactModsCheck>>,
     pub guards_in_loop: u64,
     pub has_safepoint: bool,
 }
@@ -134,7 +164,7 @@ enum StaticSlot {
     StrConst(*mut PyObj),
     Builtin(BuiltinKind),
     FloatFromHex,
-    MathMod,
+    MathMod(usize),
     Math1(Math1),
     Math2(Math2),
     IterTag,
@@ -324,10 +354,21 @@ struct LiftCtx<'a, 'py> {
     states_per_pc: Vec<usize>,
     worklist: VecDeque<(usize, FrameShape, BlockId)>,
     watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    pinned_objs: Vec<pyo3::Bound<'py, PyAny>>,
+    pinned_bindings: Vec<(Py<PyAny>, bool)>,
+    pinned_epochs: Vec<Vec<(Arc<WatchedEpoch>, u64)>>,
     ret_kind: Option<RetKind>,
 }
 
 impl<'a, 'py> LiftCtx<'a, 'py> {
+    fn merge_epochs(dst: &mut Vec<(Arc<WatchedEpoch>, u64)>, src: &[(Arc<WatchedEpoch>, u64)]) {
+        for (ep, snap) in src {
+            if !dst.iter().any(|(e, _)| Arc::ptr_eq(e, ep)) {
+                dst.push((Arc::clone(ep), *snap));
+            }
+        }
+    }
+
     fn val_ty(&self, v: ValueId) -> ValType {
         self.graph.value_types[v]
     }
@@ -613,6 +654,8 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             DictLookup::Unsupported => Err(LiftErr::UnsupportedGlobal {
                 reason: format!("unsupported {what} mapping"),
                 watched_epochs: watched_epochs.to_vec(),
+                retry_mods: None,
+                transient: false,
             }),
         }
     }
@@ -623,32 +666,69 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         name_idx: u32,
         push_null: bool,
     ) -> Result<StackSlot, LiftErr> {
-        let name = self
+        let name_obj = self
             .meta
             .name_at(name_idx)
+            .and_then(|p| island::own_borrowed_obj(self.py, p))
             .ok_or_else(|| s_err("global OOB"))?;
+        let name = name_obj.as_ptr();
         let mut fail_eps: Vec<(Arc<WatchedEpoch>, u64)> = self
             .watch_dict_key(self.globals_dict, name)?
             .into_iter()
             .collect();
-        let obj = match self.lookup_dict(self.globals_dict, name, "globals", &fail_eps)? {
-            Some(o) => o,
-            None => {
-                if let Some(ep) = self.watch_dict_key(self.builtins_dict, name)? {
-                    fail_eps.push(ep);
+        let (obj, from_builtins) =
+            match self.lookup_dict(self.globals_dict, name, "globals", &fail_eps)? {
+                Some(o) => (o, false),
+                None => {
+                    if let Some(ep) = self.watch_dict_key(self.builtins_dict, name)? {
+                        fail_eps.push(ep);
+                    }
+                    let o = self
+                        .lookup_dict(self.builtins_dict, name, "builtins", &fail_eps)?
+                        .ok_or_else(|| LiftErr::UnsupportedGlobal {
+                            reason: "global not found".into(),
+                            watched_epochs: fail_eps.clone(),
+                            retry_mods: None,
+                            transient: false,
+                        })?;
+                    (o, true)
                 }
-                self.lookup_dict(self.builtins_dict, name, "builtins", &fail_eps)?
-                    .ok_or_else(|| LiftErr::UnsupportedGlobal {
-                        reason: "global not found".into(),
-                        watched_epochs: fail_eps.clone(),
-                    })?
-            }
-        };
+            };
         let raw = obj.as_ptr();
         if let Some(b) = island::classify_builtin(&obj) {
-            Ok(StackSlot::Static(StaticSlot::Builtin(b)))
-        } else if CanonicalBuiltins::is_obj(&self.canon.math_mod, raw) {
-            Ok(StackSlot::Static(StaticSlot::MathMod))
+            return Ok(StackSlot::Static(StaticSlot::Builtin(b)));
+        }
+        let mm = island::is_math_module(&obj);
+        if mm == island::MathModMatch::Yes {
+            let idx = match self.pinned_objs.iter().position(|p| p.as_ptr() == raw) {
+                Some(i) => i,
+                None => {
+                    let i = self.pinned_objs.len();
+                    self.pinned_objs.push(obj);
+                    self.pinned_bindings.push((name_obj, from_builtins));
+                    self.pinned_epochs.push(Vec::new());
+                    i
+                }
+            };
+            Self::merge_epochs(&mut self.pinned_epochs[idx], &fail_eps);
+            Ok(StackSlot::Static(StaticSlot::MathMod(idx)))
+        } else if let any_mm @ (island::MathModMatch::Yes | island::MathModMatch::Retry) =
+            if mm == island::MathModMatch::Retry {
+                mm
+            } else {
+                island::is_math_module_any(&obj)
+            }
+        {
+            let transient = any_mm == island::MathModMatch::Retry;
+            let retry_mods = Some(
+                Arc::new(ExactMods(vec![(name_obj, from_builtins)])) as Arc<dyn ExactModsCheck>
+            );
+            Err(LiftErr::UnsupportedGlobal {
+                reason: "math module check deferred or class overridden".into(),
+                watched_epochs: fail_eps,
+                retry_mods,
+                transient,
+            })
         } else if !push_null
             && let Some(s) = island::unbox_scalar(raw)
             && !matches!(s, PyScalar::None)
@@ -658,6 +738,8 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             Err(LiftErr::UnsupportedGlobal {
                 reason: "unsupported global object".into(),
                 watched_epochs: fail_eps,
+                retry_mods: None,
+                transient: false,
             })
         }
     }
@@ -765,7 +847,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             StaticSlot::NoneConst
             | StaticSlot::StrConst(_)
             | StaticSlot::FloatFromHex
-            | StaticSlot::MathMod
+            | StaticSlot::MathMod(_)
             | StaticSlot::IterTag
             | StaticSlot::Null => {
                 return Err(s_err("unsupported call target or arity"));
@@ -836,28 +918,48 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                     frame.push_with_null(gs, push_null);
                 }
                 Op::LoadAttr(name_idx, load_method) => {
-                    let name = self
+                    let name_obj = self
                         .meta
                         .name_at(name_idx)
+                        .and_then(|p| island::own_borrowed_obj(self.py, p))
                         .ok_or_else(|| s_err("attr OOB"))?;
+                    let name = name_obj.as_ptr();
                     let slot = match frame.pop_slot("LOAD_ATTR underflow")? {
-                        StackSlot::Static(StaticSlot::MathMod) => {
-                            let md = CanonicalBuiltins::raw_ptr(&self.canon.math_dict);
-                            let m_eps: Vec<(Arc<WatchedEpoch>, u64)> =
-                                self.watch_dict_key(md, name)?.into_iter().collect();
-                            let attr =
-                                self.lookup_dict(md, name, "math", &m_eps)?.ok_or_else(|| {
-                                    LiftErr::UnsupportedGlobal {
-                                        reason: "math attr missing".into(),
-                                        watched_epochs: m_eps.clone(),
-                                    }
+                        StackSlot::Static(StaticSlot::MathMod(idx)) => {
+                            let md = island::module_dict(self.py, &self.pinned_objs[idx])
+                                .ok_or_else(|| LiftErr::UnsupportedGlobal {
+                                    reason: "missing math dict".into(),
+                                    watched_epochs: self.pinned_epochs[idx].clone(),
+                                    retry_mods: None,
+                                    transient: false,
                                 })?;
-                            let mslot = self.canon.math_slot(&attr).ok_or_else(|| {
-                                LiftErr::UnsupportedGlobal {
+                            let mut m_eps = self.pinned_epochs[idx].clone();
+                            if let Some(ep) = self.watch_dict_key(md.as_ptr(), name)? {
+                                Self::merge_epochs(&mut m_eps, &[ep]);
+                            }
+                            if island::is_module_data_descr(name) {
+                                return Err(LiftErr::UnsupportedGlobal {
+                                    reason: "module data descriptor".into(),
+                                    watched_epochs: m_eps,
+                                    retry_mods: None,
+                                    transient: false,
+                                });
+                            }
+                            let attr = self
+                                .lookup_dict(md.as_ptr(), name, "math", &m_eps)?
+                                .ok_or_else(|| LiftErr::UnsupportedGlobal {
+                                    reason: "math attr missing".into(),
+                                    watched_epochs: m_eps.clone(),
+                                    retry_mods: None,
+                                    transient: false,
+                                })?;
+                            let mslot = CanonicalBuiltins::math_slot(&attr, &self.pinned_objs[idx])
+                                .ok_or_else(|| LiftErr::UnsupportedGlobal {
                                     reason: "unsupported math attr".into(),
                                     watched_epochs: m_eps,
-                                }
-                            })?;
+                                    retry_mods: None,
+                                    transient: false,
+                                })?;
                             StackSlot::Static(mslot)
                         }
                         StackSlot::Static(StaticSlot::Builtin(BuiltinKind::Float)) => {
@@ -1343,6 +1445,9 @@ pub fn lift_function<'py>(
         states_per_pc: vec![0; n_insns],
         worklist: VecDeque::new(),
         watched_epochs: Vec::new(),
+        pinned_objs: Vec::new(),
+        pinned_bindings: Vec::new(),
+        pinned_epochs: Vec::new(),
         ret_kind: None,
     };
     ctx.emit_jump(entry, 0, &entry_frame, &[])?;
@@ -1357,10 +1462,13 @@ pub fn lift_function<'py>(
         .insts
         .values()
         .any(|i| matches!(i.op, PrimOp::SafepointPoll {}));
+    let exact_mods: Option<Arc<dyn ExactModsCheck>> = (!ctx.pinned_bindings.is_empty())
+        .then(|| Arc::new(ExactMods(ctx.pinned_bindings)) as Arc<dyn ExactModsCheck>);
     Ok(LiftedFn {
         graph: ctx.graph,
         ret_kind,
         epoch_checks: ctx.watched_epochs,
+        exact_mods,
         guards_in_loop,
         has_safepoint,
     })

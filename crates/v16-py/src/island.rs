@@ -226,6 +226,8 @@ unsafe extern "C" {
         tags: u16,
         ret_arity: u8,
         sp: u8,
+        exact_mod_key: *mut PyObj,
+        exact_mod_builtin: u8,
     );
     fn v16_enter_fast(
         f: *mut PyObj,
@@ -248,6 +250,15 @@ unsafe extern "C" {
         owner: *mut PyObj,
         module: *const c_char,
     ) -> *const c_char;
+    fn v16_is_math_module_any(obj: *mut PyObj) -> c_int;
+    fn v16_is_math_module(obj: *mut PyObj) -> c_int;
+    fn v16_is_module_data_descr(name: *mut PyObj) -> c_int;
+    fn v16_fn_binding_is_exact_module(
+        func: *mut PyObj,
+        key: *mut PyObj,
+        from_builtins: c_int,
+    ) -> c_int;
+    fn v16_module_dict(mod_obj: *mut PyObj) -> *mut PyObj;
     fn v16_classify_builtin(obj: *mut PyObj) -> u32;
     fn v16_fn_get_vectorcall(f: *mut PyObj) -> VectorcallFn;
     fn v16_fn_stock_vectorcall() -> VectorcallFn;
@@ -731,6 +742,7 @@ pub fn is_main_interpreter() -> bool {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments, reason = "mirrors C11 v16_hot_put ABI")]
 pub fn hot_put(
     key: usize,
     sig: (u64, u8),
@@ -738,11 +750,14 @@ pub fn hot_put(
     cnt: *const c_void,
     ret: (u16, u8),
     safepoint: bool,
+    exact_mod_binding: (*mut PyObj, bool),
 ) {
-    // SAFETY: Caller pins live sealed RX `entry` and live `FnCounters`; GIL-only cache slot.
+    // SAFETY: Caller pins live sealed RX `entry`, live `FnCounters`, and live immutable
+    // `exact_mod_binding.0` key string (or NULL) until `hot_bump()`; GIL-only cache slot.
     unsafe {
         let f = std::mem::transmute::<usize, JitEntryFn>(entry);
         let (ret_tags, ret_arity) = ret;
+        let (mod_key, from_builtins) = exact_mod_binding;
         v16_hot_put(
             key,
             sig.0,
@@ -752,6 +767,8 @@ pub fn hot_put(
             ret_tags,
             ret_arity,
             u8::from(safepoint),
+            mod_key,
+            u8::from(from_builtins),
         );
     }
 }
@@ -802,7 +819,57 @@ pub enum MathOp {
     Binary(Math2),
 }
 
-pub fn classify_math(obj: &Bound<'_, PyAny>, owner: &pyo3::Py<PyAny>) -> Option<MathOp> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MathModMatch {
+    No,
+    Yes,
+    Retry,
+}
+
+fn decode_math_match(v: c_int) -> MathModMatch {
+    match v {
+        1 => MathModMatch::Yes,
+        -1 => MathModMatch::Retry,
+        _ => MathModMatch::No,
+    }
+}
+
+pub fn is_math_module_any(obj: &Bound<'_, PyAny>) -> MathModMatch {
+    // SAFETY: `obj` is a pinned live Python object; checks `PyModule_Check` and canonical `PyModuleDef`.
+    decode_math_match(unsafe { v16_is_math_module_any(obj.as_ptr()) })
+}
+
+pub fn is_math_module(obj: &Bound<'_, PyAny>) -> MathModMatch {
+    // SAFETY: `obj` is a pinned live Python object; `v16_is_math_module` checks its exact type and `PyModuleDef`.
+    decode_math_match(unsafe { v16_is_math_module(obj.as_ptr()) })
+}
+
+pub fn is_module_data_descr(name: *mut PyObj) -> bool {
+    // SAFETY: `name` is an owned live `PyObject*`; checks `_PyType_Lookup(&PyModule_Type, name)` + `PyDescr_IsData`.
+    unsafe { v16_is_module_data_descr(name) != 0 }
+}
+
+pub fn own_borrowed_obj(py: Python<'_>, ptr: *mut PyObj) -> Option<pyo3::Py<PyAny>> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller passes a valid borrowed `PyObject*` pinned by active frame metadata.
+    unsafe { Some(Bound::from_borrowed_ptr(py, ptr).unbind()) }
+}
+
+#[inline]
+pub fn fn_binding_is_exact_module(func: *mut PyObj, key: *mut PyObj, from_builtins: bool) -> bool {
+    // SAFETY: `v16_fn_binding_is_exact_module` snapshots the dict under critical section on 3.15t
+    // and checks exact `dict`/`str` lookup without touching module weakrefs.
+    unsafe { v16_fn_binding_is_exact_module(func, key, c_int::from(from_builtins)) == 1 }
+}
+
+pub fn module_dict<'py>(py: Python<'py>, mod_obj: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
+    // SAFETY: `v16_module_dict` returns a new owned strong ref (or NULL with no exception set).
+    unsafe { Bound::from_owned_ptr_or_opt(py, v16_module_dict(mod_obj.as_ptr())) }
+}
+
+pub fn classify_math(obj: &Bound<'_, PyAny>, owner: &Bound<'_, PyAny>) -> Option<MathOp> {
     // SAFETY: Both objects are pinned; the returned name belongs to the immutable
     // method definition held by obj. No borrowed Python reference escapes.
     let name = unsafe {

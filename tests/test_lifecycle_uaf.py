@@ -678,6 +678,118 @@ class TestLifecycleUaf(unittest.TestCase):
         with self.assertRaises(AssertionError):
             _check_mismatch(-6, bad_cp.stdout, bad_cp.stderr)
 
+    def test_math_module_dict_refcount_stable(self) -> None:
+        """Repeated math lifts and reimports must not leak math.__dict__ references."""
+        v16_debug = importlib.import_module("v16.debug")
+        del sys.modules["math"]
+        mod = importlib.import_module("math")
+        orig_sin = mod.sin
+        mod.alt = lambda x: x
+        ns = {"math": mod}
+        exec(
+            "def f_ok(x): return math.sin(x)\n"
+            "def f_miss(x): return math.no_such_attr(x)\n"
+            "def f_bad(x): return math.alt(x)\n",
+            ns,
+        )
+        try:
+            cases = (
+                ("f_ok", ns["f_ok"], (0.0,), True),
+                ("f_miss", ns["f_miss"], (0.0,), False),
+                ("f_bad", ns["f_bad"], (0.0,), False),
+            )
+            # Warm once so any one-time caches settle before measuring the baseline refcount.
+            for label, fn, args, want_ok in cases:
+                rep = v16_debug.dry_run(fn, args)
+                self.assertIn("ok", rep, f"{label}: missing ok in {rep!r}")
+                self.assertIs(
+                    rep["ok"],
+                    want_ok,
+                    f"{label}: args={args!r} expected ok={want_ok!r} actual ok={rep['ok']!r} error={rep.get('error')!r}",
+                )
+            mod_dict = mod.__dict__
+            gc.collect()
+            rc_before = sys.getrefcount(mod_dict)
+            for _ in range(32):
+                for label, fn, args, want_ok in cases:
+                    rep = v16_debug.dry_run(fn, args)
+                    self.assertIn("ok", rep, f"{label}: missing ok in {rep!r}")
+                    self.assertIs(
+                        rep["ok"],
+                        want_ok,
+                        f"{label}: args={args!r} expected ok={want_ok!r} actual ok={rep['ok']!r} error={rep.get('error')!r}",
+                    )
+            gc.collect()
+            self.assertEqual(sys.getrefcount(mod_dict), rc_before)
+            for _ in range(16):
+                del sys.modules["math"]
+                fresh = importlib.import_module("math")
+                fresh_dict = fresh.__dict__
+                gc.collect()
+                fresh_rc = sys.getrefcount(fresh_dict)
+                ns_i: dict[str, Any] = {"math": fresh}
+                exec("def f_i(x): return math.sin(x)\n", ns_i)
+                self.assertEqual(ns_i["f_i"](0.0), 0.0)
+                self.assertEqual(ns_i["f_i"](0.0), 0.0)
+                assert_native_witness(self, _V16.inspect(ns_i["f_i"]), min_calls=1)
+                ns_i.clear()
+                gc.collect()
+                self.assertEqual(sys.getrefcount(fresh_dict), fresh_rc)
+            gc.collect()
+            self.assertEqual(sys.getrefcount(mod_dict), rc_before)
+        finally:
+            del mod.alt
+            mod.sin = orig_sin
+            ns.clear()
+            gc.collect()
+
+    def test_math_weakref_no_pin_or_sig_growth(self) -> None:
+        """Exact-module guards must not bump refcounts per sig or pin detached reimports."""
+        import weakref
+
+        for two_mod in (False, True):
+            with self.subTest(two_mod=two_mod):
+                sys.modules.pop("math", None)
+                m1 = importlib.import_module("math")
+                sys.modules.pop("math", None)
+                m2 = importlib.import_module("math")
+                sys.modules.pop("math", None)
+                wr1, wr2 = weakref.ref(m1), weakref.ref(m2)
+                ns: dict[str, Any] = {"m1": m1, "m2": m2}
+                body = "m1.sin(x) + m2.cos(x)" if two_mod else "m1.sin(x)"
+                exec(f"def fn(x, tag): return {body}\n", ns)
+                fn = ns["fn"]
+                # Warm first spec (float, int) and measure baseline refcounts.
+                fn(0.0, 0)
+                fn(0.0, 0)
+                gc.collect()
+                rc1 = sys.getrefcount(m1)
+                rc2 = sys.getrefcount(m2)
+                wr1_rc = sys.getrefcount(wr1)
+                wr2_rc = sys.getrefcount(wr2)
+                # Compile 3 additional specializations on the same function.
+                for args in ((0, 0), (0.0, 0.0), (True, 0)):
+                    fn(*args)
+                    fn(*args)
+                gc.collect()
+                self.assertEqual(sys.getrefcount(m1), rc1)
+                self.assertEqual(sys.getrefcount(m2), rc2)
+                self.assertEqual(sys.getrefcount(wr1), wr1_rc)
+                self.assertEqual(sys.getrefcount(wr2), wr2_rc)
+                self.assertEqual(weakref.getweakrefcount(m1), 1)
+                self.assertEqual(weakref.getweakrefcount(m2), 1)
+                assert_native_witness(self, _V16.inspect(fn), min_calls=8)
+                # Detach modules while `fn` stays alive and idle: weakrefs must collect!
+                ns["m1"] = None
+                ns["m2"] = None
+                del m1, m2
+                gc.collect()
+                self.assertIsNone(wr1())
+                self.assertIsNone(wr2())
+                del fn
+                ns.clear()
+                gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()

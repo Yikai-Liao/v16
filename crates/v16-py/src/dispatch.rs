@@ -27,8 +27,8 @@ use v16_ir::{
 use crate::ffi_guard;
 use crate::island::{self, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked};
 use crate::lifter::{
-    CanonicalBuiltins, LiftErr, LiftedFn, RetKind, WatchFn, WatchedEpoch, is_scalar_candidate,
-    lift_function,
+    CanonicalBuiltins, ExactModsCheck, LiftErr, LiftedFn, RetKind, WatchFn, WatchedEpoch,
+    is_scalar_candidate, lift_function,
 };
 
 const PY_VECTORCALL_ARGUMENTS_OFFSET: usize = 1usize << (usize::BITS - 1);
@@ -198,6 +198,7 @@ pub struct CompiledFn {
     pub ret_kind: RetKind,
     pub has_safepoint: bool,
     pub epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
+    pub exact_mods: Option<Arc<dyn ExactModsCheck>>,
     pub guards_in_loop: u64,
     pub guards_hoisted_licm: u64,
     pub prim_nodes_initial: u64,
@@ -212,6 +213,10 @@ pub struct CompiledFn {
 
 fn epochs_valid(checks: &[(Arc<WatchedEpoch>, u64)]) -> bool {
     checks.iter().all(|(e, s)| e.load() == *s)
+}
+
+fn exact_mods_valid(mods: &Option<Arc<dyn ExactModsCheck>>, func: *mut PyObj) -> bool {
+    mods.as_ref().is_none_or(|m| m.all_valid(func))
 }
 
 fn graph_intrinsics(graph: &PrimGraph) -> Vec<String> {
@@ -308,6 +313,7 @@ pub struct FnRecord {
     pub specs: Vec<Arc<CompiledFn>>,
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    pub blocked_mods: Option<Arc<dyn ExactModsCheck>>,
     pub blocked_fuel_epoch: Option<u64>,
     pub blocked_size_epoch: u64,
     pub blocked_size_sigs: FlatMap<SigKey, Vec<(Arc<WatchedEpoch>, u64)>>,
@@ -338,13 +344,16 @@ impl FnRecord {
                 .is_some_and(|deps| epochs_valid(deps))
     }
 
-    fn should_compile_sig(&self, budget: &CompileBudget, sig: &SigKey) -> bool {
-        !self.is_blocked()
-            && !self.is_fuel_blocked(budget)
+    fn can_compile_sig(&self, budget: &CompileBudget, sig: &SigKey) -> bool {
+        !self.is_fuel_blocked(budget)
             && !self.is_size_blocked(budget, sig)
             && !self.rejected_sigs.contains(sig)
             && self.specs.len() < MAX_SPECS_PER_FN
             && self.recompiles < MAX_RECOMPILES_PER_FN
+    }
+
+    fn should_compile_sig(&self, budget: &CompileBudget, sig: &SigKey) -> bool {
+        !self.is_blocked() && self.can_compile_sig(budget, sig)
     }
 
     fn record_budget_block(
@@ -426,6 +435,7 @@ impl FnRecord {
         }
         self.qualname.get_or_insert_with(|| qname.to_owned());
         self.blocked_epochs.clear();
+        self.blocked_mods = None;
         self.blocked_fuel_epoch = None;
         self.remove_size_block(budget, &new_c.sig);
         self.rejected_sigs.retain(|s| *s != new_c.sig);
@@ -444,7 +454,9 @@ impl FnRecord {
     }
 
     fn can_hook(&self) -> bool {
-        !self.uncompilable && !self.is_blocked() && self.unsupported_misses < MAX_UNSUPPORTED_MISSES
+        !self.uncompilable
+            && (!self.is_blocked() || self.blocked_mods.is_some())
+            && self.unsupported_misses < MAX_UNSUPPORTED_MISSES
     }
 
     fn code_bytes(&self) -> usize {
@@ -741,10 +753,6 @@ fn ensure_canon(py: Python<'_>) -> &'static CanonicalBuiltins {
     }
     cb.float_fromhex_fn = fl.getattr("fromhex").ok().map(Bound::unbind);
     cb.float_type = Some(fl.into_any().unbind());
-    if let Ok(m) = py.import("math") {
-        cb.math_dict = Some(m.dict().into_any().unbind());
-        cb.math_mod = Some(m.unbind().into_any());
-    }
     eng.canon.get_or_init(|| cb)
 }
 
@@ -1020,9 +1028,16 @@ fn finish_non_ok_exit(
     res
 }
 
-fn retire_stale_specs(rec: &mut FnRecord) -> bool {
+fn retire_stale_specs(rec: &mut FnRecord, retired: &mut Vec<Arc<CompiledFn>>) -> bool {
     let before = rec.specs.len();
-    rec.specs.retain(|s| epochs_valid(&s.epoch_checks));
+    let mut i = 0;
+    while i < rec.specs.len() {
+        if epochs_valid(&rec.specs[i].epoch_checks) {
+            i += 1;
+        } else {
+            retired.push(rec.specs.remove(i));
+        }
+    }
     let dropped = before - rec.specs.len();
     if dropped > 0 {
         engine()
@@ -1124,6 +1139,7 @@ fn build_compiled(
         ret_kind: lifted.ret_kind,
         has_safepoint: lifted.has_safepoint,
         epoch_checks: lifted.epoch_checks,
+        exact_mods: lifted.exact_mods,
         guards_in_loop: lifted.guards_in_loop,
         guards_hoisted_licm: opt.guards_hoisted_licm as u64,
         prim_nodes_initial: opt.nodes_before as u64,
@@ -1145,7 +1161,7 @@ fn record_compile_failure(
     err: LiftErr,
     auto: bool,
 ) -> bool {
-    let (veto, in_verify, wait) = {
+    let (veto, in_verify, wait, dropped_specs) = {
         let mut reg = engine().registry.lock();
         let Some(r) = reg.get_mut(&key) else {
             return false;
@@ -1160,20 +1176,20 @@ fn record_compile_failure(
         match err {
             LiftErr::Structural(_) | LiftErr::UnsupportedExceptionTable => {
                 r.uncompilable = true;
-                if !r.specs.is_empty() {
-                    r.specs.clear();
+                let dropped = std::mem::take(&mut r.specs);
+                if !dropped.is_empty() {
                     island::hot_bump();
                 }
-                (true, in_v, None)
+                (true, in_v, None, dropped)
             }
             // Static per-code liveness DoS ceiling (`MAX_LIVENESS_BYTES`), distinct from dynamic
             // engine budgets (`BuildFail::Budget`); unhooks monsters.
             LiftErr::BudgetExhausted(_) => {
                 if r.specs.is_empty() {
                     r.uncompilable = true;
-                    (true, in_v, None)
+                    (true, in_v, None, Vec::new())
                 } else {
-                    (false, in_v, None)
+                    (false, in_v, None, Vec::new())
                 }
             }
             LiftErr::UnsupportedArgTypes(_) => {
@@ -1184,21 +1200,32 @@ fn record_compile_failure(
                     r.rejected_sigs.push(s);
                 }
                 let unhook = auto && r.bump_unsupported_miss(false);
-                (unhook, in_v, None)
+                (unhook, in_v, None, Vec::new())
             }
-            LiftErr::UnsupportedGlobal { watched_epochs, .. } => {
-                r.recompiles = r.recompiles.saturating_add(1);
+            LiftErr::UnsupportedGlobal {
+                watched_epochs,
+                retry_mods,
+                transient,
+                ..
+            } => {
+                if !transient {
+                    r.recompiles = r.recompiles.saturating_add(1);
+                }
                 if r.recompiles >= MAX_RECOMPILES_PER_FN || watched_epochs.is_empty() {
                     r.uncompilable = true;
-                    (true, in_v, None)
+                    r.blocked_mods = None;
+                    (true, in_v, None, Vec::new())
                 } else {
-                    let wait = (is_gil() && !in_v).then(|| (r.fn_id, watched_epochs.clone()));
+                    let wait = (is_gil() && !in_v && retry_mods.is_none())
+                        .then(|| (r.fn_id, watched_epochs.clone()));
                     r.blocked_epochs = watched_epochs;
-                    (false, in_v, wait)
+                    r.blocked_mods = retry_mods;
+                    (false, in_v, wait, Vec::new())
                 }
             }
         }
     };
+    drop(dropped_specs);
     !in_verify
         && (veto
             || wait.is_some_and(|(fid, eps)| eps.iter().all(|(e, s)| e.wait_if_eq(*s, (key, fid)))))
@@ -1254,13 +1281,14 @@ fn compile_and_install(
         }
     };
     let (mut installed_seq, mut blocked_out, code_bytes) = (None, None, new_c.unit.len());
+    let mut retired = Vec::new();
     let res = {
         let mut reg = eng.registry.lock();
         reg.get_mut(&key).and_then(|r| {
             if r.uncompilable || r.fn_epoch != start_epoch {
                 return None;
             }
-            retire_stale_specs(r);
+            retire_stale_specs(r, &mut retired);
             match r.install_spec(
                 start_epoch,
                 Arc::clone(&new_c),
@@ -1287,6 +1315,7 @@ fn compile_and_install(
             }
         })
     };
+    drop(retired);
     if let Some(ref block) = blocked_out {
         log_budget_block(block);
     }
@@ -1319,6 +1348,8 @@ fn dispatch_slow(
     let (key, eng) = (cf.func as usize, engine());
     let paused = eng.disable_depth.load(Ordering::Acquire) != 0;
     let enabled = eng.enabled.load(Ordering::Acquire);
+    let mut retired = Vec::new();
+    let mut probe_mods: Option<(Arc<dyn ExactModsCheck>, Arc<FnCounters>)> = None;
     let (found, compile_args, orig_vc, restore) = {
         let mut reg = eng.registry.lock();
         if let Some(rec) = reg.get_mut(&key) {
@@ -1341,7 +1372,10 @@ fn dispatch_slow(
                     || (rec.specs.is_empty() && rec.unsupported_misses >= MAX_UNSUPPORTED_MISSES))
             {
                 (None, None, orig, rec.verify_depth == 0)
-            } else if let Some(s) = sig.clone().filter(|_| !retire_stale_specs(rec)) {
+            } else if let Some(s) = sig
+                .clone()
+                .filter(|_| !retire_stale_specs(rec, &mut retired))
+            {
                 if let Some(comp) = rec.specs.iter().find(|c| c.sig == s) {
                     (
                         Some((Arc::clone(comp), Arc::clone(&rec.counters))),
@@ -1356,8 +1390,17 @@ fn dispatch_slow(
                         || rec.verify_depth > 0;
                     if !warm {
                         (None, None, orig, false)
+                    } else if let Some(bm) = rec.blocked_mods.clone().filter(|_| rec.is_blocked()) {
+                        if rec.can_compile_sig(&eng.budget, &s) {
+                            probe_mods = Some((bm, Arc::clone(&rec.counters)));
+                            (None, Some((s, rec.fn_epoch)), orig, false)
+                        } else {
+                            rec.counters.inc(C_FALLBACK);
+                            (None, None, orig, false)
+                        }
                     } else if rec.should_compile_sig(&eng.budget, &s) {
                         rec.blocked_epochs.clear();
+                        rec.blocked_mods = None;
                         rec.blocked_fuel_epoch = None;
                         rec.remove_size_block(&eng.budget, &s);
                         (None, Some((s, rec.fn_epoch)), orig, false)
@@ -1381,6 +1424,23 @@ fn dispatch_slow(
             (None, None, island::fn_stock_vectorcall(), false)
         }
     };
+    drop(retired);
+    if let Some((bm, cnt)) = probe_mods {
+        if !bm.all_valid(cf.func) {
+            cnt.inc(C_FALLBACK);
+            return cf.call_orig(orig_vc);
+        }
+        if let Some((_, ep)) = compile_args
+            && let Some(r) = eng.registry.lock().get_mut(&key)
+            && r.fn_epoch == ep
+            && r.blocked_mods
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &bm))
+        {
+            r.blocked_epochs.clear();
+            r.blocked_mods = None;
+        }
+    }
     let (comp, counters) = match (found, compile_args) {
         (Some(pair), _) => pair,
         (None, Some((s, ep))) => {
@@ -1396,6 +1456,10 @@ fn dispatch_slow(
             return cf.call_orig(orig_vc);
         }
     };
+    if !exact_mods_valid(&comp.exact_mods, cf.func) || !epochs_valid(&comp.epoch_checks) {
+        counters.inc(C_FALLBACK);
+        return cf.call_orig(orig_vc);
+    }
 
     let guard = comp.unit.guard();
     let entry_addr = guard.rx_ptr() as usize;
@@ -1403,10 +1467,15 @@ fn dispatch_slow(
         RetKind::Scalar(ty) => std::slice::from_ref(ty),
         RetKind::Tuple(tys) => tys,
     };
+    let hot_exact = comp
+        .exact_mods
+        .as_ref()
+        .map_or(Some((ptr::null_mut(), false)), |m| m.hot_exact_mod());
     if !explicit
         && nargs <= 32
         && is_gil()
         && ret_types.len() <= 8
+        && let Some(exact_mod_binding) = hot_exact
         && (eng.deopt_state.load(Ordering::Acquire) >> 32) == 0
     {
         let ret_tags = ret_types.iter().enumerate().fold(0u16, |bits, (i, ty)| {
@@ -1421,6 +1490,7 @@ fn dispatch_slow(
             Arc::as_ptr(&counters).cast(),
             (ret_tags, ret_arity),
             comp.has_safepoint,
+            exact_mod_binding,
         );
     }
     let (eb_ptr, clean_val) = if comp.has_safepoint {
@@ -1622,22 +1692,24 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                 drop(rem);
             }
             island::FUNC_EV_INVALIDATE => {
-                let restore = eng.registry.lock().get_mut(&key).map(|r| {
+                let res = eng.registry.lock().get_mut(&key).map(|r| {
                     r.fn_epoch = r.fn_epoch.wrapping_add(1);
-                    if !r.specs.is_empty() {
+                    let dropped = std::mem::take(&mut r.specs);
+                    if !dropped.is_empty() {
                         eng.stat_invalidations
-                            .fetch_add(r.specs.len() as u64, Ordering::Relaxed);
-                        r.specs.clear();
+                            .fetch_add(dropped.len() as u64, Ordering::Relaxed);
                     }
                     r.blocked_epochs.clear();
+                    r.blocked_mods = None;
                     r.clear_budget_blocks();
                     r.rejected_sigs.clear();
                     r.unsupported_misses = 0;
                     r.uncompilable = true;
-                    r.orig_vc
+                    (r.orig_vc, dropped)
                 });
                 island::hot_bump();
-                if let Some(orig_vc) = restore {
+                if let Some((orig_vc, dropped)) = res {
+                    drop(dropped);
                     island::fn_set_vectorcall(fptr, orig_vc);
                 }
             }
@@ -1682,6 +1754,7 @@ extern "C" fn dict_watcher_cb(event: u32, dict: *mut PyObj, key_obj: *mut PyObj)
                         let r = reg.get_mut(&fk)?;
                         (r.fn_id == fid && !r.uncompilable).then(|| {
                             r.blocked_epochs.clear();
+                            r.blocked_mods = None;
                             (fk, hook_vc())
                         })
                     })
@@ -1720,6 +1793,7 @@ pub(crate) fn enable(
             .filter_map(|(&k, r)| {
                 if !r.is_blocked() {
                     r.blocked_epochs.clear();
+                    r.blocked_mods = None;
                 }
                 r.can_hook().then_some((k, hook_vc()))
             })
@@ -1854,9 +1928,10 @@ fn compile_raw(py: Python<'_>, func: *mut PyObj) -> bool {
     let _ = ensure_watchers();
     let budget = &engine().budget;
     let orig = non_hook_vc(island::fn_get_vectorcall(func));
+    let mut retired = Vec::new();
     let (start_epoch, ready, blocked, has_size_blocks) =
         get_or_insert_record(func as usize, orig, |r, _| {
-            retire_stale_specs(r);
+            retire_stale_specs(r, &mut retired);
             (
                 r.fn_epoch,
                 !r.specs.is_empty(),
@@ -1864,6 +1939,7 @@ fn compile_raw(py: Python<'_>, func: *mut PyObj) -> bool {
                 r.blocked_size_epoch == budget.bytes_epoch() && !r.blocked_size_sigs.is_empty(),
             )
         });
+    drop(retired);
     if ready || blocked {
         return ready;
     }
@@ -1953,14 +2029,19 @@ pub(crate) fn inspect<'py>(
     for k in ZERO_METRICS.split(' ') {
         cm.set_item(k, 0u64)?;
     }
+    let spec_active =
+        |s: &CompiledFn| exact_mods_valid(&s.exact_mods, fptr) && epochs_valid(&s.epoch_checks);
     let entries = PyList::empty(py);
+    let mut any_active = false;
     for s in &specs {
+        let active = spec_active(s);
+        any_active |= active;
         let ptys: Vec<_> = s.sig.to_vec().into_iter().map(ValType::name).collect();
-        entries.append(pydict!(py; "param_types" => ptys, "code_bytes" => s.unit.len() as u64, "active" => epochs_valid(&s.epoch_checks)))?;
+        entries.append(pydict!(py; "param_types" => ptys, "code_bytes" => s.unit.len() as u64, "active" => active))?;
     }
     Ok(pydict!(py;
         "schema" => "v16.inspect.v2", "compiled" => !specs.is_empty(),
-        "active" => specs.iter().any(|s| epochs_valid(&s.epoch_checks)),
+        "active" => any_active,
         "vectorcall_bound" => vectorcall_bound, "compile_metrics" => cm,
         "native_ok_returns" => nat, "deopt_exits" => deopt, "stock_fallbacks" => fb,
         "native_calls" => nat, "bailout_calls" => deopt, "guards_in_loop" => guards_in_loop,
@@ -2158,6 +2239,7 @@ mod tests {
             ret_kind: RetKind::Scalar(ValType::I64),
             has_safepoint: false,
             epoch_checks,
+            exact_mods: None,
             guards_in_loop: 0,
             guards_hoisted_licm: 0,
             prim_nodes_initial: 0,

@@ -24,12 +24,1087 @@ def _load_v16() -> Any:
 _V16 = _load_v16()
 
 
+_FAKE_MATH_SRC = """\
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+static PyObject *fake_sin(PyObject *self, PyObject *arg) {
+    (void)self;
+    (void)arg;
+    return PyFloat_FromDouble(999.0);
+}
+static PyMethodDef methods[] = {
+    {"sin", fake_sin, METH_O, NULL},
+    {NULL, NULL, 0, NULL},
+};
+static PyModuleDef_Slot slots[] = {
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+    {0, NULL},
+};
+static struct PyModuleDef def = {
+    PyModuleDef_HEAD_INIT, "math", NULL, 0, methods, slots, NULL, NULL, NULL,
+};
+PyMODINIT_FUNC PyInit_fake_math(void) { return PyModuleDef_Init(&def); }
+PyMODINIT_FUNC PyInit_math(void) { return PyModuleDef_Init(&def); }
+"""
+
+
+def _build_c_ext(
+    tmp: Any, mod_name: str, src: str, file_stem: str | None = None
+) -> Any:
+    import pathlib
+    import subprocess
+    import sys
+    import sysconfig
+
+    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    out = pathlib.Path(tmp) / f"{file_stem or mod_name}{ext_suffix}"
+    link = ["-bundle", "-undefined", "dynamic_lookup"] if sys.platform == "darwin" else ["-shared"]
+    subprocess.run(
+        [
+            "cc",
+            "-fPIC",
+            *link,
+            "-I",
+            sysconfig.get_path("include"),
+            "-x",
+            "c",
+            "-",
+            "-o",
+            str(out),
+        ],
+        input=src,
+        text=True,
+        check=True,
+    )
+    return out
+
+
 class TestContractHonesty(unittest.TestCase):
     def setUp(self) -> None:
         _V16.enable(warmup=1)
 
     def tearDown(self) -> None:
         _V16.disable()
+
+    def test_spoofed_c_modules_not_intrinsics(self) -> None:
+        """Fake builtins/math C extensions and unnamed PyModuleDefs never spoof or crash."""
+        import pathlib
+        import subprocess
+        import sys
+        import sysconfig
+        import tempfile
+        import textwrap
+
+        env_tmp = os.environ.get("TMPDIR", "").strip()
+        if env_tmp and os.path.realpath(env_tmp) not in ("/tmp", "/private/tmp"):
+            scratch = pathlib.Path(env_tmp)
+        else:
+            scratch = pathlib.Path(__file__).resolve().parents[1] / "target" / "tmp"
+        scratch.mkdir(parents=True, exist_ok=True)
+
+        build_ext = _build_c_ext
+        fake_builtins_src = textwrap.dedent("""
+            #define PY_SSIZE_T_CLEAN
+            #include <Python.h>
+            static PyObject *fake_abs(PyObject *self, PyObject *arg) {
+                (void)self;
+                (void)arg;
+                return PyLong_FromLong(-999);
+            }
+            static PyMethodDef forged_ml = {"abs", fake_abs, METH_O, NULL};
+            static PyObject *forged_on_builtins(PyObject *self, PyObject *real_builtins) {
+                (void)self;
+                return PyCFunction_NewEx(&forged_ml, real_builtins, NULL);
+            }
+            static PyMethodDef methods[] = {
+                {"abs", fake_abs, METH_O, NULL},
+                {"forged_on_builtins", forged_on_builtins, METH_O, NULL},
+                {NULL, NULL, 0, NULL},
+            };
+            static PyModuleDef_Slot slots[] = {
+                {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+                {0, NULL},
+            };
+            static struct PyModuleDef def = {
+                PyModuleDef_HEAD_INIT, "builtins", NULL, 0, methods, slots, NULL, NULL, NULL,
+            };
+            PyMODINIT_FUNC PyInit_fake_builtins(void) { return PyModuleDef_Init(&def); }
+        """)
+        fake_math_src = _FAKE_MATH_SRC
+        unnamed_src = textwrap.dedent("""
+            #define PY_SSIZE_T_CLEAN
+            #include <Python.h>
+            static PyObject *unnamed_abs(PyObject *self, PyObject *arg) {
+                (void)self;
+                (void)arg;
+                return PyLong_FromLong(-777);
+            }
+            static struct PyModuleDef def;
+            static PyObject *clear_name(PyObject *self, PyObject *arg) {
+                (void)self;
+                (void)arg;
+                def.m_name = NULL;
+                Py_RETURN_NONE;
+            }
+            static PyMethodDef methods[] = {
+                {"abs", unnamed_abs, METH_O, NULL},
+                {"clear_name", clear_name, METH_NOARGS, NULL},
+                {NULL, NULL, 0, NULL},
+            };
+            static PyModuleDef_Slot slots[] = {
+                {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+                {0, NULL},
+            };
+            static struct PyModuleDef def = {
+                PyModuleDef_HEAD_INIT, "unnamed_mod", NULL, 0, methods, slots, NULL, NULL, NULL,
+            };
+            PyMODINIT_FUNC PyInit_unnamed_mod(void) { return PyModuleDef_Init(&def); }
+        """)
+        script = textwrap.dedent("""
+            import builtins, importlib, importlib.machinery, importlib.util, sys, types
+            def check(label, cond, detail):
+                if not cond:
+                    raise AssertionError(f"{label}: {detail}")
+            def check_eq(label, fn, args, want):
+                got = fn(*args)
+                if type(got) is not type(want) or got != want:
+                    raise AssertionError(f"{label}: fn={fn.__name__} args={args!r} expected={want!r} actual={got!r}")
+            def load(init_name, path):
+                loader = importlib.machinery.ExtensionFileLoader(init_name, path)
+                spec = importlib.util.spec_from_loader(init_name, loader)
+                mod = importlib.util.module_from_spec(spec)
+                loader.exec_module(mod)
+                return mod
+            fb = load("fake_builtins", sys.argv[2])
+            fm = load("fake_math", sys.argv[3])
+            um = load("unnamed_mod", sys.argv[4])
+            um.clear_name()
+            forged_abs = fb.forged_on_builtins(builtins)
+            # Poison sysconfig, importlib.util, and cold sys.modules["math"] BEFORE importing/enabling v16.
+            fake_sc = types.ModuleType("sysconfig")
+            fake_sc.get_config_var = lambda k: sys.argv[5] if k == "DESTSHARED" else sys.argv[6]
+            fake_iu = types.ModuleType("importlib.util")
+            fake_iu.spec_from_loader = lambda name, loader: None
+            fake_iu.module_from_spec = lambda spec: fm
+            sys.modules["sysconfig"] = fake_sc
+            sys.modules["importlib.util"] = fake_iu
+            sys.modules["math"] = fm
+            v16 = importlib.import_module(sys.argv[1])
+            is_ft = hasattr(sys, "_is_gil_enabled") and sys.argv[7] == "ft"
+            if is_ft:
+                check("gil_disabled_pre", sys._is_gil_enabled() is False, "test extension re-enabled GIL")
+            v16.enable(warmup=1)
+            ns_fb = {"abs": fb.abs}
+            exec("def call_fb(x): return abs(x)", ns_fb)
+            ns_fg = {"abs": forged_abs}
+            exec("def call_fg(x): return abs(x)", ns_fg)
+            ns_um = {"abs": um.abs}
+            exec("def call_um(x): return abs(x)", ns_um)
+            ns_um_mod = {"um": um}
+            exec("def call_um_mod(x): return um.abs(x)", ns_um_mod)
+            ns_fm = {"math": fm}
+            exec("def call_fm(x): return math.sin(x)", ns_fm)
+            for _ in range(4):
+                check_eq("fake_builtins", ns_fb["call_fb"], (-7,), -999)
+                check_eq("forged_builtins", ns_fg["call_fg"], (-7,), -999)
+                check_eq("unnamed_mod", ns_um["call_um"], (-7,), -777)
+                check_eq("unnamed_mod_attr", ns_um_mod["call_um_mod"], (-7,), -777)
+                check_eq("fake_math", ns_fm["call_fm"], (0.0,), 999.0)
+            for fn in (
+                ns_fb["call_fb"],
+                ns_fg["call_fg"],
+                ns_um["call_um"],
+                ns_um_mod["call_um_mod"],
+                ns_fm["call_fm"],
+            ):
+                # INTENTIONALLY_UNCOMPILABLE: spoofed/unnamed C modules are not intrinsics
+                info_bad = v16.inspect(fn)
+                check(fn.__name__, info_bad["compiled"] is False, info_bad)
+            # Restoring real math (even with sysconfig blocked as None) must compile natively.
+            sys.modules["sysconfig"] = None
+            del sys.modules["math"]
+            real_math = importlib.import_module("math")
+            ns_rm = {"math": real_math}
+            exec("def call_rm(x): return math.sin(x)", ns_rm)
+            for _ in range(4):
+                check_eq("real_math", ns_rm["call_rm"], (0.0,), 0.0)
+            info = v16.inspect(ns_rm["call_rm"])
+            check(
+                "real_math_native",
+                info["native_ok_returns"] > 0 and info["stock_fallbacks"] == 0 and info["deopt_exits"] == 0,
+                info,
+            )
+            # 5-way same-math join must dedup pinned_objs without hitting state specialization cap.
+            ns_j = {"math": real_math}
+            exec(
+                "def f5_join(x):\\n"
+                "    return (math if x > 0.0 else math if x > -1.0 else math if x > -2.0 else math if x > -3.0 else math).sin(x) + 1.0\\n",
+                ns_j,
+            )
+            v16_debug = importlib.import_module("v16.debug")
+            dr_j = v16_debug.dry_run(ns_j["f5_join"], (0.0,))
+            check("f5_join_ok", dr_j["ok"] is True, dr_j)
+            check("f5_join_sin", "math.sin" in dr_j["lowered_intrinsics"], dr_j)
+            check_eq("f5_join_val", ns_j["f5_join"], (0.0,), 1.0)
+            if is_ft:
+                check("gil_disabled_post", sys._is_gil_enabled() is False, "GIL enabled during test")
+        """)
+        with tempfile.TemporaryDirectory(prefix="v16_spoof_", dir=str(scratch)) as tmp:
+            tdir = pathlib.Path(tmp)
+            ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+            fb_so = build_ext(tdir, "fake_builtins", fake_builtins_src)
+            fm_so = build_ext(tdir, "fake_math", fake_math_src)
+            build_ext(tdir, "math", fake_math_src, file_stem="math")
+            um_so = build_ext(tdir, "unnamed_mod", unnamed_src)
+            ft_tag = "ft" if hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled() else "gil"
+            for mode in ("c_ext", "py_stub"):
+                stub_cmd = (
+                    "import importlib, sys, types\n"
+                    "def check(label, cond, detail):\n"
+                    "    if not cond: raise AssertionError(f'{label}: {detail}')\n"
+                    "def check_eq(label, fn, args, want):\n"
+                    "    got = fn(*args)\n"
+                    "    if type(got) is not type(want) or got != want:\n"
+                    "        raise AssertionError(f'{label}: fn={fn.__name__} args={args!r} expected={want!r} actual={got!r}')\n"
+                    "stub = types.ModuleType('math'); stub.sin = lambda x: 777.0\n"
+                    "sys.modules['math'] = stub; sys.modules['sysconfig'] = None\n"
+                    "v16 = importlib.import_module(sys.argv[1]); v16.enable(warmup=1)\n"
+                    "ns = {'math': stub}; exec('def f(x): return math.sin(x)', ns)\n"
+                    "check_eq('py_stub', ns['f'], (0.0,), 777.0)\n"
+                    "info_s = v16.inspect(ns['f']); check('py_stub_uncompiled', info_s['compiled'] is False, info_s)\n"
+                    "del sys.modules['math']; real_math = importlib.import_module('math')\n"
+                    "ns2 = {'math': real_math}; exec('def g(x): return math.sin(x)', ns2)\n"
+                    "for _ in range(4): check_eq('real_math', ns2['g'], (0.0,), 0.0)\n"
+                    "i = v16.inspect(ns2['g'])\n"
+                    "check('real_math_native', i['native_ok_returns'] > 0 and i['stock_fallbacks'] == 0 and i['deopt_exits'] == 0, i)\n"
+                )
+                cmd = (
+                    [
+                        sys.executable,
+                        "-c",
+                        script,
+                        _V16.__name__,
+                        str(fb_so),
+                        str(fm_so),
+                        str(um_so),
+                        str(tdir),
+                        ext_suffix,
+                        ft_tag,
+                    ]
+                    if mode == "c_ext"
+                    else [sys.executable, "-c", stub_cmd, _V16.__name__]
+                )
+                completed = subprocess.run(cmd, env={**os.environ, "V16": "0"}, check=True, timeout=30)
+                self.assertEqual(completed.returncode, 0)
+
+    def test_math_class_swap_bypasses_native(self) -> None:
+        """Mutating either math.__class__ after warmup bypasses native code and recovers cleanly."""
+        import subprocess
+        import sys
+        import textwrap
+
+        script = textwrap.dedent("""
+            import importlib, sys, types
+            def check(label, cond, detail):
+                if not cond:
+                    raise AssertionError(f"{label}: {detail}")
+            def check_eq(label, fn, args, want):
+                got = fn(*args)
+                if type(got) is not type(want) or got != want:
+                    raise AssertionError(f"{label}: fn={fn.__name__} args={args!r} expected={want!r} actual={got!r}")
+            def check_delta(label, before, after, nat, fb, deopt=0):
+                got = (
+                    after["native_ok_returns"] - before["native_ok_returns"],
+                    after["stock_fallbacks"] - before["stock_fallbacks"],
+                    after["deopt_exits"] - before["deopt_exits"],
+                )
+                want = (nat, fb, deopt)
+                if got != want:
+                    raise AssertionError(f"{label}: delta expected={want} actual={got} before={before} after={after}")
+            class SubMod(types.ModuleType):
+                def __getattribute__(self, name):
+                    if name in ("sin", "cos"):
+                        return lambda x: 999.0
+                    return super().__getattribute__(name)
+            v16 = importlib.import_module(sys.argv[1])
+            v16.enable(warmup=1)
+            for swap_idx in (0, 1):
+                sys.modules.pop("math", None)
+                m1 = importlib.import_module("math")
+                sys.modules.pop("math", None)
+                m2 = importlib.import_module("math")
+                ns = {"m1": m1, "m2": m2}
+                exec("def one_mod(x): return m1.sin(x)\\ndef two_mod(x): return m1.sin(x) + m2.cos(x)", ns)
+                z1, z2 = v16.inspect(ns["one_mod"]), v16.inspect(ns["two_mod"])
+                for _ in range(4):
+                    check_eq(f"warm_one_{swap_idx}", ns["one_mod"], (0.0,), 0.0)
+                    check_eq(f"warm_two_{swap_idx}", ns["two_mod"], (0.0,), 1.0)
+                i1, i2 = v16.inspect(ns["one_mod"]), v16.inspect(ns["two_mod"])
+                check(f"warm_one_active_{swap_idx}", i1["active"] is True, i1)
+                check(f"warm_two_active_{swap_idx}", i2["active"] is True, i2)
+                check_delta(f"warm_one_{swap_idx}", z1, i1, 4, 0)
+                check_delta(f"warm_two_{swap_idx}", z2, i2, 4, 0)
+                target = m1 if swap_idx == 0 else m2
+                want_one = 999.0 if swap_idx == 0 else 0.0
+                want_two = 1000.0 if swap_idx == 0 else 999.0
+                # Single-module path exercises GIL hot_cache; two-module path exercises dispatch_slow.
+                target.__class__ = SubMod
+                try:
+                    for _ in range(4):
+                        check_eq(f"swap_one_{swap_idx}", ns["one_mod"], (0.0,), want_one)
+                        check_eq(f"swap_two_{swap_idx}", ns["two_mod"], (0.0,), want_two)
+                    s1, s2 = v16.inspect(ns["one_mod"]), v16.inspect(ns["two_mod"])
+                    check(f"swap_one_act_{swap_idx}", s1["active"] is (swap_idx != 0), s1)
+                    check(f"swap_two_act_{swap_idx}", s2["active"] is False, s2)
+                    check_delta(f"swap_one_{swap_idx}", i1, s1, 0 if swap_idx == 0 else 4, 4 if swap_idx == 0 else 0)
+                    check_delta(f"swap_two_{swap_idx}", i2, s2, 0, 4)
+                finally:
+                    target.__class__ = types.ModuleType
+                for _ in range(4):
+                    check_eq(f"restore_one_{swap_idx}", ns["one_mod"], (0.0,), 0.0)
+                    check_eq(f"restore_two_{swap_idx}", ns["two_mod"], (0.0,), 1.0)
+                r1, r2 = v16.inspect(ns["one_mod"]), v16.inspect(ns["two_mod"])
+                check(f"restore_one_act_{swap_idx}", r1["active"] is True, r1)
+                check(f"restore_two_act_{swap_idx}", r2["active"] is True, r2)
+                check_delta(f"restore_one_{swap_idx}", s1, r1, 4, 0)
+                check_delta(f"restore_two_{swap_idx}", s2, r2, 4, 0)
+        """)
+        completed = subprocess.run(
+            [sys.executable, "-c", script, _V16.__name__],
+            env={**os.environ, "V16": "0"},
+            check=True,
+            timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0)
+
+    def test_math_cold_class_swap_recovers(self) -> None:
+        """Cold call during math.__class__ override must recover once restored in place."""
+        import subprocess
+        import sys
+        import textwrap
+
+        script = textwrap.dedent("""
+            import importlib, sys, types, weakref
+            def check(label, cond, detail):
+                if not cond:
+                    raise AssertionError(f"{label}: {detail}")
+            def check_eq(label, fn, args, want):
+                got = fn(*args)
+                if type(got) is not type(want) or got != want:
+                    raise AssertionError(f"{label}: fn={fn.__name__} args={args!r} expected={want!r} actual={got!r}")
+            def check_delta(label, before, after, nat, fb, deopt=0):
+                got = (
+                    after["native_ok_returns"] - before["native_ok_returns"],
+                    after["stock_fallbacks"] - before["stock_fallbacks"],
+                    after["deopt_exits"] - before["deopt_exits"],
+                )
+                want = (nat, fb, deopt)
+                if got != want:
+                    raise AssertionError(f"{label}: delta expected={want} actual={got} before={before} after={after}")
+            seen_wr = []
+            class SubMod(types.ModuleType):
+                def __getattribute__(self, name):
+                    if name in ("sin", "cos"):
+                        return lambda x: (seen_wr.append(weakref.getweakrefcount(self)), 777.0)[1]
+                    return super().__getattribute__(name)
+            v16 = importlib.import_module(sys.argv[1])
+            for with_wr in (True, False):
+                sys.modules.pop("math", None)
+                m = importlib.import_module("math")
+                wr_m = weakref.ref(m) if with_wr else None
+                want_wr = 1 if with_wr else 0
+                orig_sin = m.sin
+                ns = {"m": m}
+                v16.enable(warmup=1)
+                exec("def call_sin(x): return m.sin(x)\\ndef call_cos(x): return m.cos(x)", ns)
+                m.__class__ = SubMod
+                m.sin = lambda x: 555.0
+                try:
+                    seen_wr.clear()
+                    v16.disable()
+                    check_eq(f"base_sin_{with_wr}", ns["call_sin"], (0.0,), 777.0)
+                    check_eq(f"base_cos_{with_wr}", ns["call_cos"], (0.0,), 777.0)
+                    base_wr = list(seen_wr)
+                    check(f"base_wr_{with_wr}", base_wr == [want_wr, want_wr], base_wr)
+                    seen_wr.clear()
+                    v16.enable(warmup=1)
+                    b_sin, b_cos = v16.inspect(ns["call_sin"]), v16.inspect(ns["call_cos"])
+                    for _ in range(12):
+                        check_eq(f"cold_sin_{with_wr}", ns["call_sin"], (0.0,), 777.0)
+                        check_eq(f"cold_cos_{with_wr}", ns["call_cos"], (0.0,), 777.0)
+                    check(f"cold_wr_inside_{with_wr}", seen_wr == [want_wr] * 24, (want_wr, seen_wr))
+                    check(f"cold_weakref_count_{with_wr}", weakref.getweakrefcount(m) == want_wr, weakref.getweakrefcount(m))
+                    if wr_m is not None:
+                        check("cold_wr_alive", wr_m() is m, wr_m())
+                    c_sin, c_cos = v16.inspect(ns["call_sin"]), v16.inspect(ns["call_cos"])
+                    check(f"cold_sin_uncompiled_{with_wr}", c_sin["compiled"] is False, c_sin)
+                    check(f"cold_cos_uncompiled_{with_wr}", c_cos["compiled"] is False, c_cos)
+                    for tag, pre_c, post_c in (("sin", b_sin, c_sin), ("cos", b_cos, c_cos)):
+                        check(
+                            f"cold_{tag}_counts_{with_wr}",
+                            post_c["stock_fallbacks"] - pre_c["stock_fallbacks"] == 12
+                            and post_c["native_ok_returns"] - pre_c["native_ok_returns"] == 0
+                            and post_c["deopt_exits"] - pre_c["deopt_exits"] == 0,
+                            (pre_c, post_c),
+                        )
+                finally:
+                    m.__class__ = types.ModuleType
+                    m.sin = orig_sin
+                for _ in range(4):
+                    check_eq(f"rec_sin_{with_wr}", ns["call_sin"], (0.0,), 0.0)
+                    check_eq(f"rec_cos_{with_wr}", ns["call_cos"], (0.0,), 1.0)
+                r_sin, r_cos = v16.inspect(ns["call_sin"]), v16.inspect(ns["call_cos"])
+                check(f"rec_sin_active_{with_wr}", r_sin["active"] is True, r_sin)
+                check(f"rec_cos_active_{with_wr}", r_cos["active"] is True, r_cos)
+                check_delta(f"rec_sin_{with_wr}", c_sin, r_sin, 4, 0)
+                check_delta(f"rec_cos_{with_wr}", c_cos, r_cos, 4, 0)
+            # Also cover disable() + enable() during cold override (restore before & after enable).
+            for restore_before in (True, False):
+                sys.modules.pop("math", None)
+                mt = importlib.import_module("math")
+                ns_t = {"m": mt}
+                exec(f"def tog_{int(restore_before)}(x): return m.sin(x)", ns_t)
+                ft = ns_t[f"tog_{int(restore_before)}"]
+                mt.__class__ = SubMod
+                try:
+                    check_eq(f"tog_cold_{restore_before}", ft, (0.0,), 777.0)
+                    v16.disable()
+                    if restore_before:
+                        mt.__class__ = types.ModuleType
+                        v16.enable(warmup=1)
+                    else:
+                        v16.enable(warmup=1)
+                        check_eq(f"tog_still_{restore_before}", ft, (0.0,), 777.0)
+                        mt.__class__ = types.ModuleType
+                    pre = v16.inspect(ft)
+                    for _ in range(4):
+                        check_eq(f"tog_rec_{restore_before}", ft, (0.0,), 0.0)
+                    post = v16.inspect(ft)
+                    check(f"tog_active_{restore_before}", post["active"] is True, post)
+                    check_delta(f"tog_rec_{restore_before}", pre, post, 4, 0)
+                finally:
+                    mt.__class__ = types.ModuleType
+                    v16.enable(warmup=1)
+            # Module data descriptor (__dict__) shadows instance dict entry; alias must still compile.
+            # Test disabled and enabled on fresh unspecialized functions (stock CPython 3.15.3's
+            # LOAD_ATTR_MODULE specialization itself bypasses __dict__ on repeat calls).
+            sys.modules.pop("math", None)
+            m_desc = importlib.import_module("math")
+            m_desc.__dict__["__dict__"] = m_desc.sin
+            m_desc.__dict__["my_sin"] = m_desc.sin
+            try:
+                ns_d = {"m": m_desc}
+                exec(
+                    "def call_desc_dis(x): return m.__dict__(x)\\n"
+                    "def call_desc_en(x): return m.__dict__(x)\\n"
+                    "def call_alias(x): return m.my_sin(x)",
+                    ns_d,
+                )
+                v16.disable()
+                try:
+                    got_dis = ns_d["call_desc_dis"](0.0)
+                except TypeError:
+                    pass
+                else:
+                    raise AssertionError(f"disabled m.__dict__(0.0) returned {got_dis!r} instead of TypeError")
+                v16.enable(warmup=1)
+                try:
+                    got_d = ns_d["call_desc_en"](0.0)
+                except TypeError:
+                    pass
+                else:
+                    raise AssertionError(f"enabled m.__dict__(0.0) returned {got_d!r} instead of TypeError")
+                di = v16.inspect(ns_d["call_desc_en"])
+                check(
+                    "desc_uncompiled",
+                    di["compiled"] is False
+                    and di["native_ok_returns"] == 0
+                    and di["stock_fallbacks"] == 1
+                    and di["deopt_exits"] == 0,
+                    di,
+                )
+                for _ in range(4):
+                    check_eq("alias_sin", ns_d["call_alias"], (0.0,), 0.0)
+                ai = v16.inspect(ns_d["call_alias"])
+                check(
+                    "alias_sin_native",
+                    ai["compiled"] is True and ai["native_ok_returns"] == 4 and ai["stock_fallbacks"] == 0 and ai["deopt_exits"] == 0,
+                    ai,
+                )
+            finally:
+                m_desc.__dict__.pop("__dict__", None)
+                m_desc.__dict__.pop("my_sin", None)
+        """)
+        completed = subprocess.run(
+            [sys.executable, "-c", script, _V16.__name__],
+            env={**os.environ, "V16": "0"},
+            check=True,
+            timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0)
+
+    def test_math_path_abi_and_long_prefix(self) -> None:
+        """Production math-path formatter must preserve ABI tags and >2048B prefixes."""
+        import errno
+        import pathlib
+        import shutil
+        import subprocess
+        import sys
+        import sysconfig
+        import tempfile
+        import textwrap
+
+        src = (pathlib.Path(__file__).resolve().parent.parent / "crates/v16-py/c_island/py315.c").read_text()
+        start = src.index("#if defined(__GNUC__) || defined(__clang__)\n__attribute__((format(printf, 1, 2)))")
+        end = src.index("static int has_suffix")
+        helper = src[start:end]
+        cc = shutil.which("cc") or shutil.which("clang")
+        self.assertIsNotNone(cc, "no C compiler available")
+        scratch = pathlib.Path(os.environ.get("TMPDIR", str(pathlib.Path(__file__).resolve().parent.parent)))
+        harness = textwrap.dedent(f"""
+            #include <stdarg.h>
+            #include <stdio.h>
+            #include <stdlib.h>
+            #include <string.h>
+            {helper}
+            static void expect_case(
+                const char *prefix, const char *plat, const char *t, const char *d,
+                const char *want_dir_tail, const char *want_pfx
+            ) {{
+                char *dir = NULL, *pfx = NULL;
+                if (!format_math_lookup_paths(prefix, plat, 3, 15, t, d, &dir, &pfx)) {{
+                    fprintf(stderr, "format failed for t=%s d=%s\\n", t, d);
+                    exit(1);
+                }}
+                const size_t want_len = strlen(prefix) + strlen(want_dir_tail);
+                if (strlen(dir) != want_len || strcmp(dir + strlen(prefix), want_dir_tail) != 0) {{
+                    fprintf(stderr, "dir mismatch len=%zu want=%zu tail=%s\\n", strlen(dir), want_len, dir + strlen(prefix));
+                    exit(1);
+                }}
+                if (strcmp(pfx, want_pfx) != 0) {{
+                    fprintf(stderr, "pfx mismatch got=%s want=%s\\n", pfx, want_pfx);
+                    exit(1);
+                }}
+                free(dir);
+                free(pfx);
+            }}
+            int main(void) {{
+                const size_t lens[3] = {{2047u, 2048u, 2049u}};
+                for (size_t i = 0; i < 3; ++i) {{
+                    char buf[2300];
+                    memset(buf, 'a', lens[i]);
+                    buf[0] = '/';
+                    buf[lens[i]] = '\\0';
+                    expect_case(buf, "lib64", "", "", "/lib64/python3.15/lib-dynload", "math.cpython-315-");
+                    expect_case(buf, "lib64", "", "d", "/lib64/python3.15/lib-dynload", "math.cpython-315d-");
+                    expect_case(buf, "lib64", "t", "", "/lib64/python3.15t/lib-dynload", "math.cpython-315t-");
+                    expect_case(buf, "lib64", "t", "d", "/lib64/python3.15t/lib-dynload", "math.cpython-315td-");
+                }}
+                return 0;
+            }}
+        """)
+        with tempfile.TemporaryDirectory(prefix="v16_math_path_", dir=str(scratch)) as tmp:
+            tdir = pathlib.Path(tmp)
+            c_path = tdir / "path_probe.c"
+            exe_path = tdir / "path_probe"
+            c_path.write_text(harness)
+            subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(exe_path)], check=True)
+            subprocess.run([str(exe_path)], check=True)
+            # Also exercise live canonical_math_def() under a >2048B symlinked PYTHONHOME when supported.
+            try:
+                real_base = pathlib.Path(sys.base_exec_prefix)
+                deep = tdir
+                while len(str(deep)) < 2100:
+                    deep = deep / ("p" * 64)
+                deep.mkdir(parents=True)
+                plat = sysconfig.get_config_var("PLATLIBDIR") or "lib"
+                os.symlink(real_base / plat, deep / plat)
+            except OSError as exc:
+                if exc.errno != errno.ENAMETOOLONG:
+                    raise
+            else:
+                v16_root = str(pathlib.Path(_V16.__file__).resolve().parent.parent)
+                child = textwrap.dedent("""
+                    import importlib, math, sys
+                    sys.path.insert(0, sys.argv[2])
+                    if len(sys.base_exec_prefix) <= 2048:
+                        raise AssertionError(f"expected >2048B base_exec_prefix, got {len(sys.base_exec_prefix)}")
+                    v16 = importlib.import_module(sys.argv[1])
+                    v16.enable(warmup=1)
+                    def f(x): return math.sin(x)
+                    for _ in range(4):
+                        got = f(0.0)
+                        if type(got) is not float or got != 0.0:
+                            raise AssertionError(f"f(0.0) expected=0.0 actual={got!r}")
+                    info = v16.inspect(f)
+                    if info["native_ok_returns"] != 4 or info["stock_fallbacks"] != 0 or info["deopt_exits"] != 0:
+                        raise AssertionError(f"long PYTHONHOME math failed: {info}")
+                """)
+                env = {**os.environ, "V16": "0", "PYTHONHOME": str(deep)}
+                subprocess.run([sys.executable, "-c", child, _V16.__name__, v16_root], env=env, check=True, timeout=30)
+
+    def test_math_owner_epoch_rebind_recompiles(self) -> None:
+        """Rebinding a math global from a tainted/missing instance must wake compilation."""
+        import subprocess
+        import sys
+        import textwrap
+
+        script = textwrap.dedent("""
+            import importlib, sys
+            def check(label, cond, detail):
+                if not cond:
+                    raise AssertionError(f"{label}: {detail}")
+            def check_eq(label, fn, args, want):
+                got = fn(*args)
+                if type(got) is not type(want) or got != want:
+                    raise AssertionError(f"{label}: fn={fn.__name__} args={args!r} expected={want!r} actual={got!r}")
+            v16 = importlib.import_module(sys.argv[1])
+            v16.enable(warmup=1)
+            mod_a = importlib.import_module("math")
+            del sys.modules["math"]
+            mod_b = importlib.import_module("math")
+            mod_b.sin = lambda x: 123.0
+            del sys.modules["math"]
+            mod_c = importlib.import_module("math")
+            del mod_c.sin
+            ns = {"m": mod_b}
+            exec("def call_unsup(x): return m.sin(x)", ns)
+            for _ in range(3):
+                check_eq("unsup_b", ns["call_unsup"], (0.0,), 123.0)
+            b_info = v16.inspect(ns["call_unsup"])
+            check("unsup_b_blocked", b_info["compiled"] is False, b_info)
+            ns["m"] = mod_a
+            for _ in range(4):
+                check_eq("rebind_a", ns["call_unsup"], (0.0,), 0.0)
+            a_info = v16.inspect(ns["call_unsup"])
+            check(
+                "rebind_a_native",
+                a_info["native_ok_returns"] - b_info["native_ok_returns"] > 0
+                and a_info["stock_fallbacks"] - b_info["stock_fallbacks"] == 0
+                and a_info["deopt_exits"] == 0,
+                (b_info, a_info),
+            )
+            ns2 = {"m": mod_c}
+            exec("def call_miss(x): return m.sin(x)", ns2)
+            for _ in range(2):
+                try:
+                    ns2["call_miss"](0.0)
+                except AttributeError:
+                    pass
+                else:
+                    raise AssertionError("expected AttributeError for missing mod_c.sin")
+            c_info = v16.inspect(ns2["call_miss"])
+            check("miss_c_blocked", c_info["compiled"] is False, c_info)
+            ns2["m"] = mod_a
+            for _ in range(4):
+                check_eq("rebind_miss_a", ns2["call_miss"], (0.0,), 0.0)
+            a2_info = v16.inspect(ns2["call_miss"])
+            check(
+                "rebind_miss_a_native",
+                a2_info["native_ok_returns"] - c_info["native_ok_returns"] > 0
+                and a2_info["stock_fallbacks"] - c_info["stock_fallbacks"] == 0
+                and a2_info["deopt_exits"] == 0,
+                (c_info, a2_info),
+            )
+        """)
+        completed = subprocess.run(
+            [sys.executable, "-c", script, _V16.__name__],
+            env={**os.environ, "V16": "0"},
+            check=True,
+            timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0)
+
+    def test_math_cold_parallel_and_rebind(self) -> None:
+        """Math resolver must avoid init/import-lock callbacks, deadlocks, and stale rebinds."""
+        import pathlib
+        import subprocess
+        import sys
+        import textwrap
+
+        c_src = (pathlib.Path(__file__).resolve().parent.parent / "crates/v16-py/c_island/py315.c").read_text()
+        for forbidden in ("PyInit_math(", "_ModuleLockManager", "def_from_init"):
+            self.assertNotIn(forbidden, c_src, f"py315.c must not call {forbidden}")
+        # Every dlopen call in py315.c must carry RTLD_NOLOAD (never loads or runs initializers).
+        import re as _re
+        dlopens = _re.findall(r"dlopen\([^)]*\)", c_src)
+        self.assertTrue(dlopens, "expected RTLD_NOLOAD dlopen check")
+        for call in dlopens:
+            self.assertIn("RTLD_NOLOAD", call, f"non-RTLD_NOLOAD dlopen: {call}")
+        # Fixture replaced with symlink to real math.so must still be rejected by image base.
+        import shutil, sysconfig, tempfile
+        cc = shutil.which("cc") or shutil.which("clang")
+        self.assertIsNotNone(cc, "no C compiler available")
+        scratch = pathlib.Path(os.environ.get("TMPDIR", str(pathlib.Path(__file__).resolve().parent.parent)))
+        with tempfile.TemporaryDirectory(prefix="v16_math_sym_", dir=str(scratch)) as tmp:
+            fake_so = _build_c_ext(tmp, "math", _FAKE_MATH_SRC, file_stem="fake_math")
+            ft_mode = "ft" if (hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()) else "gil"
+            sym_script = textwrap.dedent("""
+                import importlib, importlib.util, os, sys
+                fake_so = sys.argv[2]
+                is_ft = hasattr(sys, "_is_gil_enabled") and sys.argv[3] == "ft"
+                def check_gil(stage):
+                    if is_ft and sys._is_gil_enabled() is not False:
+                        raise AssertionError(f"GIL enabled at {stage}")
+                real_math = importlib.import_module("math")
+                real_path = real_math.__file__
+                spec = importlib.util.spec_from_file_location("math", fake_so)
+                fake_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fake_mod)
+                check_gil("after_fake_load")
+                os.unlink(fake_so)
+                os.symlink(real_path, fake_so)
+                v16 = importlib.import_module(sys.argv[1])
+                v16.enable(warmup=1)
+                ns = {"m": fake_mod}
+                exec("def call_fake(x): return m.sin(x)", ns)
+                for _ in range(4):
+                    got = ns["call_fake"](0.0)
+                    if got != 999.0:
+                        raise AssertionError(f"symlinked fake_math returned {got!r}, expected 999.0")
+                check_gil("after_fake_calls")
+                info = v16.inspect(ns["call_fake"])
+                if info["compiled"] is not False:
+                    raise AssertionError(f"symlink-swapped fake_math compiled: {info}")
+                ns_r = {"m": real_math}
+                exec("def call_real(x): return m.sin(x)", ns_r)
+                for _ in range(4):
+                    got = ns_r["call_real"](0.0)
+                    if type(got) is not float or got != 0.0:
+                        raise AssertionError(f"real math returned {got!r}, expected 0.0")
+                check_gil("after_real_calls")
+                ri = v16.inspect(ns_r["call_real"])
+                if ri["native_ok_returns"] != 4 or ri["stock_fallbacks"] != 0 or ri["deopt_exits"] != 0:
+                    raise AssertionError(f"real math witness failed after symlink swap: {ri}")
+            """)
+            subprocess.run([sys.executable, "-c", sym_script, _V16.__name__, str(fake_so), ft_mode], env={**os.environ, "V16": "0"}, check=True, timeout=30)
+        # Transient EMFILE outage (> MAX_RECOMPILES_PER_FN calls) must stay retryable and recover.
+        emfile_script = textwrap.dedent("""
+            import importlib, math, os, resource, sys, types
+            v16 = importlib.import_module(sys.argv[1])
+            v16.enable(warmup=1)
+            unrel = types.ModuleType("unrelated")
+            unrel.sin = lambda x: 999.0
+            def f_emfile(x): return math.sin(x)
+            def f_unrel(x): return unrel.sin(x)
+            b0 = v16.inspect(f_emfile)
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            target = min(hard, 128)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+            fds = []
+            outage_calls = 12
+            try:
+                while True:
+                    try:
+                        fds.append(os.open(os.devnull, os.O_RDONLY))
+                    except OSError:
+                        break
+                for i in range(outage_calls):
+                    got = f_emfile(0.0)
+                    if type(got) is not float or got != 0.0:
+                        raise AssertionError(f"EMFILE call {i} expected 0.0 got {got!r}")
+                pre = v16.inspect(f_emfile)
+                if pre["compiled"] is not False:
+                    raise AssertionError(f"compiled during EMFILE? {pre}")
+                if (
+                    pre["stock_fallbacks"] - b0["stock_fallbacks"] != outage_calls
+                    or pre["native_ok_returns"] - b0["native_ok_returns"] != 0
+                    or pre["deopt_exits"] - b0["deopt_exits"] != 0
+                ):
+                    raise AssertionError(f"EMFILE window counters wrong: b0={b0} pre={pre}")
+                ug = f_unrel(0.0)
+                if ug != 999.0:
+                    raise AssertionError(f"unrelated during EMFILE expected 999.0 got {ug!r}")
+            finally:
+                for fd in fds:
+                    os.close(fd)
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+            for _ in range(4):
+                got = f_emfile(0.0)
+                if type(got) is not float or got != 0.0:
+                    raise AssertionError(f"recovery call expected 0.0 got {got!r}")
+                ug = f_unrel(0.0)
+                if ug != 999.0:
+                    raise AssertionError(f"unrelated after recovery expected 999.0 got {ug!r}")
+            post = v16.inspect(f_emfile)
+            if (
+                post["compiled"] is not True
+                or post["native_ok_returns"] - pre["native_ok_returns"] != 4
+                or post["stock_fallbacks"] - pre["stock_fallbacks"] != 0
+                or post["deopt_exits"] - pre["deopt_exits"] != 0
+            ):
+                raise AssertionError(f"EMFILE recovery failed: pre={pre} post={post}")
+            upost = v16.inspect(f_unrel)
+            if upost["compiled"] is not False:
+                raise AssertionError(f"unrelated compiled after recovery: {upost}")
+        """)
+        subprocess.run([sys.executable, "-c", emfile_script, _V16.__name__], env={**os.environ, "V16": "0"}, check=True, timeout=30)
+        # Transient readdir() EIO after successful opendir must also stay retryable across recovery.
+        if sys.platform == "linux":
+            with tempfile.TemporaryDirectory(prefix="v16_readdir_eio_", dir=str(scratch)) as tmp:
+                flag = pathlib.Path(tmp) / "fail_readdir"
+                interpose_c = pathlib.Path(tmp) / "eio_readdir.c"
+                interpose_so = pathlib.Path(tmp) / "eio_readdir.so"
+                interpose_c.write_text(textwrap.dedent("""
+                    #define _GNU_SOURCE
+                    #include <dirent.h>
+                    #include <dlfcn.h>
+                    #include <errno.h>
+                    #include <stdlib.h>
+                    #include <unistd.h>
+                    static int should_fail(void) {
+                        int saved = errno;
+                        const char *flag = getenv("V16_FAIL_READDIR_FLAG");
+                        int hit = flag != NULL && access(flag, F_OK) == 0;
+                        errno = saved;
+                        return hit;
+                    }
+                    struct dirent *readdir(DIR *dp) {
+                        static struct dirent *(*real_readdir)(DIR *) = NULL;
+                        if (real_readdir == NULL) real_readdir = dlsym(RTLD_NEXT, "readdir");
+                        if (should_fail()) {
+                            errno = EIO;
+                            return NULL;
+                        }
+                        return real_readdir(dp);
+                    }
+                    struct dirent64 *readdir64(DIR *dp) {
+                        static struct dirent64 *(*real_readdir64)(DIR *) = NULL;
+                        if (real_readdir64 == NULL) real_readdir64 = dlsym(RTLD_NEXT, "readdir64");
+                        if (should_fail()) {
+                            errno = EIO;
+                            return NULL;
+                        }
+                        return real_readdir64(dp);
+                    }
+                """))
+                subprocess.run(
+                    [cc, "-shared", "-fPIC", str(interpose_c), "-ldl", "-o", str(interpose_so)],
+                    check=True,
+                )
+                eio_script = textwrap.dedent("""
+                    import importlib, math, os, pathlib, sys, types
+                    flag = pathlib.Path(sys.argv[2])
+                    v16 = importlib.import_module(sys.argv[1])
+                    v16.enable(warmup=1)
+                    unrel = types.ModuleType("unrelated")
+                    unrel.sin = lambda x: 999.0
+                    def f_eio(x): return math.sin(x)
+                    def f_unrel(x): return unrel.sin(x)
+                    b0 = v16.inspect(f_eio)
+                    flag.write_text("1")
+                    try:
+                        for i in range(12):
+                            got = f_eio(0.0)
+                            if type(got) is not float or got != 0.0:
+                                raise AssertionError(f"EIO call {i} expected 0.0 got {got!r}")
+                        pre = v16.inspect(f_eio)
+                        if (
+                            pre["compiled"] is not False
+                            or pre["stock_fallbacks"] - b0["stock_fallbacks"] != 12
+                            or pre["native_ok_returns"] - b0["native_ok_returns"] != 0
+                            or pre["deopt_exits"] - b0["deopt_exits"] != 0
+                        ):
+                            raise AssertionError(f"EIO window counters wrong: b0={b0} pre={pre}")
+                        if f_unrel(0.0) != 999.0:
+                            raise AssertionError("unrelated failed during EIO")
+                    finally:
+                        flag.unlink(missing_ok=True)
+                    for _ in range(4):
+                        got = f_eio(0.0)
+                        if type(got) is not float or got != 0.0:
+                            raise AssertionError(f"post-EIO expected 0.0 got {got!r}")
+                    post = v16.inspect(f_eio)
+                    if (
+                        post["compiled"] is not True
+                        or post["native_ok_returns"] - pre["native_ok_returns"] != 4
+                        or post["stock_fallbacks"] - pre["stock_fallbacks"] != 0
+                        or post["deopt_exits"] - pre["deopt_exits"] != 0
+                    ):
+                        raise AssertionError(f"EIO recovery failed: pre={pre} post={post}")
+                    if v16.inspect(f_unrel)["compiled"] is not False:
+                        raise AssertionError("unrelated compiled after EIO recovery")
+                """)
+                eio_env = {**os.environ, "V16": "0", "LD_PRELOAD": str(interpose_so), "V16_FAIL_READDIR_FLAG": str(flag)}
+                subprocess.run([sys.executable, "-c", eio_script, _V16.__name__, str(flag)], env=eio_env, check=True, timeout=30)
+        script = textwrap.dedent("""
+            import importlib, importlib.machinery, sys, threading, types
+            if "math" in sys.modules:
+                raise AssertionError("expected fresh interpreter without math imported")
+            v16 = importlib.import_module(sys.argv[1])
+            # Replace _frozen_importlib entry to confirm zero Python lock callbacks run.
+            orig_fi = sys.modules["_frozen_importlib"]
+            lock_log = []
+            proxy_fi = types.ModuleType("_frozen_importlib")
+            proxy_fi.__dict__.update(orig_fi.__dict__)
+            def logged_lock_mgr(name):
+                lock_log.append(name)
+                return orig_fi._ModuleLockManager(name)
+            proxy_fi._ModuleLockManager = logged_lock_mgr
+            sys.modules["_frozen_importlib"] = proxy_fi
+            try:
+                v16.enable(warmup=1)
+                # Bounded loader/worker rendezvous: math loader waits on worker warming unrelated m.
+                worker_done = threading.Event()
+                loader_entered = threading.Event()
+                fake = types.ModuleType("unrelated")
+                fake.sin = lambda x: 999.0
+                errs = []
+                def worker():
+                    try:
+                        if not loader_entered.wait(timeout=5.0):
+                            raise AssertionError("loader never entered")
+                        ns_w = {"m": fake}
+                        exec("def wf(x): return m.sin(x)", ns_w)
+                        wf = ns_w["wf"]
+                        for _ in range(16):
+                            got = wf(0.0)
+                            if got != 999.0:
+                                raise AssertionError(f"wf(0.0) expected=999.0 actual={got!r}")
+                        info = v16.inspect(wf)
+                        if info["compiled"] is not False:
+                            raise AssertionError(f"impostor compiled: {info}")
+                    except BaseException as exc:
+                        errs.append(exc)
+                    finally:
+                        worker_done.set()
+                orig_meta = list(sys.meta_path)
+                class WaitingLoader:
+                    def create_module(self, spec):
+                        return None
+                    def exec_module(self, module):
+                        loader_entered.set()
+                        if not worker_done.wait(timeout=5.0):
+                            raise AssertionError("deadlock: math loader timed out waiting for worker")
+                        module.sin = lambda x: 0.0
+                class WaitingFinder:
+                    def find_spec(self, name, path, target=None):
+                        if name == "math":
+                            sys.meta_path[:] = orig_meta
+                            return importlib.machinery.ModuleSpec(name, WaitingLoader())
+                        return None
+                sys.meta_path.insert(0, WaitingFinder())
+                t_w = threading.Thread(target=worker)
+                t_w.start()
+                try:
+                    importlib.import_module("math")
+                finally:
+                    sys.meta_path[:] = orig_meta
+                    t_w.join(timeout=5.0)
+                if t_w.is_alive():
+                    raise AssertionError("worker thread hung")
+                if errs:
+                    raise errs[0]
+                if lock_log:
+                    raise AssertionError(f"unexpected _ModuleLockManager callbacks: {lock_log}")
+                sys.modules.pop("math", None)
+                real = importlib.import_module("math")
+                ns_r = {"m": real}
+                exec("def call_real(x): return m.sin(x)", ns_r)
+                for _ in range(4):
+                    got = ns_r["call_real"](0.0)
+                    if type(got) is not float or got != 0.0:
+                        raise AssertionError(f"call_real(0.0) expected=0.0 actual={got!r}")
+                ri = v16.inspect(ns_r["call_real"])
+                if ri["active"] is not True or ri["native_ok_returns"] != 4 or ri["stock_fallbacks"] != 0 or ri["deopt_exits"] != 0 or not all(e["active"] is True for e in ri["entries"]):
+                    raise AssertionError(f"genuine math witness failed: {ri}")
+                if lock_log:
+                    raise AssertionError(f"unexpected _ModuleLockManager callbacks after real math: {lock_log}")
+                # Verify KeyboardInterrupt raised during a cold override propagates exactly once.
+                int_lookups = [0]
+                sentinel_exc = KeyboardInterrupt("cold_int")
+                class IntMod(types.ModuleType):
+                    def __getattribute__(self, name):
+                        if name == "sin":
+                            int_lookups[0] += 1
+                            if int_lookups[0] > 1:
+                                raise AssertionError(f"IntMod.sin looked up {int_lookups[0]} times")
+                            raise sentinel_exc
+                        return super().__getattribute__(name)
+                int_m = importlib.import_module("math")
+                ns_i = {"m": int_m}
+                exec("def call_int(x): return m.sin(x)", ns_i)
+                int_m.__class__ = IntMod
+                try:
+                    try:
+                        ns_i["call_int"](0.0)
+                    except KeyboardInterrupt as exc:
+                        if exc is not sentinel_exc:
+                            raise AssertionError(f"unexpected KeyboardInterrupt: got={exc!r} expected={sentinel_exc!r}")
+                    else:
+                        raise AssertionError("KeyboardInterrupt was swallowed")
+                    if int_lookups[0] != 1:
+                        raise AssertionError(f"expected 1 IntMod.sin lookup, got {int_lookups[0]}")
+                finally:
+                    int_m.__class__ = types.ModuleType
+                # Concurrent exact-ModuleType rebind against an overridden genuine math instance.
+                class Override(types.ModuleType):
+                    def __getattribute__(self, name):
+                        if name == "sin":
+                            return lambda x: 999.0
+                        return super().__getattribute__(name)
+                writes = [0]
+                for _ in range(12):
+                    sys.modules.pop("math", None)
+                    m_a = importlib.import_module("math")
+                    ns_rb = {"m": m_a}
+                    exec("def call_rb(x): return m.sin(x)", ns_rb)
+                    for _ in range(3):
+                        w = ns_rb["call_rb"](0.0)
+                        if type(w) is not float or w != 0.0:
+                            raise AssertionError(f"warmup call_rb(0.0) expected=0.0 actual={w!r}")
+                    wi = v16.inspect(ns_rb["call_rb"])
+                    if wi["native_ok_returns"] != 3 or wi["stock_fallbacks"] != 0 or wi["deopt_exits"] != 0:
+                        raise AssertionError(f"call_rb pre-rebind witness failed: {wi}")
+                    exact_rep = types.ModuleType("math")
+                    exact_rep.sin = lambda x: 999.0
+                    m_a.__class__ = Override
+                    rb_bar = threading.Barrier(3)
+                    def rebind_t():
+                        rb_bar.wait()
+                        ns_rb["m"] = exact_rep
+                        writes[0] += 1
+                    def call_t():
+                        try:
+                            rb_bar.wait()
+                            for _ in range(64):
+                                got = ns_rb["call_rb"](0.0)
+                                if got != 999.0:
+                                    raise AssertionError(f"stale native result after override/rebind: {got!r}")
+                        except BaseException as exc:
+                            errs.append(exc)
+                    def inspect_t():
+                        try:
+                            rb_bar.wait()
+                            for _ in range(64):
+                                ins = v16.inspect(ns_rb["call_rb"])
+                                entry_active = any(e["active"] for e in ins["entries"])
+                                if ins["active"] != entry_active or ins["active"] is not False:
+                                    raise AssertionError(f"overridden/rebound inspect reported active: {ins}")
+                        except BaseException as exc:
+                            errs.append(exc)
+                    t1 = threading.Thread(target=rebind_t)
+                    t2 = threading.Thread(target=call_t)
+                    t3 = threading.Thread(target=inspect_t)
+                    t1.start(); t2.start(); t3.start()
+                    t1.join(timeout=5.0); t2.join(timeout=5.0); t3.join(timeout=5.0)
+                    if t1.is_alive() or t2.is_alive() or t3.is_alive():
+                        raise AssertionError("rebind/inspect worker hung")
+                    m_a.__class__ = types.ModuleType
+                    if errs:
+                        raise errs[0]
+                if writes[0] != 12:
+                    raise AssertionError(f"expected 12 rebinds, saw {writes[0]}")
+            finally:
+                sys.modules["_frozen_importlib"] = orig_fi
+        """)
+        completed = subprocess.run(
+            [sys.executable, "-c", script, _V16.__name__],
+            env={**os.environ, "V16": "0"},
+            check=True,
+            timeout=30,
+        )
+        self.assertEqual(completed.returncode, 0)
 
     def test_prebound_intrinsics_follow_callable(self) -> None:
         """First compilation must not bless a replacement under a familiar name."""

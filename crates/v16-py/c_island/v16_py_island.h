@@ -134,7 +134,8 @@ vectorcallfunc v16_hot_init(V16SlowVc slow_vc, const void *libm_table);
 void v16_hot_bump(void);
 void v16_hot_put(
     uintptr_t key, uint64_t sig, uint8_t arity, V16JitEntry entry, void *counters,
-    uint16_t ret_tags, uint8_t ret_arity, uint8_t has_safepoint
+    uint16_t ret_tags, uint8_t ret_arity, uint8_t has_safepoint,
+    PyObject *exact_mod_key, uint8_t exact_mod_builtin
 );
 uint32_t v16_enter_fast(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits
@@ -145,6 +146,11 @@ uint32_t v16_enter_wide(
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val);
 uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits);
 const char *v16_module_method(PyObject *obj, PyObject *owner, const char *module);
+int v16_is_math_module_any(PyObject *obj);
+int v16_is_math_module(PyObject *obj);
+int v16_is_module_data_descr(PyObject *name);
+int v16_fn_binding_is_exact_module(PyObject *fn, PyObject *key, int from_builtins);
+PyObject *v16_module_dict(PyObject *mod);
 uint32_t v16_classify_builtin(PyObject *obj);
 vectorcallfunc v16_fn_get_vectorcall(PyObject *fn);
 vectorcallfunc v16_fn_stock_vectorcall(void);
