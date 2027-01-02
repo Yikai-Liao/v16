@@ -983,37 +983,47 @@ PyObject *v16_collect_live_functions(PyObject *caller_globals) {
     PyObject *func_key = PyUnicode_InternFromString("__func__");
 #endif
     PtrSet seen = {NULL, 0u, 0u};
-    if (out == NULL || work == NULL) {
+    if (out == NULL) {
         PyErr_Clear();
-        Py_XDECREF(out);
-        out = NULL;
         goto done;
     }
-    int seen_oom = (type_work == NULL || wrappers == NULL || types == NULL
+    int seen_oom = (work == NULL || type_work == NULL || mods == NULL || wrappers == NULL ||
+                    types == NULL
 #ifndef Py_GIL_DISABLED
                     || func_key == NULL
 #endif
     );
     if (seen_oom && PyErr_Occurred()) PyErr_Clear();
-    if (caller_globals != NULL && PyDict_Check(caller_globals) &&
-        PyList_Append(work, caller_globals) < 0) {
-        PyErr_Clear();
-        goto done;
+    int scanned_caller = 0;
+    if (caller_globals != NULL && PyDict_Check(caller_globals)) {
+        if (work == NULL || PyList_Append(work, caller_globals) < 0) {
+            if (PyErr_Occurred()) PyErr_Clear();
+            seen_oom = 1;
+            if (!append_dict_entries(caller_globals, out, wrappers, types, 0, &seen_oom)) {
+                goto done;
+            }
+            scanned_caller = 1;
+        }
     }
-    if (mods != NULL && append_dict_values(PyImport_GetModuleDict(), mods, 1)) {
+    if (mods != NULL) {
+        if (!append_dict_values(PyImport_GetModuleDict(), mods, 1)) seen_oom = 1;
         for (Py_ssize_t i = 0; i < PyList_GET_SIZE(mods); ++i) {
             PyObject *md = PyModule_GetDict(PyList_GET_ITEM(mods, i));
-            if (md != NULL && PyDict_Check(md) && PyList_Append(work, md) < 0) {
-                PyErr_Clear();
-                break;
+            if (md == NULL || !PyDict_Check(md) || (scanned_caller && md == caller_globals)) {
+                continue;
             }
+            if (work != NULL && PyList_Append(work, md) == 0) continue;
+            if (PyErr_Occurred()) PyErr_Clear();
+            seen_oom = 1;
+            if (!append_dict_entries(md, out, wrappers, types, 0, &seen_oom)) goto done;
         }
     }
     // Iterative worklist walk over module dicts and ready heap-type MRO/tp_dict namespaces;
     // never invokes metaclasses, descriptors, or subclassed staticmethod/classmethod hooks.
     Py_ssize_t wi = 0, twi = 0, ti = 0;
-    while (wi < PyList_GET_SIZE(work) || (!seen_oom && twi < PyList_GET_SIZE(type_work))) {
-        const int is_type_dict = (wi >= PyList_GET_SIZE(work));
+    while ((work != NULL && wi < PyList_GET_SIZE(work)) ||
+           (!seen_oom && type_work != NULL && twi < PyList_GET_SIZE(type_work))) {
+        const int is_type_dict = (work == NULL || wi >= PyList_GET_SIZE(work));
         PyObject *d = Py_NewRef(
             is_type_dict ? PyList_GET_ITEM(type_work, twi++) : PyList_GET_ITEM(work, wi++)
         );
@@ -1112,6 +1122,7 @@ PyObject *v16_collect_live_functions(PyObject *caller_globals) {
     }
 #endif
 done:
+    if (PyErr_Occurred()) PyErr_Clear();
     free(seen.keys);
 #ifndef Py_GIL_DISABLED
     Py_XDECREF(func_key);

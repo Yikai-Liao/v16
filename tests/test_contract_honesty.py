@@ -1275,18 +1275,29 @@ non_fn_cm = classmethod(99)
                             and not any(k.arg == "msg" for k in n.keywords)
                         )
                         or (
-                            n.func.attr == "assertIs"
+                            n.func.attr in ("assertIs", "assertIsNot")
                             and len(n.args) < 3
                             and not any(k.arg == "msg" for k in n.keywords)
                         )
                     )
                 ]
 
-            bare_bool = _bare_bool_asserts("class _:\n" + inspect.getsource(self.test_post_import_class_methods_enrolled))
-            self.assertEqual(bare_bool, [], f"bare boolean/identity assertions without diagnostic: {bare_bool}")
+            for test_fn in (
+                self.test_post_import_class_methods_enrolled,
+                self.test_inherited_factory_base_enrolled,
+                self.test_wrapper_reinit_enable_race,
+            ):
+                bare_bool = _bare_bool_asserts("class _:\n" + inspect.getsource(test_fn))
+                self.assertEqual(
+                    bare_bool,
+                    [],
+                    f"{test_fn.__name__} bare boolean/identity assertions without diagnostic: {bare_bool}",
+                )
             for bad_label, bad_src in (
                 ("renamed-assertIs", "self.assertIs(x_info['vectorcall_bound'], flag)\n"),
+                ("renamed-assertIsNot", "self.assertIsNot(x_info['vectorcall_bound'], flag)\n"),
                 ("renamed-assertTrue", "self.assertTrue(is_bound)\n"),
+                ("renamed-assertFalse", "self.assertFalse(is_bound)\n"),
             ):
                 hits = _bare_bool_asserts(bad_src)
                 self.assertEqual(len(hits), 1, f"{bad_label} not caught: hits={hits!r} src={bad_src!r}")
