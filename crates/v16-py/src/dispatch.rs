@@ -1687,16 +1687,20 @@ fn dispatch_slow(
     // deopt_state so a concurrent watcher fault or disable() bump invalidates any hot_put.
     let pre_ge = island::hot_epoch();
     if !watcher_gate_open() {
-        let orig = if is_hook_vc(cur_vc) {
+        let orig = if !is_hook_vc(cur_vc) && explicit {
+            cur_vc
+        } else {
+            // Inside the trampoline (`!explicit`), `cur_vc` may be a forwarding wrapper that
+            // calls back into us; bypass it via the saved non-hook target without overwriting it.
             let orig = eng
                 .registry
                 .lock()
                 .get(&key)
-                .map_or_else(island::fn_stock_vectorcall, |r| r.orig_vc);
-            restore_if_owned(cf.func, orig);
+                .map_or_else(island::fn_stock_vectorcall, |r| non_hook_vc(r.orig_vc));
+            if is_hook_vc(cur_vc) {
+                restore_if_owned(cf.func, orig);
+            }
             orig
-        } else {
-            cur_vc
         };
         return cf.call_orig(orig);
     }

@@ -1788,12 +1788,19 @@ class TestContractHonesty(unittest.TestCase):
 
             v16.enable(warmup=1)
             for name, fn, args in cases:
+                pre_w = v16.inspect(fn)
                 for _ in range(4):
                     if name == "explicit":
                         call(fn, *args)
                     else:
                         fn(*args)
-                check(v16.inspect(fn)["native_ok_returns"] >= 4, (name, v16.inspect(fn)))
+                post_w = v16.inspect(fn)
+                check(
+                    post_w["native_ok_returns"] - pre_w["native_ok_returns"] >= 4,
+                    f"{name} warmup native_ok delta: pre={pre_w!r} post={post_w!r}",
+                )
+                expect_eq(post_w["stock_fallbacks"] - pre_w["stock_fallbacks"], 0, f"{name} warmup fb delta post={post_w!r}")
+                expect_eq(post_w["deopt_exits"] - pre_w["deopt_exits"], 0, f"{name} warmup deopt delta post={post_w!r}")
             is_ft = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
             hot_before = v16.stats().get("direct_hot_hits", 0)
             old = sys.getrecursionlimit()
@@ -1984,10 +1991,13 @@ class TestContractHonesty(unittest.TestCase):
                 expect_eq(vi["deopt_exits"], 0, f"v_fn.deopt_exits info={vi!r}")
                 # 3. Later foreign owner is never overwritten across disable, re-enable, or end_verify.
                 def g_late(x): return x + 1
+                g_pre = v16.inspect(g_late)
                 expect_eq(g_late(5), 6, "g_late(5) warmup")
                 expect_eq(g_late(6), 7, "g_late(6) warmup")
                 gi = v16.inspect(g_late)
-                check(gi["native_ok_returns"] >= 2, f"g_late native_ok_returns expected >= 2 got {gi!r}")
+                check(gi["native_ok_returns"] - g_pre["native_ok_returns"] >= 2, f"g_late native_ok delta pre={g_pre!r} post={gi!r}")
+                expect_eq(gi["stock_fallbacks"] - g_pre["stock_fallbacks"], 0, f"g_late fb delta post={gi!r}")
+                expect_eq(gi["deopt_exits"] - g_pre["deopt_exits"], 0, f"g_late deopt delta post={gi!r}")
                 lib.install_foreign(g_late, 2)
                 expect_eq(g_late(5), 2005, "g_late(5) foreign")
                 v16.disable()
@@ -2004,10 +2014,13 @@ class TestContractHonesty(unittest.TestCase):
                 # 4. INVALIDATE defers unhook AND foreign install inside INVALIDATE survives restore.
                 def h_inv(x): return x + 1
                 def h_alt(x): return x + 50
+                h0 = v16.inspect(h_inv)
                 expect_eq(h_inv(5), 6, "h_inv(5) warmup")
                 expect_eq(h_inv(6), 7, "h_inv(6) warmup")
                 h_pre = v16.inspect(h_inv)
-                check(h_pre["native_ok_returns"] >= 2, f"h_inv native_ok_returns expected >= 2 got {h_pre!r}")
+                check(h_pre["native_ok_returns"] - h0["native_ok_returns"] >= 2, f"h_inv native_ok delta pre={h0!r} post={h_pre!r}")
+                expect_eq(h_pre["stock_fallbacks"] - h0["stock_fallbacks"], 0, f"h_inv fb delta post={h_pre!r}")
+                expect_eq(h_pre["deopt_exits"] - h0["deopt_exits"], 0, f"h_inv deopt delta post={h_pre!r}")
                 wid = lib.arm_inv_watch(h_inv, 0)
                 check(wid >= 0, f"arm_inv_watch(h_inv, 0) returned {wid!r}")
                 try:
@@ -2059,12 +2072,17 @@ class TestContractHonesty(unittest.TestCase):
                     def g_mt_alt(x): return x + 99
                     expect_eq(g_mt(5), 6, "g_mt(5) warmup")
                     expect_eq(g_mt(6), 7, "g_mt(6) warmup")
+                    started = threading.Event()
                     installed = threading.Event()
                     done = threading.Event()
                     errs = []
+                    post_iters = [0]
                     def churn():
                         try:
-                            for i in range(40):
+                            started.set()
+                            for i in range(200):
+                                if installed.is_set() and post_iters[0] >= 20:
+                                    break
                                 v16.disable()
                                 v16.enable(warmup=1)
                                 tok_mt = v16._v16._begin_verify(g_mt)
@@ -2074,6 +2092,7 @@ class TestContractHonesty(unittest.TestCase):
                                     g_mt.__code__ = g_mt_alt.__code__
                                 compile_fn(g_mt)
                                 if installed.is_set():
+                                    post_iters[0] += 1
                                     got_mt = g_mt(5)
                                     if got_mt != 2005:
                                         errs.append(("churn", i, got_mt))
@@ -2084,6 +2103,7 @@ class TestContractHonesty(unittest.TestCase):
                             done.set()
                     t = threading.Thread(target=churn)
                     t.start()
+                    check(started.wait(timeout=5), "3.15t churn thread failed to start")
                     lib.install_foreign(g_mt, 2)
                     installed.set()
                     while not done.is_set():
@@ -2093,7 +2113,9 @@ class TestContractHonesty(unittest.TestCase):
                             break
                     t.join(timeout=15)
                     check(not t.is_alive(), "3.15t churn thread hung")
+                    check(post_iters[0] >= 20, f"3.15t churn post_iters={post_iters[0]} < 20")
                     expect_eq(errs, [], "3.15t concurrent foreign setter")
+                    expect_eq(g_mt(5), 2005, "g_mt(5) after churn finished")
                 # 6. verify() while disabled must allow later enable() to execute natively
                 #    without another verify()/compile(), while preserving intervening foreign owners.
                 v16.disable()
@@ -2489,10 +2511,37 @@ class TestContractHonesty(unittest.TestCase):
         """Real panic inside either watcher callback closes gate and invalidates cached code."""
         import subprocess
         import sys
+        import tempfile
         import textwrap
 
+        fwd_src = """
+        #include <Python.h>
+        static vectorcallfunc g_saved_vc = NULL;
+        static long g_visits = 0;
+        static PyObject *fwd_wrapper(
+            PyObject *callable, PyObject *const *args, size_t nargsf, PyObject *kwnames
+        ) {
+            g_visits += 1;
+            if (g_visits > 4) {
+                PyErr_SetString(PyExc_RuntimeError, "recursive foreign wrapper reentry");
+                return NULL;
+            }
+            return g_saved_vc(callable, args, nargsf, kwnames);
+        }
+        void install_fwd(PyObject *fn) {
+            g_saved_vc = ((PyFunctionObject *)fn)->vectorcall;
+            g_visits = 0;
+            PyFunction_SetVectorcall((PyFunctionObject *)fn, fwd_wrapper);
+        }
+        long fwd_visits(void) { return g_visits; }
+        void reset_fwd_visits(void) { g_visits = 0; }
+        int fwd_is_installed(PyObject *fn) {
+            return ((PyFunctionObject *)fn)->vectorcall == fwd_wrapper ? 1 : 0;
+        }
+        """
+
         script = textwrap.dedent("""
-            import importlib, sys
+            import ctypes, importlib, sys
             def check(ok, msg=""):
                 if not ok:
                     raise AssertionError(msg)
@@ -2501,6 +2550,14 @@ class TestContractHonesty(unittest.TestCase):
                     raise AssertionError(f"{op}: expected={expected!r} actual={actual!r}")
             v16 = importlib.import_module(sys.argv[1])
             mode = sys.argv[2]
+            wrapped = sys.argv[3] == "1"
+            lib = None
+            if wrapped:
+                lib = ctypes.PyDLL(sys.argv[4])
+                lib.install_fwd.argtypes = [ctypes.py_object]
+                lib.fwd_visits.restype = ctypes.c_long
+                lib.fwd_is_installed.argtypes = [ctypes.py_object]
+                lib.fwd_is_installed.restype = ctypes.c_int
             v16.enable(warmup=1)
             if mode == "dict":
                 ns = {"G": 10}
@@ -2514,6 +2571,8 @@ class TestContractHonesty(unittest.TestCase):
                 check(pre["native_ok_returns"] >= 4, f"dict warmup pre={pre!r}")
                 expect_eq(pre["stock_fallbacks"], 0, f"dict warmup fb pre={pre!r}")
                 expect_eq(pre["deopt_exits"], 0, f"dict warmup deopt pre={pre!r}")
+                if wrapped:
+                    lib.install_fwd(g)
                 v16._v16._test_arm_watcher_panic(1)
                 ns["G"] = 99
                 want_post = 104
@@ -2528,44 +2587,58 @@ class TestContractHonesty(unittest.TestCase):
                 check(pre["native_ok_returns"] >= 4, f"func warmup pre={pre!r}")
                 expect_eq(pre["stock_fallbacks"], 0, f"func warmup fb pre={pre!r}")
                 expect_eq(pre["deopt_exits"], 0, f"func warmup deopt pre={pre!r}")
+                if wrapped:
+                    lib.install_fwd(g)
                 v16._v16._test_arm_watcher_panic(2)
                 g.__code__ = alt.__code__
                 want_post = 55
-            expect_eq(v16.is_enabled(), False, f"{mode} is_enabled after watcher panic")
-            expect_eq(g(5), want_post, f"{mode} g(5) after watcher panic")
+            expect_eq(v16.is_enabled(), False, f"{mode}/{wrapped} is_enabled after watcher panic")
+            expect_eq(g(5), want_post, f"{mode}/{wrapped} g(5) after watcher panic")
+            if wrapped:
+                expect_eq(lib.fwd_visits(), 1, f"{mode}/wrapped fwd_visits #1")
+                expect_eq(lib.fwd_is_installed(g), 1, f"{mode}/wrapped wrapper kept #1")
             post = v16.inspect(g)
-            expect_eq(post["compiled"], True, f"{mode} g compiled post={post!r}")
-            expect_eq(post["active"], False, f"{mode} g active post={post!r}")
-            check(post["entries"] and all(e["active"] is False for e in post["entries"]), f"{mode} g entries post={post!r}")
-            expect_eq(post["native_ok_returns"], pre["native_ok_returns"], f"{mode} g native_ok post={post!r}")
-            expect_eq(post["stock_fallbacks"], pre["stock_fallbacks"], f"{mode} g stock_fb post={post!r}")
-            expect_eq(post["deopt_exits"], pre["deopt_exits"], f"{mode} g deopt post={post!r}")
+            expect_eq(post["compiled"], True, f"{mode}/{wrapped} g compiled post={post!r}")
+            expect_eq(post["active"], False, f"{mode}/{wrapped} g active post={post!r}")
+            check(post["entries"] and all(e["active"] is False for e in post["entries"]), f"{mode}/{wrapped} g entries post={post!r}")
+            expect_eq(post["native_ok_returns"], pre["native_ok_returns"], f"{mode}/{wrapped} g native_ok post={post!r}")
+            expect_eq(post["stock_fallbacks"], pre["stock_fallbacks"], f"{mode}/{wrapped} g stock_fb post={post!r}")
+            expect_eq(post["deopt_exits"], pre["deopt_exits"], f"{mode}/{wrapped} g deopt post={post!r}")
             v16.enable(warmup=1)
-            expect_eq(v16.is_enabled(), False, f"{mode} enable stayed closed after watcher panic")
+            expect_eq(v16.is_enabled(), False, f"{mode}/{wrapped} enable stayed closed after watcher panic")
+            if wrapped:
+                lib.reset_fwd_visits()
+                expect_eq(g(5), want_post, f"{mode}/wrapped g(5) after failed re-enable")
+                expect_eq(lib.fwd_visits(), 1, f"{mode}/wrapped fwd_visits #2")
+                expect_eq(lib.fwd_is_installed(g), 1, f"{mode}/wrapped wrapper kept #2")
             after_re = v16.inspect(g)
-            expect_eq(after_re["active"], False, f"{mode} g active after re-enable={after_re!r}")
-            check(after_re["entries"] and all(e["active"] is False for e in after_re["entries"]), f"{mode} g entries after re-enable={after_re!r}")
+            expect_eq(after_re["active"], False, f"{mode}/{wrapped} g active after re-enable={after_re!r}")
+            check(after_re["entries"] and all(e["active"] is False for e in after_re["entries"]), f"{mode}/{wrapped} g entries after re-enable={after_re!r}")
             def h(x): return x + 2
-            expect_eq(h(5), 7, f"{mode} h(5) after failed re-enable")
+            expect_eq(h(5), 7, f"{mode}/{wrapped} h(5) after failed re-enable")
             hi = v16.inspect(h)
-            expect_eq(hi["compiled"], False, f"{mode} h.compiled={hi!r}")
-            expect_eq(hi["native_ok_returns"], 0, f"{mode} h.native_ok_returns={hi!r}")
-            expect_eq(hi["vectorcall_bound"], False, f"{mode} h.vectorcall_bound={hi!r}")
+            expect_eq(hi["compiled"], False, f"{mode}/{wrapped} h.compiled={hi!r}")
+            expect_eq(hi["native_ok_returns"], 0, f"{mode}/{wrapped} h.native_ok_returns={hi!r}")
+            expect_eq(hi["vectorcall_bound"], False, f"{mode}/{wrapped} h.vectorcall_bound={hi!r}")
         """)
-        for mode in ("dict", "func"):
-            proc = subprocess.run(
-                [sys.executable, "-c", script, _V16.__name__, mode],
-                env={**os.environ, "V16": "0"},
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=20,
-            )
-            self.assertEqual(
-                proc.returncode,
-                0,
-                f"watcher panic mode={mode} stdout={proc.stdout!r} stderr={proc.stderr!r}",
-            )
+        with tempfile.TemporaryDirectory() as tmp:
+            lib_path = os.path.join(tmp, "fwd_vc.so")
+            self._build_c_probe(tmp, "fwd_vc", fwd_src)
+            for mode in ("dict", "func"):
+                for wrapped in ("0", "1"):
+                    proc = subprocess.run(
+                        [sys.executable, "-c", script, _V16.__name__, mode, wrapped, lib_path],
+                        env={**os.environ, "V16": "0"},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=20,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"watcher panic mode={mode} wrapped={wrapped} stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                    )
 
     def test_blocked_global_recovers_post_toggle(self) -> None:
         """Blocked UnsupportedGlobal recovers after disable() -> enable() -> global mutate."""
