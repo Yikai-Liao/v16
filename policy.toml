@@ -9,6 +9,7 @@ trusted_files = [
   "CLAUDE.md",
   "bench/**",
   "conformance/**",
+  "crates/v16-macros/tests/governance.rs",
   "policy.toml",
   "tests/**",
   "tools/**",

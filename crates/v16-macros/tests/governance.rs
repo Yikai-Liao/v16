@@ -1862,6 +1862,22 @@ fn rust_test_naming_rules() {
             "{src:?}: got {errs:?}"
         );
     }
+    // Verify `walk_rs` scans nested `src/target/` directories (never skipped like Cargo's top-level target/).
+    let nonce = std::process::id();
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("repo root")
+        .join("target")
+        .join(format!("gov_walk_target_{nonce}"));
+    let nested = base.join("crates/v16-codegen/src/target");
+    fs::create_dir_all(&nested).expect("mkdir nested target");
+    let bad_rs = nested.join("mod.rs");
+    fs::write(&bad_rs, "// SPDX-License-Identifier: MIT\n#[test]\nfn smoke() {}\n").expect("write");
+    let mut found = Vec::new();
+    walk_rs(&base.join("crates/v16-codegen"), &base, &mut found);
+    let _ = fs::remove_dir_all(&base);
+    assert_eq!(found.len(), 1, "walk_rs skipped nested src/target/mod.rs: {found:?}");
 }
 
 #[test]

@@ -1302,6 +1302,36 @@ def _check_diff_mutations(tmp: Path) -> int:
         expect_ok=False,
         expect_tag="[trusted-files]",
     )
+    # Real policy.toml must protect crates/v16-macros/tests/governance.rs against unapproved edits.
+    real_policy_repo = tmp / "real_policy_gov_repo"
+    _init_git_repo(real_policy_repo)
+    real_policy = (REPO_ROOT / "policy.toml").read_text(encoding="utf-8")
+    _write_tree(real_policy_repo, {"policy.toml": real_policy})
+    _git(real_policy_repo, "commit", "-qam", "chore: install real policy.toml")
+    rp_base = _git(real_policy_repo, "rev-parse", "HEAD")
+    _git(real_policy_repo, "checkout", "-qb", "drop-sloc-check")
+    _write_tree(
+        real_policy_repo,
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS
+            + "\n#[test]\nfn gov_sloc_noop() { assert!(true); }\n"
+        },
+    )
+    _git(real_policy_repo, "commit", "-qam", "feat: weaken governance.rs")
+    rp_head = _git(real_policy_repo, "rev-parse", "HEAD")
+    rp_proc = subprocess.run(
+        [
+            sys.executable, str(GUARD_SCRIPT), "--git-dir", str(real_policy_repo / ".git"),
+            "--check-diff", "--base", rp_base, "--head", rp_head,
+            "--trusted-governance", "unapproved", "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    rp_rep = json.loads(rp_proc.stdout)
+    if rp_proc.returncode == 0 or not any("[trusted-files]" in str(v) for v in rp_rep.get("violations", [])):
+        raise AssertionError(f"MISS [real-policy-protects-governance-rs]: rc={rp_proc.returncode} rep={rp_rep}")
+    print("PASS [real-policy-protects-governance-rs] -> unapproved governance.rs edit vetoed by [trusted-files]")
+    passed += 1
     run_branch(
         "unlabelled-delete-policy-toml",
         {"policy.toml": None},

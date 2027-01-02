@@ -102,7 +102,6 @@ _RUST_MOD_SIG_RE = re.compile(
     r"(?:unsafe\s+)?"
     r"mod\s+(?:r#)?[^\W0-9][^\s{;]*\s*\{"
 )
-_RUST_CFG_TEST_RE = re.compile(r"\s*cfg\s*\(\s*test\s*\)\s*")
 
 
 @lru_cache(maxsize=None)
@@ -193,7 +192,10 @@ def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str
         phys = len(txt.splitlines())
         excl = 0
         if rel.endswith(".rs"):
-            code = sum(1 for ln in clean_all.splitlines() if ln.strip())
+            _, nocmt, unclosed = _lex_rust_checked(txt)
+            if unclosed is not None:
+                parse_errs.append(f"anti-magic[sloc-parse] {rel}: {unclosed}")
+            code = sum(1 for ln in nocmt.splitlines() if ln.strip())
         else:
             code = sum(1 for ln in clean_all.splitlines() if ln.strip())
         if is_std:
