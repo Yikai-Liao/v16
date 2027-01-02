@@ -100,6 +100,8 @@ _RUST_MOD_SIG_RE = re.compile(
     r"(?:unsafe\s+)?"
     r"mod\s+(?:r#)?[^\W0-9][^\s{;]*\s*\{"
 )
+_RUST_CFG_TEST_RE = re.compile(r"\s*cfg\s*\(\s*test\s*\)\s*")
+_INERT_MOD_ATTRS = frozenset({"allow", "expect", "warn", "deny", "forbid", "doc"})
 
 
 @lru_cache(maxsize=None)
@@ -175,6 +177,8 @@ def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str
         {"files": 0, "code": 0, "total": 0},
         {},
     )
+    excl_core, excl_std = 0, 0
+    parse_errs: list[str] = []
     for rel in files:
         if e_re and e_re.match(rel):
             continue
@@ -184,13 +188,26 @@ def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str
         if not (is_std or ic or ir):
             continue
         txt = _read(root, rel, cache)
-        clean = stripped[rel] = _strip_comments(txt, rel.endswith(".rs"))
-        phys, code = len(txt.splitlines()), sum(1 for ln in clean.splitlines() if ln.strip())
+        clean_all = stripped[rel] = _strip_comments(txt, rel.endswith(".rs"))
+        phys = len(txt.splitlines())
+        excl = 0
+        if rel.endswith(".rs"):
+            code_all, code, p_errs = _count_rust_prod_sloc(txt, rel)
+            if p_errs:
+                parse_errs.extend(p_errs)
+                code = code_all
+            else:
+                excl = code_all - code
+        else:
+            code = sum(1 for ln in clean_all.splitlines() if ln.strip())
         if is_std:
             std["files"] += 1
             std["code"] += code
             std["total"] += phys
+            excl_std += excl
             continue
+        if ic:
+            excl_core += excl
         dst = ([tot] + [by_sub[k] for k, rx in s_res.items() if rx and rx.match(rel)]) if ic else []
         if ir:
             cr = rel.split("/")[1] if rel.startswith("crates/") and "/" in rel[7:] else "root"
@@ -204,6 +221,9 @@ def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str
         "stdlib_sloc": std,
         "rust_sloc": {**rst, "crates": dict(sorted(crates.items()))},
         "subsystems": by_sub,
+        "excluded_test_code": excl_core,
+        "excluded_stdlib_test_code": excl_std,
+        "parse_errors": parse_errs,
     }
 
 
@@ -216,7 +236,7 @@ def _is_finite_num(val: object) -> bool:
 
 
 def check_core_sloc_ceiling(sloc: dict, ratchet: dict) -> list[str]:
-    errs: list[str] = []
+    errs: list[str] = list(sloc.get("parse_errors", ()))
     cap = ratchet.get("max_core_sloc")
     if cap is not None:
         if not _is_exact_int(cap):
@@ -528,9 +548,11 @@ def _audit_test_name(rel: str, ln: int, name: str, limit: int, *, is_py: bool) -
     return errs
 
 
-def _strip_rust_comments_and_strings(src: str) -> str:
-    """Replace Rust comments and string/char interiors with spaces, preserving line numbers."""
+def _lex_rust_checked(src: str) -> tuple[str, str, str | None]:
+    """Single-pass Rust lexer returning (blank_comments_and_strings, blank_comments_only, unclosed)."""
     out: list[str] = []
+    nocmt: list[str] = []
+    unclosed: str | None = None
     n, i = len(src), 0
     while i < n:
         ch = src[i]
@@ -538,24 +560,32 @@ def _strip_rust_comments_and_strings(src: str) -> str:
         if ch == "/" and nxt == "/":
             while i < n and src[i] != "\n":
                 out.append(" ")
+                nocmt.append(" ")
                 i += 1
             continue
         if ch == "/" and nxt == "*":
             depth = 1
             out.extend((" ", " "))
+            nocmt.extend((" ", " "))
             i += 2
             while i < n and depth > 0:
                 if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
                     depth += 1
                     out.extend((" ", " "))
+                    nocmt.extend((" ", " "))
                     i += 2
                 elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
                     depth -= 1
                     out.extend((" ", " "))
+                    nocmt.extend((" ", " "))
                     i += 2
                 else:
-                    out.append("\n" if src[i] == "\n" else " ")
+                    pad = "\n" if src[i] == "\n" else " "
+                    out.append(pad)
+                    nocmt.append(pad)
                     i += 1
+            if depth > 0 and unclosed is None:
+                unclosed = "unclosed block comment"
             continue
         raw_start = i
         if ch in ("b", "c") and nxt == "r":
@@ -571,51 +601,170 @@ def _strip_rust_comments_and_strings(src: str) -> str:
                 close = '"' + "#" * hashes
                 out.extend(" " * (j - i))
                 out.append('"')
+                nocmt.append(src[i : j + 1])
                 j += 1
                 end = src.find(close, j)
                 stop = n if end == -1 else end
+                nocmt.append(src[j:stop])
                 for k in range(j, stop):
                     out.append("\n" if src[k] == "\n" else " ")
                 if end != -1:
                     out.append('"')
                     out.extend(" " * hashes)
+                    nocmt.append(close)
                     i = end + len(close)
                 else:
+                    if unclosed is None:
+                        unclosed = "unclosed raw string"
                     i = n
                 continue
         if ch == '"':
             out.append('"')
+            nocmt.append('"')
             i += 1
+            closed = False
             while i < n:
                 c = src[i]
                 if c == "\\" and i + 1 < n:
                     out.append("\n" if src[i + 1] == "\n" else " ")
                     out.append(" ")
+                    nocmt.append(src[i : i + 2])
                     i += 2
                 elif c == '"':
                     out.append('"')
+                    nocmt.append('"')
                     i += 1
+                    closed = True
                     break
                 else:
                     out.append("\n" if c == "\n" else " ")
+                    nocmt.append(c)
                     i += 1
+            if not closed and unclosed is None:
+                unclosed = "unclosed string literal"
             continue
         if ch == "'" and i + 2 < n:
             if nxt == "\\":
-                end = src.find("'", i + 2)
+                end = src.find("'", i + 3)
                 if end != -1 and end - i <= 12 and "\n" not in src[i:end]:
                     out.append("'")
                     out.extend(" " * (end - i - 1))
                     out.append("'")
+                    nocmt.append(src[i : end + 1])
                     i = end + 1
                     continue
             elif src[i + 2] == "'" and nxt != "\n":
                 out.extend(("'", " ", "'"))
+                nocmt.append(src[i : i + 3])
                 i += 3
                 continue
         out.append(ch)
+        nocmt.append(ch)
         i += 1
+    return "".join(out), "".join(nocmt), unclosed
+
+
+def _strip_rust_comments_and_strings(src: str) -> str:
+    """Replace Rust comments and string/char interiors with spaces, preserving line numbers."""
+    return _lex_rust_checked(src)[0]
+
+
+def _is_inert_mod_attr(body: str) -> bool:
+    head = body.strip().split("=", 1)[0].split("(", 1)[0].strip()
+    return "::" not in head and not head.startswith("r#") and head in _INERT_MOD_ATTRS
+
+
+def _find_rust_cfg_test_spans(clean: str, rel: str) -> tuple[list[tuple[int, int]], list[str]]:
+    """Validate (), [], {} nesting and return strictly top-level `#[cfg(test)] mod` spans."""
+    pairs = {")": "(", "]": "[", "}": "{"}
+    stack: list[str] = []
+    for ch in clean:
+        if ch in "([{":
+            stack.append(ch)
+        elif ch in ")]}":
+            if not stack or stack[-1] != pairs[ch]:
+                return [], [f"anti-magic[sloc-parse] {rel}: mismatched delimiter {ch!r}"]
+            stack.pop()
+    if stack:
+        return [], [f"anti-magic[sloc-parse] {rel}: unclosed delimiter {stack[-1]!r}"]
+    spans: list[tuple[int, int]] = []
+    attrs = list(_iter_rust_attrs(clean))
+    n_attrs, i, skip_until = len(attrs), 0, -1
+    scan_pos = 0
+    b_depth = p_depth = k_depth = 0
+    while i < n_attrs:
+        if attrs[i][0] < skip_until:
+            i += 1
+            continue
+        group = [attrs[i]]
+        while i + 1 < n_attrs and clean[group[-1][1] : attrs[i + 1][0]].strip() == "":
+            i += 1
+            group.append(attrs[i])
+        i += 1
+        grp_start = group[0][0]
+        while scan_pos < grp_start:
+            ch = clean[scan_pos]
+            if ch == "{":
+                b_depth += 1
+            elif ch == "}":
+                b_depth -= 1
+            elif ch == "(":
+                p_depth += 1
+            elif ch == ")":
+                p_depth -= 1
+            elif ch == "[":
+                k_depth += 1
+            elif ch == "]":
+                k_depth -= 1
+            scan_pos += 1
+        # Only exclude at top-level item scope so macro-wrapped args cannot hide live code.
+        if b_depth != 0 or p_depth != 0 or k_depth != 0:
+            continue
+        bodies = [b for _, _, _, _, b in group]
+        if not any(_RUST_CFG_TEST_RE.fullmatch(b) for b in bodies):
+            continue
+        # Only allow sibling unqualified inert/lint attrs so proc-macros or mixed cfg cannot bypass exclusion.
+        if any(not _RUST_CFG_TEST_RE.fullmatch(b) and not _is_inert_mod_attr(b) for b in bodies):
+            continue
+        pos = group[-1][1]
+        while pos < len(clean) and clean[pos].isspace():
+            pos += 1
+        mod_m = _RUST_MOD_SIG_RE.match(clean, pos)
+        if mod_m is None:
+            continue
+        close = _rust_brace_close(clean, mod_m.end() - 1)
+        if close >= len(clean):
+            return [], [f"anti-magic[sloc-parse] {rel}: unclosed cfg(test) mod"]
+        spans.append((grp_start, close + 1))
+        skip_until = close + 1
+    return spans, []
+
+
+def _blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
+    out: list[str] = []
+    pos = 0
+    for start, end in spans:
+        out.append(text[pos:start])
+        out.append("".join("\n" if ch == "\n" else " " for ch in text[start:end]))
+        pos = end
+    out.append(text[pos:])
     return "".join(out)
+
+
+def _count_rust_prod_sloc(src: str, rel: str) -> tuple[int, int, list[str]]:
+    """Derive (all_code_lines, prod_code_lines, errors) from one checked Rust lexer pass."""
+    clean, nocmt, unclosed = _lex_rust_checked(src)
+    code_all = sum(1 for ln in nocmt.splitlines() if ln.strip())
+    if unclosed is not None:
+        return code_all, code_all, [f"anti-magic[sloc-parse] {rel}: {unclosed}"]
+    spans, errs = _find_rust_cfg_test_spans(clean, rel)
+    if errs:
+        return code_all, code_all, errs
+    prod_nocmt = _blank_spans(nocmt, spans)
+    code_prod = sum(1 for ln in prod_nocmt.splitlines() if ln.strip())
+    return code_all, code_prod, []
 
 
 def _norm_rust_ident(seg: str) -> str:
@@ -1950,15 +2099,22 @@ def main(argv: list[str] | None = None) -> int:
     if "--sloc" in flags:
         sloc = compute_sloc(root, files, policy, cache, stripped)
         t, r, s = sloc["total"], sloc["rust_sloc"], sloc["stdlib_sloc"]
+        parse_errs = sloc.get("parse_errors", [])
         if as_json:
             print(json.dumps(sloc, indent=2))
         else:
+            for e in parse_errs:
+                sys.stderr.write(f"ERROR: {e}\n")
             print(f"Core Engine SLOC (Rust + C11 island): {t['code']} code / {t['total']} total ({t['files']} files)")
             print(f"  stdlib_sloc : {s['code']:6d} code / {s['total']:6d} total ({s['files']} files)")
             print(f"  rust_sloc   : {r['code']:6d} code / {r['total']:6d} total ({r['files']} files)")
-            for k, s in list(sloc["subsystems"].items()) + [(f"rust:{c}", cs) for c, cs in r["crates"].items()]:
-                print(f"  {k:12s}: {s['code']:6d} code / {s['total']:6d} total ({s['files']} files)")
-        return 0
+            print(
+                f"  cfg_test_ex : {sloc['excluded_test_code']:6d} core / "
+                f"{sloc['excluded_stdlib_test_code']:6d} stdlib (#[cfg(test)] mod)"
+            )
+            for k, sub in list(sloc["subsystems"].items()) + [(f"rust:{c}", cs) for c, cs in r["crates"].items()]:
+                print(f"  {k:12s}: {sub['code']:6d} code / {sub['total']:6d} total ({sub['files']} files)")
+        return 1 if parse_errs else 0
     ast_items = [("test", r) for r in files if r.startswith("tests/") and r.endswith(".py")]
     semi_items = [
         ("semi", r)
