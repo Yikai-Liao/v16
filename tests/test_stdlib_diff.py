@@ -8,9 +8,9 @@ drift, `v16.is_enabled()`, native kernel compilation). Mode 2 (`--cpython-lib-te
 """
 from __future__ import annotations
 
-import abc, argparse, bisect, collections, contextlib, dataclasses, decimal, enum
-import fractions, functools, gc, heapq, json, math, os, re, statistics, struct
-import subprocess, sys, tempfile, time, unittest
+import _pydecimal, abc, argparse, bisect, collections, contextlib, dataclasses, decimal, difflib, enum
+import fractions, functools, gc, heapq, ipaddress, json, math, os, re, statistics, struct
+import subprocess, sys, tempfile, time, tomllib, unittest
 from pathlib import Path
 from typing import Any
 
@@ -229,10 +229,62 @@ def _run_scenarios(use_jit: bool) -> dict[str, Any]:
                 statistics.median(vals), statistics.fmean(vals), popped,
                 bisect.bisect_left(svals, 4), list(od.items()), list(dq), rt)
     record("closures_containers_exc", (), _run_closures_stdlib)
-    meta: dict[str, Any] = {"v16_enabled": True, "kernels": {}, "stats": {}}
+    # 7. Real unedited stdlib targets: _pydecimal, difflib, fractions, ipaddress, tomllib.
+    def _run_pydecimal() -> Any:
+        d1 = _pydecimal.Decimal("12.345")
+        d2 = _pydecimal.Decimal("0.655")
+        with _pydecimal.localcontext() as ctx:
+            ctx.prec = 10
+            s, q = d1 + d2, (d1 * _pydecimal.Decimal("3")).quantize(_pydecimal.Decimal("0.01"))
+        return (str(s), str(q), s == _pydecimal.Decimal("13.000"))
+
+    def _run_difflib() -> Any:
+        sm = difflib.SequenceMatcher(None, "alpha_beta_gamma_123", "alpha_delta_gamma_123")
+        ud = list(difflib.unified_diff(["a\n", "b\n", "c\n"], ["a\n", "x\n", "c\n"], lineterm=""))
+        return (round(sm.ratio(), 6), len(sm.get_matching_blocks()), ud)
+
+    def _run_fractions() -> Any:
+        f1 = fractions.Fraction(355, 113)
+        f2 = fractions.Fraction(22, 7)
+        return (f1 - f2, f1.limit_denominator(20), f2 > f1)
+
+    def _run_ipaddress() -> Any:
+        net = ipaddress.ip_network("192.168.10.0/24")
+        sub = ipaddress.ip_network("192.168.10.64/26")
+        addr = ipaddress.IPv4Address("192.168.10.77")
+        summarized = [str(n) for n in ipaddress.summarize_address_range(
+            ipaddress.IPv4Address("10.0.0.0"), ipaddress.IPv4Address("10.0.0.3")
+        )]
+        return (sub.subnet_of(net), addr in sub, net.num_addresses, summarized)
+
+    toml_doc = (
+        "[server]\nhost = '127.0.0.1'\nports = [8000, 8001, 8002]\nenabled = true\n"
+        "ratio = 0.75\n[[items]]\nname = 'a'\nval = 1\n[[items]]\nname = 'b'\nval = 2\n"
+    )
+
+    def _run_tomllib() -> Any:
+        return tomllib.loads(toml_doc)
+
+    record("stdlib_pydecimal", (), _run_pydecimal)
+    record("stdlib_difflib", (), _run_difflib)
+    record("stdlib_fractions", (), _run_fractions)
+    record("stdlib_ipaddress", (), _run_ipaddress)
+    record("stdlib_tomllib", (), _run_tomllib)
+    stdlib_targets: list[tuple[str, Any]] = [
+        ("_pydecimal.Decimal.__add__", _pydecimal.Decimal.__add__),
+        ("difflib.SequenceMatcher.ratio", difflib.SequenceMatcher.ratio),
+        ("fractions.Fraction.limit_denominator", fractions.Fraction.limit_denominator),
+        ("ipaddress.IPv4Address._ip_int_from_string", ipaddress.IPv4Address._ip_int_from_string.__func__),
+        ("tomllib._parser.parse_array", tomllib._parser.parse_array),
+    ]
+    meta: dict[str, Any] = {"v16_enabled": True, "kernels": {}, "stdlib_targets": {}, "stats": {}}
     if v16_mod is not None:
         meta["v16_enabled"] = bool(v16_mod.is_enabled())
         meta["kernels"] = {n: {k: v16_mod.inspect(f).get(k) for k in ("compiled", "native_ok_returns", "stock_fallbacks", "deopt_exits")} for n, f in hot_fns}
+        meta["stdlib_targets"] = {
+            n: {k: v16_mod.inspect(f).get(k) for k in ("compiled", "native_ok_returns", "stock_fallbacks", "deopt_exits")}
+            for n, f in stdlib_targets
+        }
         st = v16_mod.stats()
         meta["stats"] = {k: st.get(k) for k in ("compiled_functions", "native_calls", "bailout_calls", "watcher_invalidations")}
     return {"scenarios": scenarios, "leaks": leaks_all, "meta": meta}
@@ -295,8 +347,12 @@ def run_mode1() -> dict[str, Any]:
     if not meta.get("v16_enabled"): failures.append("v16.is_enabled() became False during Mode 1")
     compiled = _clean_native_kernels(meta.get("kernels", {}))
     if not compiled: failures.append(f"No clean native witness (compiled, native_ok_returns>0, stock_fallbacks==0, deopt_exits==0): {meta.get('kernels')}")
+    stats = meta.get("stats", {})
+    if int(stats.get("native_calls", 0)) <= 0:
+        failures.append(f"Mode 1 native_calls floor violated: {stats}")
     return {"ok": not failures, "scenarios": results, "failures": failures, "kernels": meta.get("kernels", {}),
-            "compiled_kernels": compiled, "stats": meta.get("stats", {}), "v16_enabled": meta.get("v16_enabled", False)}
+            "stdlib_targets": meta.get("stdlib_targets", {}),
+            "compiled_kernels": compiled, "stats": stats, "v16_enabled": meta.get("v16_enabled", False)}
 
 def run_mode2(raw_path: str, modules: list[str], timeout: int) -> dict[str, Any]:
     lib_dir, rows, any_fail = _resolve_lib_dir(raw_path), [], False
@@ -313,15 +369,20 @@ def run_mode2(raw_path: str, modules: list[str], timeout: int) -> dict[str, Any]
         base_pass = sorted(tid for tid, st in st_t.items() if st == "pass")
         regs = [{"id": tid, "jit": jt_t.get(tid, "missing")} for tid in base_pass if jt_t.get(tid) != "pass"]
         jit_ok = bool(jit["data"].get("v16_enabled", False))
+        jit_stats = jit["data"].get("stats", {})
+        native_floor_ok = not base_pass or (
+            int(jit_stats.get("compiled_functions", 0)) > 0 and int(jit_stats.get("native_calls", 0)) > 0
+        )
         stock_bad = stock["rc"] != 0 or stock["timed_out"] or not base_pass
-        failed = stock_bad or jit["rc"] != 0 or jit["timed_out"] or bool(regs) or not jit_ok
+        failed = stock_bad or jit["rc"] != 0 or jit["timed_out"] or bool(regs) or not jit_ok or not native_floor_ok
         any_fail |= failed
         status = "no_baseline" if stock_bad else ("fail" if failed else "pass")
         rows.append({"module": mod, "status": status,
                      "stock_rc": stock["rc"], "jit_rc": jit["rc"], "timed_out": jit["timed_out"], "stock": cnt(st_t), "jit": cnt(jt_t),
                      "baseline_pass": len(base_pass), "regressions": regs[:20], "regression_count": len(regs),
                      "stock_s": stock["elapsed_s"], "jit_s": jit["elapsed_s"], "v16_enabled": jit_ok,
-                     "stats": jit["data"].get("stats", {}), "stderr_tail": jit["stderr"] if jit["rc"] else ""})
+                     "native_floor_ok": native_floor_ok,
+                     "stats": jit_stats, "stderr_tail": jit["stderr"] if jit["rc"] else ""})
     return {"ok": not any_fail, "lib_dir": str(lib_dir), "modules": rows}
 
 def main(argv: list[str] | None = None) -> int:
