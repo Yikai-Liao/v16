@@ -412,166 +412,8 @@ def _check_static_mutations(tmp: Path) -> int:
     print("PASS [stdlib-sloc-disjoint] -> stdlib_sloc=10 excluded from core_sloc")
     passed += 1
 
-    # Positive: strictly #[cfg(test)] mod <name> { ... } excluded from core_sloc & stdlib_sloc,
-    # keeping code after mod tests, nested mods, escaped quotes, raw strings, comments, and mod decls.
-    cfg_ok = tmp / "static_cfg_test_sloc_ok"
-    cfg_files = dict(CLEAN_FILES)
-    cfg_files["crates/v16-py/src/cfg_sloc.rs"] = (
-        "// SPDX-License-Identifier: MIT\n"
-        "pub fn before_tests() -> u32 { 1 }\n"
-        "#[cfg(test)]\n"
-        "mod tests {\n"
-        "    mod inner {\n"
-        "        fn helper() -> &'static str {\n"
-        '            let _ = ("}", r#"}"#, br#"}"#, cr#"}"#, \'}\', b\'}\', (\'\\\'\', \'}\'));\n'
-        "            /* } /* nested } */ still comment */\n"
-        "            // }\n"
-        '            "ok"\n'
-        "        }\n"
-        "    }\n"
-        "    #[cfg(test)]\n"
-        "    mod nested_cfg {\n"
-        "        #[test]\n"
-        "        fn nested_check_ok() { assert_eq!(1, 1); }\n"
-        "    }\n"
-        "    #[test]\n"
-        "    fn cfg_mod_passes() { assert_eq!(inner::helper(), \"ok\"); }\n"
-        "}\n"
-        "pub fn after_tests() -> u32 { 2 }\n"
-        "#[cfg(test)]\n"
-        "mod decl_only;\n"
-        "pub fn after_decl() -> u32 { 3 }\n"
-        "#[cfg(test)]\n"
-        "fn standalone_helper() -> u32 { 4 }\n"
-        "#[cfg(not(test))]\n"
-        "mod prod_only {\n"
-        "    pub fn prod_fn() -> u32 { 5 }\n"
-        "}\n"
-        "#[cfg(any(test, feature = \"extra\"))]\n"
-        "mod any_cfg {\n"
-        "    pub fn any_fn() -> u32 { 6 }\n"
-        "}\n"
-        "#[cfg(all(test, unix))]\n"
-        "mod all_cfg {\n"
-        "    pub fn all_fn() -> u32 { 7 }\n"
-        "}\n"
-        "#[cfg(test)]\n"
-        "#[cfg(not(test))]\n"
-        "mod mixed_cfg {\n"
-        "    pub fn mixed_fn() -> u32 { 8 }\n"
-        "}\n"
-        "#[cfg(test)]\n"
-        "#[cfg_attr(not(test), path = \"prod.rs\")]\n"
-        "mod mixed_cfg_attr {\n"
-        "    pub fn attr_fn() -> u32 { 9 }\n"
-        "}\n"
-        "#[cfg(test)]\n"
-        "#[core::cfg_attr(not(test), path = \"prod.rs\")]\n"
-        "mod qual_cfg_attr {\n"
-        "    pub fn q_fn() -> u32 { 11 }\n"
-        "}\n"
-        "#[cfg(test)]\n"
-        "#[allow(dead_code)]\n"
-        "mod allowed_tests {\n"
-        "    #[test]\n"
-        "    fn allowed_check_ok() { assert!(true); }\n"
-        "}\n"
-        "pub fn tail_fn() -> u32 { 10 }\n"
-        "pub fn inline_prefix() {} #[cfg(test)] mod inline_t { #[test] fn inline_check_ok() {} } pub fn inline_suffix() {}\n"
-    )
-    cfg_files["crates/v16-ir/src/stdlib_cfg.rs"] = (
-        "// SPDX-License-Identifier: MIT\n"
-        "pub fn std_prod() -> u32 { 1 }\n"
-        "#[cfg(test)]\n"
-        "mod tests {\n"
-        "    #[test]\n"
-        "    fn std_check_ok() { assert_eq!(1, 1); }\n"
-        "}\n"
-    )
-    _write_tree(cfg_ok, cfg_files)
-    rc, cfg_rep = _run_guard_root(cfg_ok)
-    # Count expected non-blank non-comment lines outside strictly #[cfg(test)] mod { ... }:
-    # cfg_sloc.rs: before(1) + after(1) + #[cfg(test)](1) + decl_only(1) + after_decl(1)
-    #   + #[cfg(test)](1) + standalone_helper(1) + prod_only(4) + any_cfg(4) + all_cfg(4)
-    #   + mixed_cfg(5) + mixed_cfg_attr(5) + qual_cfg_attr(5) + tail_fn(1) + inline_line(1) = 36 code lines
-    #   excluded in cfg_sloc.rs: tests(18 - 2 comment-only = 16) + allowed_tests(6) = 22 lines
-    # stdlib_cfg.rs: std_prod(1), excluded=5
-    exp_core = base_rep["sloc"]["total"]["code"] + 36
-    exp_excl_core = 22
-    exp_std = 1
-    exp_excl_std = 5
-    got_sloc = cfg_rep["sloc"]
-    checks = {
-        "total.code": (got_sloc["total"]["code"], exp_core),
-        "excluded_test_code": (got_sloc["excluded_test_code"], exp_excl_core),
-        "stdlib_sloc.code": (got_sloc["stdlib_sloc"]["code"], exp_std),
-        "excluded_stdlib_test_code": (got_sloc["excluded_stdlib_test_code"], exp_excl_std),
-    }
-    mismatches = {k: {"expected": e, "actual": a} for k, (a, e) in checks.items() if a != e}
-    if rc != 0 or mismatches:
-        raise AssertionError(
-            f"cfg(test) mod SLOC accounting wrong: rc={rc} mismatches={mismatches} "
-            f"sloc={got_sloc} errs={cfg_rep.get('errors')}"
-        )
-    # Also ensure --sloc CLI reports cfg_test_ex and exits 0.
-    exp_line = f"cfg_test_ex : {exp_excl_core:6d} core / {exp_excl_std:6d} stdlib"
-    sloc_cli = subprocess.run(
-        [sys.executable, str(GUARD_SCRIPT), "--root", str(cfg_ok), "--sloc"],
-        capture_output=True, text=True, check=False,
-    )
-    if sloc_cli.returncode != 0 or exp_line not in sloc_cli.stdout:
-        raise AssertionError(
-            f"--sloc output wrong: rc={sloc_cli.returncode} expected_line={exp_line!r} "
-            f"out={sloc_cli.stdout!r} err={sloc_cli.stderr!r}"
-        )
-    print("PASS [cfg-test-mod-sloc] -> excluded 22 core / 5 stdlib; prod/mixed/decl/inline counted")
-    passed += 1
-
-    # Positive: '"' char literals bracketing a blanked cfg(test) mod must never pair
-    # across the removed block and hide a subsequent `"/*"` string or live function.
-    quote_ok = tmp / "static_quote_across_cfg_mod"
-    quote_files = dict(CLEAN_FILES)
-    quote_files["crates/v16-py/src/quote_span.rs"] = (
-        "// SPDX-License-Identifier: MIT\n"
-        "pub const QUOTE: char = '\"';\n"
-        "#[cfg(test)]\n"
-        "mod tests {\n"
-        "    #[test]\n"
-        "    fn quote_matches() { assert_eq!(super::QUOTE, '\"'); }\n"
-        "}\n"
-        'pub const OPEN: &str = "/*";\n'
-        "pub fn live() -> u32 { let _ = ([1]); 42 }\n"
-    )
-    _write_tree(quote_ok, quote_files)
-    rc_q, rep_q = _run_guard_root(quote_ok)
-    exp_q_core = base_rep["sloc"]["total"]["code"] + 3
-    if rc_q != 0 or rep_q["sloc"]["total"]["code"] != exp_q_core or rep_q["sloc"]["excluded_test_code"] != 5:
-        raise AssertionError(
-            f"quote-span SLOC wrong: rc={rc_q} exp_core={exp_q_core} exp_excl=5 "
-            f"sloc={rep_q['sloc']} errs={rep_q.get('errors')}"
-        )
-    print("PASS [cfg-test-quote-span] -> '\"' across cfg(test) mod does not hide \"/*\" or live()")
-    passed += 1
-
-    # Positive: valid Rust test with quoted bracket attribute & commented/quoted test snippets pass
-    rs_ok = tmp / "static_rust_naming_ok"
-    rs_ok_files = dict(CLEAN_FILES)
-    rs_ok_files["crates/v16-ir/tests/naming_ok.rs"] = (
-        "// SPDX-License-Identifier: MIT\n"
-        "// #[test] fn adversarial_catches_index() {}\n"
-        'const DOC: &str = "#[test] fn smoke() {}";\n'
-        '#[test]\n#[should_panic(expected = "missing [0]")]\n'
-        "fn parser_rejects_empty() {}\n"
-        "#[test]\nfn caf\u00e9_parses() {}\n"
-        "#[cfg_attr(all(test, unix), test)]\nfn unix_guard_passes() {}\n"
-        "#[cfg_attr(all(test, unix), inline)]\nfn smoke() {}\n"
-    )
-    _write_tree(rs_ok, rs_ok_files)
-    rc, rs_rep = _run_guard_root(rs_ok)
-    if rc != 0 or not rs_rep.get("ok"):
-        raise AssertionError(f"valid Rust naming/comment fixture rejected: rc={rc} rep={rs_rep}")
-    print("PASS [rust-naming-comments-and-attrs] -> comments/strings ignored & valid quoted-bracket attr ok")
-    passed += 1
+    # Rust #[cfg(test)] SLOC exclusion, quote-span isolation, and Rust naming tests
+    # now run in-memory via `syn` + `proc-macro2` in `crates/v16-macros/tests/governance.rs`.
 
     # Positive & negative partial-family-cherry-pick probe against real tests/test_protocol_parity.py
     import types as _types
@@ -623,16 +465,6 @@ def _check_static_mutations(tmp: Path) -> int:
             {"tests/test_rust_slice1.py": CLEAN_TEST + "\n    def test_weak_witness(self):\n        self.assertTrue({'compiled': True}['compiled'])\n"},
         ),
         (
-            "test-name-rust-too-long",
-            "test-naming[too-long]",
-            {
-                "crates/v16-ir/tests/long_name.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[test]\nfn this_rust_test_name_exceeds_forty_one_chr() {}\n"
-                )
-            },
-        ),
-        (
             "test-name-py-too-long",
             "test-naming[too-long]",
             {
@@ -649,42 +481,11 @@ def _check_static_mutations(tmp: Path) -> int:
             },
         ),
         (
-            "test-name-banned-prefix",
-            "test-naming[banned-pattern]",
-            {
-                "crates/v16-ir/tests/bad_pfx.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[test]\nfn adversarial_catches_foo() {}\n"
-                )
-            },
-        ),
-        (
-            "test-name-rust-raw-ident",
-            "test-naming[banned-pattern]",
-            {
-                "crates/v16-ir/tests/raw_id.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[test]\nfn r#adversarial_catches_foo() {}\n"
-                )
-            },
-        ),
-        (
             "test-name-py-async-too-long",
             "test-naming[too-long]",
             {
                 "tests/test_rust_slice1.py": CLEAN_TEST
                 + "\n    async def test_this_async_python_test_name_is_too_verbose(self):\n        self.assertEqual(1, 1)\n"
-            },
-        ),
-        (
-            "test-name-rust-quoted-bracket-attr",
-            "test-naming[banned-pattern]",
-            {
-                "crates/v16-ir/tests/bracket_attr.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    '#[test]\n#[should_panic(expected = "missing [0]")]\n'
-                    "fn adversarial_catches_index() {}\n"
-                )
             },
         ),
         (
@@ -704,52 +505,11 @@ def _check_static_mutations(tmp: Path) -> int:
             },
         ),
         (
-            "test-name-rust-single-comp",
-            "test-naming[too-short]",
-            {
-                "crates/v16-ir/tests/short_rs.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[test]\nfn smoke() {}\n"
-                )
-            },
-        ),
-        (
             "test-name-py-single-comp",
             "test-naming[too-short]",
             {
                 "tests/test_rust_slice1.py": CLEAN_TEST
                 + "\n    def test_smoke(self):\n        self.assertEqual(1, 1)\n"
-            },
-        ),
-        (
-            "test-name-rust-non-ascii-banned",
-            "test-naming[banned-pattern]",
-            {
-                "crates/v16-ir/tests/non_ascii.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[test]\nfn adversarial_catches_caf\u00e9() {}\n"
-                )
-            },
-        ),
-        (
-            "test-name-rust-non-ascii-long",
-            "test-naming[too-long]",
-            {
-                "crates/v16-ir/tests/non_ascii_long.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[test]\nfn caf\u00e9_parser_name_exceeds_forty_one_chars_x() {}\n"
-                )
-            },
-        ),
-        (
-            "test-name-rust-nested-cfg-attr",
-            "test-naming[banned-pattern]",
-            {
-                "crates/v16-ir/tests/nested_cfg.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg_attr(all(test, unix), test)]\n"
-                    "fn adversarial_catches_index() {}\n"
-                )
             },
         ),
         (
@@ -785,16 +545,6 @@ def _check_static_mutations(tmp: Path) -> int:
             },
         ),
         (
-            "test-name-rust-combining-mark",
-            "test-naming[banned-pattern]",
-            {
-                "crates/v16-ir/tests/comb_mark.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[test]\nfn parser_cafe\u0301_and_empty_and_invalid() {}\n"
-                )
-            },
-        ),
-        (
             "test-name-review2A-upper-tag",
             "test-naming[banned-pattern]",
             {
@@ -827,16 +577,6 @@ def _check_static_mutations(tmp: Path) -> int:
             },
         ),
         (
-            "test-name-nested-target-dir-rs",
-            "test-naming[too-short]",
-            {
-                "crates/v16-codegen/src/target/mod.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[test]\nfn smoke() {}\n"
-                )
-            },
-        ),
-        (
             "test-name-nested-build-dir-py",
             "test-naming[too-short]",
             {
@@ -859,26 +599,6 @@ def _check_static_mutations(tmp: Path) -> int:
                     "class Shared(unittest.TestCase):\n"
                     "    def test_smoke(self):\n"
                     "        self.assertEqual(1, 1)\n"
-                )
-            },
-        ),
-        (
-            "test-name-rust-raw-test-attr",
-            "test-naming[banned-pattern]",
-            {
-                "crates/v16-ir/tests/raw_attr.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[r#test]\nfn adversarial_catches_index() {}\n"
-                )
-            },
-        ),
-        (
-            "test-name-rust-raw-cfg-attr-test",
-            "test-naming[banned-pattern]",
-            {
-                "crates/v16-ir/tests/raw_cfg_attr.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg_attr(all(test, unix), r#test)]\nfn adversarial_catches_index() {}\n"
                 )
             },
         ),
@@ -927,242 +647,6 @@ def _check_static_mutations(tmp: Path) -> int:
             "anti-magic[core-sloc]",
             {"bench/ratchet.json": json.dumps(dict(CLEAN_RATCHET, max_core_sloc=1000.5), indent=2) + "\n"},
         ),
-        (
-            "sloc-unbalanced-cfg-test-open",
-            "anti-magic[sloc-parse]",
-            {
-                "crates/v16-py/src/bad_open.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg(test)]\n"
-                    "mod tests {\n"
-                    "    fn missing_close() {\n"
-                    "        let x = 1;\n"
-                    "}\n"
-                )
-            },
-        ),
-        (
-            "sloc-unbalanced-extra-close",
-            "anti-magic[sloc-parse]",
-            {
-                "crates/v16-py/src/bad_close.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg(test)]\n"
-                    "mod tests {}\n"
-                    "}\n"
-                )
-            },
-        ),
-        (
-            "sloc-unclosed-string",
-            "unclosed string literal",
-            {
-                "crates/v16-py/src/bad_str.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg(test)]\n"
-                    "mod tests {}\n"
-                    'let _ = "unclosed;\n'
-                )
-            },
-        ),
-        (
-            "sloc-unclosed-raw-string",
-            "unclosed raw string",
-            {
-                "crates/v16-py/src/bad_raw.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg(test)]\n"
-                    "mod tests {}\n"
-                    'let _ = r#"unclosed;\n'
-                )
-            },
-        ),
-        (
-            "sloc-unclosed-block-comment",
-            "unclosed block comment",
-            {
-                "crates/v16-py/src/bad_cmt.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg(test)]\n"
-                    "mod tests {}\n"
-                    "/* unclosed\n"
-                )
-            },
-        ),
-        (
-            "sloc-crossed-paren-bracket",
-            "mismatched delimiter",
-            {
-                "crates/v16-py/src/bad_cross_pk.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg(test)]\n"
-                    "mod tests { fn f() { let _ = ([)]; } }\n"
-                )
-            },
-        ),
-        (
-            "sloc-crossed-brace-paren",
-            "mismatched delimiter",
-            {
-                "crates/v16-py/src/bad_cross_bp.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg(test)]\n"
-                    "mod tests { fn f() { let _ = {(}); } }\n"
-                )
-            },
-        ),
-        (
-            "sloc-unclosed-paren-after-mod",
-            "unclosed delimiter",
-            {
-                "crates/v16-py/src/bad_paren.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg(test)]\n"
-                    "mod tests {}\n"
-                    "fn f(\n"
-                )
-            },
-        ),
-        (
-            "sloc-sneaky-raw-allow-mod",
-            "anti-magic[core-sloc]",
-            {
-                "crates/v16-py/src/sneaky_raw_allow.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[r#allow]\n"
-                    "#[cfg(test)]\n"
-                    "mod prod {\n"
-                    + "    pub fn x() -> u32 { 1 }\n" * 1010
-                    + "}\n"
-                )
-            },
-        ),
-        (
-            "sloc-sneaky-cfg-not-test-mod",
-            "anti-magic[core-sloc]",
-            {
-                "crates/v16-py/src/sneaky_not.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg(not(test))]\n"
-                    "mod prod {\n"
-                    + "    pub fn x() -> u32 { 1 }\n" * 1010
-                    + "}\n"
-                )
-            },
-        ),
-        (
-            "sloc-sneaky-cfg-any-mod",
-            "anti-magic[core-sloc]",
-            {
-                "crates/v16-py/src/sneaky_any.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    '#[cfg(any(test, feature = "prod"))]\n'
-                    "mod prod {\n"
-                    + "    pub fn x() -> u32 { 1 }\n" * 1010
-                    + "}\n"
-                )
-            },
-        ),
-        (
-            "sloc-sneaky-cfg-test-fn",
-            "anti-magic[core-sloc]",
-            {
-                "crates/v16-py/src/sneaky_fn.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg(test)]\n"
-                    "fn huge() {\n"
-                    + "    let _ = 1;\n" * 1010
-                    + "}\n"
-                )
-            },
-        ),
-        (
-            "sloc-sneaky-mixed-cfg-mod",
-            "anti-magic[core-sloc]",
-            {
-                "crates/v16-py/src/sneaky_mixed.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[cfg(test)]\n"
-                    "#[cfg(not(test))]\n"
-                    "mod prod {\n"
-                    + "    pub fn x() -> u32 { 1 }\n" * 1010
-                    + "}\n"
-                )
-            },
-        ),
-        (
-            "sloc-sneaky-macro-paren-mod",
-            "anti-magic[core-sloc]",
-            {
-                "crates/v16-py/src/sneaky_mac_p.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "unwrap_mod!(\n"
-                    "#[cfg(test)]\n"
-                    "mod smuggled_prod {\n"
-                    + "    pub fn x() -> u32 { 1 }\n" * 1010
-                    + "}\n"
-                    ");\n"
-                )
-            },
-        ),
-        (
-            "sloc-sneaky-macro-brace-mod",
-            "anti-magic[core-sloc]",
-            {
-                "crates/v16-py/src/sneaky_mac_b.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "unwrap_mod! {\n"
-                    "#[cfg(test)]\n"
-                    "mod smuggled_prod {\n"
-                    + "    pub fn x() -> u32 { 1 }\n" * 1010
-                    + "}\n"
-                    "}\n"
-                )
-            },
-        ),
-        (
-            "sloc-sneaky-macro-bracket-mod",
-            "anti-magic[core-sloc]",
-            {
-                "crates/v16-py/src/sneaky_mac_k.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "unwrap_mod![\n"
-                    "#[cfg(test)]\n"
-                    "mod smuggled_prod {\n"
-                    + "    pub fn x() -> u32 { 1 }\n" * 1010
-                    + "}\n"
-                    "];\n"
-                )
-            },
-        ),
-        (
-            "sloc-sneaky-proc-attr-mod",
-            "anti-magic[core-sloc]",
-            {
-                "crates/v16-py/src/sneaky_attr.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[custom_attr]\n"
-                    "#[cfg(test)]\n"
-                    "mod prod {\n"
-                    + "    pub fn x() -> u32 { 1 }\n" * 1010
-                    + "}\n"
-                )
-            },
-        ),
-        (
-            "sloc-sneaky-qual-allow-mod",
-            "anti-magic[core-sloc]",
-            {
-                "crates/v16-py/src/sneaky_qual.rs": (
-                    "// SPDX-License-Identifier: MIT\n"
-                    "#[evil::allow]\n"
-                    "#[cfg(test)]\n"
-                    "mod prod {\n"
-                    + "    pub fn x() -> u32 { 1 }\n" * 1010
-                    + "}\n"
-                )
-            },
-        ),
     ]
     for name, expected, overrides in static_cases:
         d = tmp / f"static_{name}"
@@ -1175,19 +659,6 @@ def _check_static_mutations(tmp: Path) -> int:
             raise AssertionError(f"MISS [{name}]: expected {expected!r} in errs={errs!r} (rc={rc})")
         print(f"PASS [{name}] -> caught by {expected}")
         passed += 1
-        if name == "sloc-unbalanced-cfg-test-open":
-            bad_sloc = subprocess.run(
-                [sys.executable, str(GUARD_SCRIPT), "--root", str(d), "--sloc"],
-                capture_output=True, text=True, check=False,
-            )
-            if bad_sloc.returncode == 0 or "anti-magic[sloc-parse]" not in bad_sloc.stderr:
-                raise AssertionError(
-                    f"MISS [sloc-cli-fail-closed] fixture={name}: "
-                    f"expected rc!=0 and 'anti-magic[sloc-parse]' in stderr; "
-                    f"actual rc={bad_sloc.returncode} out={bad_sloc.stdout!r} err={bad_sloc.stderr!r}"
-                )
-            print("PASS [sloc-cli-fail-closed] -> --sloc exits non-zero on unbalanced braces")
-            passed += 1
     return passed
 
 
@@ -1831,6 +1302,36 @@ def _check_diff_mutations(tmp: Path) -> int:
         expect_ok=False,
         expect_tag="[trusted-files]",
     )
+    # Real policy.toml must protect crates/v16-macros/tests/governance.rs against unapproved edits.
+    real_policy_repo = tmp / "real_policy_gov_repo"
+    _init_git_repo(real_policy_repo)
+    real_policy = (REPO_ROOT / "policy.toml").read_text(encoding="utf-8")
+    _write_tree(real_policy_repo, {"policy.toml": real_policy})
+    _git(real_policy_repo, "commit", "-qam", "chore: install real policy.toml")
+    rp_base = _git(real_policy_repo, "rev-parse", "HEAD")
+    _git(real_policy_repo, "checkout", "-qb", "drop-sloc-check")
+    _write_tree(
+        real_policy_repo,
+        {
+            "crates/v16-macros/tests/governance.rs": CLEAN_GOV_RS
+            + "\n#[test]\nfn gov_sloc_noop() { assert!(true); }\n"
+        },
+    )
+    _git(real_policy_repo, "commit", "-qam", "feat: weaken governance.rs")
+    rp_head = _git(real_policy_repo, "rev-parse", "HEAD")
+    rp_proc = subprocess.run(
+        [
+            sys.executable, str(GUARD_SCRIPT), "--git-dir", str(real_policy_repo / ".git"),
+            "--check-diff", "--base", rp_base, "--head", rp_head,
+            "--trusted-governance", "unapproved", "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    rp_rep = json.loads(rp_proc.stdout)
+    if rp_proc.returncode == 0 or not any("[trusted-files]" in str(v) for v in rp_rep.get("violations", [])):
+        raise AssertionError(f"MISS [real-policy-protects-governance-rs]: rc={rp_proc.returncode} rep={rp_rep}")
+    print("PASS [real-policy-protects-governance-rs] -> unapproved governance.rs edit vetoed by [trusted-files]")
+    passed += 1
     run_branch(
         "unlabelled-delete-policy-toml",
         {"policy.toml": None},
@@ -2161,6 +1662,155 @@ def _check_rust_governance_tests() -> int:
     return 2
 
 
+def _check_sloc_authority_cfg_test(tmp: Path) -> int:
+    import shutil
+
+    def run_sloc(root: Path, target_dir: Path | None = None) -> dict:
+        env = dict(os.environ)
+        if target_dir is not None:
+            env["CARGO_TARGET_DIR"] = str(target_dir)
+        elif not env.get("CARGO_TARGET_DIR"):
+            env["CARGO_TARGET_DIR"] = str(REPO_ROOT / "target")
+        proc = subprocess.run(
+            [sys.executable, str(GUARD_SCRIPT), "--root", str(root), "--sloc", "--json"],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stdout + proc.stderr)
+            raise AssertionError(f"repo_guard --sloc --json failed on {root}: rc={proc.returncode}")
+        return json.loads(proc.stdout)
+
+    base = run_sloc(REPO_ROOT)
+    if base.get("rust_cfg_test_authority") != "crates/v16-macros/tests/governance.rs":
+        raise AssertionError(f"missing rust_cfg_test_authority in base --sloc: {base}")
+    if base["excluded_test_code"] <= 0 or base["excluded_stdlib_test_code"] <= 0:
+        raise AssertionError(f"expected non-zero cfg_test_ex from authority: {base}")
+
+    copy_root = tmp / "sloc_auth"
+    copy_root.mkdir()
+    for rel in ("Cargo.toml", "Cargo.lock", "policy.toml", "rustfmt.toml", "clippy.toml", "bench/ratchet.json"):
+        src = REPO_ROOT / rel
+        if src.is_file():
+            dst = copy_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    shutil.copytree(REPO_ROOT / "crates", copy_root / "crates")
+    snippet = (
+        "\n#[cfg(test)]\nmod extra_t {\n"
+        "    //! Tests for the representation.\n"
+        "    /*! Block inner doc. */\n"
+        "    #![allow(dead_code)]\n"
+        "    #[test]\n    fn ok_t() { assert_eq!(1, 1); }\n}\n"
+    )
+    for rel in ("crates/v16-ir/src/rep.rs", "crates/v16-ir/src/stdlib_math.rs"):
+        p = copy_root / rel
+        p.write_text(p.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+
+    # Use a dedicated target dir so CARGO_MANIFEST_DIR never pollutes the caller's target cache.
+    auth_target = tmp / "sloc_auth_target"
+    after = run_sloc(copy_root, target_dir=auth_target)
+    checks = [
+        ("total.code", after["total"]["code"], base["total"]["code"]),
+        ("stdlib_sloc.code", after["stdlib_sloc"]["code"], base["stdlib_sloc"]["code"]),
+        ("rust_sloc.code", after["rust_sloc"]["code"], base["rust_sloc"]["code"]),
+        ("subsystems.ir.code", after["subsystems"]["ir"]["code"], base["subsystems"]["ir"]["code"]),
+        ("crates.v16-ir.code", after["rust_sloc"]["crates"]["v16-ir"]["code"], base["rust_sloc"]["crates"]["v16-ir"]["code"]),
+        ("excluded_test_code", after["excluded_test_code"], base["excluded_test_code"] + 6),
+        ("excluded_stdlib_test_code", after["excluded_stdlib_test_code"], base["excluded_stdlib_test_code"] + 6),
+        ("raw_total_code", after["raw_total_code"], base["raw_total_code"] + 6),
+        ("raw_stdlib_code", after["raw_stdlib_code"], base["raw_stdlib_code"] + 6),
+    ]
+    for name, got, exp in checks:
+        if got != exp:
+            raise AssertionError(f"sloc --sloc cfg(test) drift [{name}]: got {got}, expected {exp} ({base=} {after=})")
+    # Verify text mode rows stay unchanged for test-only additions.
+    env_txt = dict(os.environ, CARGO_TARGET_DIR=str(auth_target))
+    txt_proc = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT), "--root", str(copy_root), "--sloc"],
+        cwd=str(copy_root),
+        env=env_txt,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if txt_proc.returncode != 0:
+        raise AssertionError(f"repo_guard --sloc text failed: {txt_proc.stdout}{txt_proc.stderr}")
+    ir_want = base["subsystems"]["ir"]["code"]
+    for prefix in ("  ir ", "  rust:v16-ir "):
+        line = next((ln for ln in txt_proc.stdout.splitlines() if ln.startswith(prefix)), "")
+        if f"{ir_want} code" not in line:
+            raise AssertionError(f"text row drifted [{prefix}]: got {line!r}, want {ir_want} code")
+    # Adding 1 Rust prod line plus 4 C lines containing comment markers in literals increases counts by +1 and +4.
+    rep_p = copy_root / "crates/v16-ir/src/rep.rs"
+    rep_p.write_text(rep_p.read_text(encoding="utf-8") + "\npub const SLOC_PROBE: u32 = 1;\n", encoding="utf-8")
+    c_p = copy_root / "crates/v16-py/c_island/py315.c"
+    c_p.write_text(
+        c_p.read_text(encoding="utf-8")
+        + '\nconst char *sloc_m1 = "/*";\nconst char *sloc_m2 = "//";\nint sloc_m3 = \'/*\';\nint sloc_after = 1;\n',
+        encoding="utf-8",
+    )
+    plus1 = run_sloc(copy_root, target_dir=auth_target)
+    for name, got, exp in (
+        ("plus1.total", plus1["total"]["code"], base["total"]["code"] + 5),
+        ("plus1.ir", plus1["subsystems"]["ir"]["code"], base["subsystems"]["ir"]["code"] + 1),
+        ("plus1.v16-ir", plus1["rust_sloc"]["crates"]["v16-ir"]["code"], base["rust_sloc"]["crates"]["v16-ir"]["code"] + 1),
+    ):
+        if got != exp:
+            raise AssertionError(f"sloc +1/+4c prod line drift [{name}]: got {got}, expected {exp}")
+    # Over-ceiling workspace still reports exact authoritative production and exclusion counts.
+    ratchet_p = copy_root / "bench/ratchet.json"
+    rj = json.loads(ratchet_p.read_text(encoding="utf-8"))
+    rj["max_core_sloc"] = plus1["total"]["code"] - 1
+    ratchet_p.write_text(json.dumps(rj, indent=2) + "\n", encoding="utf-8")
+    over_json = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT), "--root", str(copy_root), "--sloc", "--json"],
+        cwd=str(copy_root),
+        env=env_txt,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if over_json.returncode == 0:
+        raise AssertionError("expected non-zero exit when over max_core_sloc")
+    over = json.loads(over_json.stdout)
+    if (
+        over["total"]["code"] != plus1["total"]["code"]
+        or over["subsystems"]["ir"]["code"] != plus1["subsystems"]["ir"]["code"]
+        or over["rust_sloc"]["crates"]["v16-ir"]["code"] != plus1["rust_sloc"]["crates"]["v16-ir"]["code"]
+        or over["excluded_test_code"] != base["excluded_test_code"] + 6
+        or not any("anti-magic[core-sloc]" in e for e in over["parse_errors"])
+    ):
+        raise AssertionError(f"over-ceiling --sloc --json lost production counts: {over}")
+    over_txt = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT), "--root", str(copy_root), "--sloc"],
+        cwd=str(copy_root),
+        env=env_txt,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if over_txt.returncode == 0 or "anti-magic[core-sloc]" not in over_txt.stderr:
+        raise AssertionError(f"expected non-zero core-sloc error in text mode: rc={over_txt.returncode} err={over_txt.stderr!r}")
+    want_core_hdr = f"Core Engine SLOC (Rust + C11 island): {plus1['total']['code']} code"
+    want_excl = f"cfg_test_ex : {base['excluded_test_code'] + 6:6d} core"
+    if want_core_hdr not in over_txt.stdout or want_excl not in over_txt.stdout:
+        raise AssertionError(f"over-ceiling --sloc text lost counts: {over_txt.stdout!r}")
+    ir_plus1 = plus1["subsystems"]["ir"]["code"]
+    for prefix in ("  ir ", "  rust:v16-ir "):
+        line = next((ln for ln in over_txt.stdout.splitlines() if ln.startswith(prefix)), "")
+        if f"{ir_plus1} code" not in line:
+            raise AssertionError(f"over-ceiling text row drifted [{prefix}]: got {line!r}, want {ir_plus1} code")
+    print(
+        f"PASS [sloc-authority-cfg-test] -> core={after['total']['code']} stdlib={after['stdlib_sloc']['code']} "
+        f"excl={after['excluded_test_code']}/{after['excluded_stdlib_test_code']} (+1 & over-ceiling ok)"
+    )
+    return 1
+
+
 def main() -> int:
     from land_queue import _scratch_root
 
@@ -2172,6 +1822,7 @@ def main() -> int:
         total += _check_approval_diagnostics()
         total += _check_approvals(tmp)
         total += _check_rust_governance_tests()
+        total += _check_sloc_authority_cfg_test(tmp)
     print(f"gate_mutation_check: ALL {total} positive & negative governance checks PASSED")
     return 0
 
