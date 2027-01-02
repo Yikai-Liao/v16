@@ -1677,8 +1677,8 @@ def _check_sloc_council(tmp: Path) -> int:
                     "max_core_sloc": 1050,
                     "sloc_council": council(
                         reviewers=[
-                            {"family": "OpenAI", "model": "m1"},
-                            {"family": " openai ", "model": "m2"},
+                            {"family": "OpenAI", "model": "m1", "verdict": "approved"},
+                            {"family": " openai ", "model": "m2", "verdict": "approved"},
                         ]
                     ),
                 }
@@ -1699,6 +1699,34 @@ def _check_sloc_council(tmp: Path) -> int:
                     ),
                 }
             ),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-missing-verdict-rejected",
+            ratchet(
+                {
+                    "max_core_sloc": 1050,
+                    "sloc_council": council(
+                        reviewers=[
+                            {"family": "openai", "model": "m1", "verdict": "approved"},
+                            {"family": "anthropic", "model": "m2"},
+                        ]
+                    ),
+                }
+            ),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-mixed-cargo-cfg-rejected",
+            valid_core | {".cargo/config.toml": "[build]\njobs = 2\n"},
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-mixed-bench-rejected",
+            valid_core | {"bench/extra.py": "# bench\n"},
             "approved",
             "[ratchet]",
         ),

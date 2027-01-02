@@ -247,11 +247,11 @@ def _validate_sloc_council(
     key: str,
     ov: int | float,
     nv: int | float,
-    eng_paths: list[str],
+    non_gov_paths: list[str],
     paths_approved: bool,
 ) -> str | None:
-    if eng_paths:
-        return f"mixed with engine path(s): {eng_paths[0]}"
+    if non_gov_paths:
+        return f"mixed with non-governance path(s): {non_gov_paths[0]}"
     council = nj.get("sloc_council")
     if not isinstance(council, dict):
         return "missing sloc_council record"
@@ -281,7 +281,7 @@ def _validate_sloc_council(
             return "sloc_council reviewer missing family"
         if not (_nonempty_str(r.get("model")) or _nonempty_str(r.get("id"))):
             return "sloc_council reviewer missing model/id"
-        if r.get("verdict", "approved") != "approved":
+        if r.get("verdict") != "approved":
             return f"sloc_council reviewer {fam!r} verdict {r.get('verdict')!r} != 'approved'"
         families.add(fam.strip().lower())
     if len(families) < 2:
@@ -1276,6 +1276,7 @@ def classify_diff(git_dir: str, base: str, head: str) -> dict:
     paths = sorted({p for _, o, n in entries for p in (o, n)})
     eng_p = sorted({p for p in paths if p.startswith(ENG_PFX) or p in ENG_EXACT})
     bench_p = sorted({p for p in paths if p.startswith("bench/") and p != "bench/ratchet.json"})
+    non_gov_p = sorted(set(eng_p) | set(bench_p) | {p for p in paths if p.startswith(".cargo/")})
     docs = bool(paths) and all(_is_doc_path(p) for p in paths)
     eng = any(p.startswith(ENG_PFX) or p in ENG_EXACT or p.startswith(".cargo/") for p in paths)
     infra = any(
@@ -1747,6 +1748,7 @@ def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = Fal
     paths = sorted({p for _, o, n in entries for p in (o, n)})
     eng_p = sorted({p for p in paths if p.startswith(ENG_PFX) or p in ENG_EXACT})
     bench_p = sorted({p for p in paths if p.startswith("bench/") and p != "bench/ratchet.json"})
+    non_gov_p = sorted(set(eng_p) | set(bench_p) | {p for p in paths if p.startswith(".cargo/")})
 
     def show(rev: str, rel: str) -> str:
         return _git_show(git_dir, rev, rel)
@@ -1938,7 +1940,7 @@ def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = Fal
                         valid = _is_exact_int(nv) if _is_exact_int(ov) else _is_finite_num(nv)
                         if not valid or nv > ov:
                             if valid and k in SLOC_COUNCIL_KEYS:
-                                reason = _validate_sloc_council(nj, k, ov, nv, eng_p, paths_approved)
+                                reason = _validate_sloc_council(nj, k, ov, nv, non_gov_p, paths_approved)
                                 if reason is None:
                                     continue
                                 v.append(f"[ratchet] raised/removed/invalid ceiling {k}: {ov}->{nv} ({reason})")
