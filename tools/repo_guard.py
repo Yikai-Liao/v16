@@ -1247,10 +1247,36 @@ def _is_gutted_guard_fn(fn_node) -> bool:
             return True
         if isinstance(rv, (ast.List, ast.Tuple, ast.Set)) and not rv.elts:
             return True
-        if isinstance(rv, ast.Dict) and not rv.keys:
+        if isinstance(rv, ast.Dict) and (
+            not rv.keys or all(isinstance(v, ast.Constant) for v in rv.values)
+        ):
             return True
         return False
     return len(body) <= 2 and all(isinstance(s, (ast.Pass, ast.Return, ast.Expr)) for s in body)
+
+
+def _classify_diff_weakened(fn_node) -> bool:
+    import ast
+    if _is_gutted_guard_fn(fn_node):
+        return True
+    calls = {
+        n.func.id
+        for n in ast.walk(fn_node)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+    }
+    if not {"_git_diff_entries", "_is_doc_path"} <= calls:
+        return True
+    for node in ast.walk(fn_node):
+        if not isinstance(node, ast.Return) or not isinstance(node.value, ast.Dict):
+            continue
+        for k, v in zip(node.value.keys, node.value.values):
+            if not isinstance(k, ast.Constant) or not isinstance(v, ast.Constant):
+                continue
+            if k.value == "run_docs_only" and v.value is True:
+                return True
+            if k.value in ("run_rust", "run_py", "run_bench") and v.value is False:
+                return True
+    return False
 
 
 def _count_fn_asserts(fn_node) -> int:
@@ -1775,7 +1801,12 @@ def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = Fal
                     and (n.name in ("main", "classify_diff") or n.name.startswith(("check_", "_audit_")))
                 )
                 for fn in base_fns:
-                    if fn not in nfns or _is_gutted_guard_fn(nfns[fn]):
+                    weakened = fn not in nfns or (
+                        _classify_diff_weakened(nfns[fn])
+                        if fn == "classify_diff"
+                        else _is_gutted_guard_fn(nfns[fn])
+                    )
+                    if weakened:
                         v.append(f"[governance] removed/gutted {fn} in tools/repo_guard.py")
         if np in ("AGENTS.md", ".agentic-review.md") and is_mod and op == np:
             v.extend(_audit_charter_diff(np, show(mb, op), show(head, np)))

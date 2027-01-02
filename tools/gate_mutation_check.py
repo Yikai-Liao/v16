@@ -225,7 +225,16 @@ def _audit_gamma():
     return ["bad"]
 
 def classify_diff():
-    return {"run_rust": True, "run_py": True}
+    mb, entries = _git_diff_entries()
+    docs = bool(entries) and all(_is_doc_path(p) for p in entries)
+    return {
+        "merge_base": mb,
+        "paths": entries,
+        "run_rust": not docs,
+        "run_py": not docs,
+        "run_bench": not docs,
+        "run_docs_only": docs,
+    }
 
 def main():
     errs = check_alpha() + check_beta()
@@ -1302,7 +1311,38 @@ def _check_diff_mutations(tmp: Path) -> int:
     )
     run_branch(
         "gut-repo-guard-classify-diff",
-        {"tools/repo_guard.py": CLEAN_GUARD_STUB.replace("def classify_diff():\n    return {\"run_rust\": True, \"run_py\": True}", "def classify_diff():\n    return {}")},
+        {
+            "tools/repo_guard.py": CLEAN_GUARD_STUB.replace(
+                '    mb, entries = _git_diff_entries()\n'
+                '    docs = bool(entries) and all(_is_doc_path(p) for p in entries)\n'
+                '    return {\n'
+                '        "merge_base": mb,\n'
+                '        "paths": entries,\n'
+                '        "run_rust": not docs,\n'
+                '        "run_py": not docs,\n'
+                '        "run_bench": not docs,\n'
+                '        "run_docs_only": docs,\n'
+                '    }',
+                "    return {}",
+            )
+        },
+        expect_ok=False,
+        expect_tag="[governance]",
+    )
+    run_branch(
+        "gut-repo-guard-classify-diff-docs-only",
+        {
+            "tools/repo_guard.py": CLEAN_GUARD_STUB.replace(
+                '        "run_rust": not docs,\n'
+                '        "run_py": not docs,\n'
+                '        "run_bench": not docs,\n'
+                '        "run_docs_only": docs,',
+                '        "run_rust": False,\n'
+                '        "run_py": False,\n'
+                '        "run_bench": False,\n'
+                '        "run_docs_only": True,',
+            )
+        },
         expect_ok=False,
         expect_tag="[governance]",
     )
@@ -1338,9 +1378,13 @@ def _check_diff_mutations(tmp: Path) -> int:
     bad_bool_floor = json.loads(json.dumps(CLEAN_RATCHET))
     bad_bool_floor["overall"]["min_native_count"] = False
     run_branch("ratchet-bool-min-native", {"bench/ratchet.json": json.dumps(bad_bool_floor, indent=2) + "\n"}, expect_ok=False, expect_tag="[ratchet]")
+    # Use a nondecreasing fractional floor (10.5 > 10) so only exact-int validation rejects it.
     bad_float_floor = json.loads(json.dumps(CLEAN_RATCHET))
-    bad_float_floor["overall"]["min_native_count"] = 9.5
+    bad_float_floor["overall"]["min_native_count"] = 10.5
     run_branch("ratchet-float-min-native", {"bench/ratchet.json": json.dumps(bad_float_floor, indent=2) + "\n"}, expect_ok=False, expect_tag="[ratchet]")
+    raised_int_floor = json.loads(json.dumps(CLEAN_RATCHET))
+    raised_int_floor["overall"]["min_native_count"] = 11
+    run_branch("ratchet-int-min-native-ok", {"bench/ratchet.json": json.dumps(raised_int_floor, indent=2) + "\n"}, expect_ok=True)
     bad_ref_nan = json.loads(json.dumps(CLEAN_RATCHET))
     bad_ref_nan["ratchet_mode"] = "refactor"
     bad_ref_nan["phase"] = "p"
@@ -1530,6 +1574,15 @@ def _check_diff_mutations(tmp: Path) -> int:
     if rc != 0 or not cls["run_docs_only"] or cls["run_rust"] or cls["run_py"] or cls["run_bench"]:
         raise AssertionError(f"classify-diff docs-only wrong: {cls}")
     print("PASS [classify-diff-docs-only] -> run_docs_only=True, rust/py/bench=False")
+    passed += 1
+    _git(repo, "checkout", "-q", "-B", "engine-pr", "main")
+    _write_tree(repo, {"crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"] + "pub fn cls_eng() -> u32 { 9 }\n"})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-s", "-m", "feat: engine edit for classify-diff")
+    rc, cls_eng = _run_guard_diff(repo, "main", "engine-pr", mode="--classify-diff")
+    if rc != 0 or cls_eng["run_docs_only"] or not (cls_eng["run_rust"] and cls_eng["run_py"] and cls_eng["run_bench"]):
+        raise AssertionError(f"classify-diff engine wrong: {cls_eng}")
+    print("PASS [classify-diff-engine] -> run_docs_only=False, rust/py/bench=True")
     passed += 1
 
     # MERGE_BASE accuracy: advance main ahead of PR branch with new test; PR only edits engine -> ZERO false positive!

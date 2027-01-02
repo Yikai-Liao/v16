@@ -182,8 +182,7 @@ def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]
             try:
                 res = fn(*args)
             except BaseException as exc:
-                outcomes.append((phase, ("exc", type(exc))))
-                outcomes.append((phase, ("args", exc.args)))
+                outcomes.append((phase, ("exc", type(exc), exc.args)))
             else:
                 outcomes.append((phase, ("val", res)))
                 del res
@@ -199,20 +198,32 @@ def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]
     return outcomes, leaks, info
 
 
+def _fmt_obs(entry: tuple[Any, ...]) -> str:
+    if entry[0] == "val":
+        return _fmt_val(entry[1])
+    args = entry[2] if len(entry) > 2 else ()
+    return f"EXC({entry[1].__name__}{_fmt_val(args)})"
+
+
 def _compare_runs(exp_out: list[tuple[str, Any]], got_out: list[tuple[str, Any]], got_leaks: list[tuple[str, int, int]], exp_leaks: list[tuple[str, int, int]]) -> tuple[str, str] | None:
-    if len(exp_out) != len(got_out):
-        return ("len", f"outcome count mismatch: expected={len(exp_out)} got={len(got_out)}")
-    for idx, ((ep, (ek, ev)), (gp, (gk, gv))) in enumerate(zip(exp_out, got_out, strict=True)):
+    for idx, ((ep, e_obs), (gp, g_obs)) in enumerate(zip(exp_out, got_out)):
+        ek, ev = e_obs[0], e_obs[1]
+        gk, gv = g_obs[0], g_obs[1]
         if ep != gp:
             return ("phase", f"observation#{idx} expected={ep} got={gp}")
         if ek != gk:
-            es = _fmt_val(ev) if ek == "val" else f"EXC({ev.__name__})"
-            gs = _fmt_val(gv) if gk == "val" else f"EXC({gv.__name__})"
-            return ("kind", f"obs#{idx}[{ep}] expected={es} got={gs}")
-        if ek in ("val", "args") and not _values_equal(ev, gv):
-            return (ek, f"obs#{idx}[{ep}] expected={_fmt_val(ev)} got={_fmt_val(gv)}")
-        if ek == "exc" and (ev.__module__, ev.__qualname__) != (gv.__module__, gv.__qualname__):
-            return ("exc", f"obs#{idx}[{ep}] expected=EXC({ev.__name__}) got=EXC({gv.__name__})")
+            return ("kind", f"obs#{idx}[{ep}] expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
+        if ek == "val" and not _values_equal(ev, gv):
+            return ("val", f"obs#{idx}[{ep}] expected={_fmt_val(ev)} got={_fmt_val(gv)}")
+        if ek == "exc":
+            if (ev.__module__, ev.__qualname__) != (gv.__module__, gv.__qualname__):
+                return ("exc", f"obs#{idx}[{ep}] expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
+            ea = e_obs[2] if len(e_obs) > 2 else ()
+            ga = g_obs[2] if len(g_obs) > 2 else ()
+            if not _values_equal(ea, ga):
+                return ("args", f"obs#{idx}[{ep}] expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
+    if len(exp_out) != len(got_out):
+        return ("len", f"outcome count mismatch: expected={len(exp_out)} got={len(got_out)}")
     exp_deltas = {name: r1 - r0 for name, r0, r1 in exp_leaks}
     bad_leaks = [
         (name, r0, r1)
@@ -459,8 +470,7 @@ def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None 
                     try:
                         out.append(("val", fn(*args)))
                     except BaseException as exc:
-                        out.append(("exc", type(exc)))
-                        out.append(("args", exc.args))
+                        out.append(("exc", type(exc), exc.args))
                     v16.enable(warmup=1)
                     continue
                 elif op == "reload_math":
@@ -472,8 +482,7 @@ def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None 
                     res = explicit_call(fn, *args) if use_call else fn(*args)
                     out.append(("val", res))
                 except BaseException as exc:
-                    out.append(("exc", type(exc)))
-                    out.append(("args", exc.args))
+                    out.append(("exc", type(exc), exc.args))
                 if under_jit and v16.is_enabled():
                     last_info = v16.inspect(fn)
                     err = _check_inspect_invariants(last_info, prev_cnt)
@@ -492,15 +501,22 @@ def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None 
     got_out, info, inv_err = _exec_seq(True)
     if inv_err is not None:
         return ("inspect", inv_err), info
+    for i, (e_obs, g_obs) in enumerate(zip(exp_out, got_out)):
+        ek, ev = e_obs[0], e_obs[1]
+        gk, gv = g_obs[0], g_obs[1]
+        if ek != gk:
+            return ("kind", f"stateful step#{i} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}"), info
+        if ek == "val" and not _values_equal(ev, gv):
+            return ("val", f"stateful step#{i} expected={_fmt_val(ev)} got={_fmt_val(gv)}"), info
+        if ek == "exc":
+            if (ev.__module__, ev.__qualname__) != (gv.__module__, gv.__qualname__):
+                return ("exc", f"stateful step#{i} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}"), info
+            ea = e_obs[2] if len(e_obs) > 2 else ()
+            ga = g_obs[2] if len(g_obs) > 2 else ()
+            if not _values_equal(ea, ga):
+                return ("args", f"stateful step#{i} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}"), info
     if len(exp_out) != len(got_out):
         return ("len", f"stateful step count mismatch: expected={len(exp_out)} got={len(got_out)}"), info
-    for i, ((ek, ev), (gk, gv)) in enumerate(zip(exp_out, got_out, strict=True)):
-        if ek != gk:
-            return ("kind", f"stateful step#{i} expected={ek}:{ev!r} got={gk}:{gv!r}"), info
-        if ek in ("val", "args") and not _values_equal(ev, gv):
-            return (ek, f"stateful step#{i} expected={_fmt_val(ev)} got={_fmt_val(gv)}"), info
-        if ek == "exc" and (ev.__module__, ev.__qualname__) != (gv.__module__, gv.__qualname__):
-            return ("exc", f"stateful step#{i} expected=EXC({ev.__name__}) got=EXC({gv.__name__})"), info
     return None, info
 
 
@@ -1358,23 +1374,155 @@ class DiffFuzzerTests(unittest.TestCase):
         self.assertIn("--seed 13 --case 13", found[0]["repro"])
 
     def test_oracle_observable_diffs(self) -> None:
-        self.assertEqual(_compare_runs([("p", ("args", ("x",)))], [("p", ("args", ("y",)))], [], [])[0], "args")
-        self.assertEqual(_compare_runs([("primary", ("val", 1))], [("mutate", ("val", 1))], [], [])[0], "phase")
-        self.assertFalse(_values_equal({"a": 1, "b": 2}, {"b": 2, "a": 1}))
-        self.assertFalse(_values_equal({True: 1}, {1: 1}))
-        class ValueError:
-            pass
-        local_exc = [("p", ("exc", ValueError))]
-        builtin_exc = [("p", ("exc", __builtins__["ValueError"] if isinstance(__builtins__, dict) else __builtins__.ValueError))]
-        self.assertEqual(_compare_runs(local_exc, builtin_exc, [], [])[0], "exc")
+        from unittest import mock
+
+        def assert_mismatch(tag: str, exp: list[tuple[str, Any]], got: list[tuple[str, Any]]) -> tuple[str, str]:
+            res = _compare_runs(exp, got, [], [])
+            self.assertIsNotNone(res, f"expected {tag} mismatch for exp={exp!r} got={got!r}, got None")
+            assert res is not None
+            self.assertEqual(res[0], tag, f"expected tag={tag!r} for exp={exp!r} got={got!r}, got {res!r}")
+            return res
+
+        for a, b in (({"a": 1, "b": 2}, {"b": 2, "a": 1}), ({True: 1}, {1: 1})):
+            eq = _values_equal(a, b)
+            self.assertFalse(eq, f"expected {_fmt_val(a)} != {_fmt_val(b)}, got equal={eq}")
+        assert_mismatch("phase", [("primary", ("val", 1))], [("mutate", ("val", 1))])
+
+        # Top-level generated ValueError via _compile_fn must isolate __module__ from builtins.ValueError.
+        mod_exc = ast.parse("class ValueError(Exception):\n    pass\ndef raise_mod(x):\n    raise ValueError('boom')\n")
+        setup_exc = [mod_exc.body[0]]
+        fn_exc = mod_exc.body[1]
+        assert isinstance(fn_exc, ast.FunctionDef)
+        ref_fn, ref_ns, _ = _compile_fn(fn_exc, under_jit=False, setup_stmts=setup_exc)
+        jit_fn, jit_ns, _ = _compile_fn(fn_exc, under_jit=True, setup_stmts=setup_exc)
+        gen_exc_cls = ref_ns["ValueError"]
+        self.assertEqual(
+            (gen_exc_cls.__module__, gen_exc_cls.__qualname__),
+            ("<diff_fuzz>", "ValueError"),
+            f"unexpected generated exception identity: {gen_exc_cls!r}",
+        )
+        ref_out, _, _ = _run_seq(ref_fn, ref_ns, [("primary", (0,))], None)
+        jit_out, _, _ = _run_seq(jit_fn, jit_ns, [("primary", (0,))], None)
+        self.assertIsNone(_compare_runs(ref_out, jit_out, [], []), f"two copies diverged: {ref_out!r} vs {jit_out!r}")
+        builtin_ve = __builtins__["ValueError"] if isinstance(__builtins__, dict) else __builtins__.ValueError
+        assert_mismatch("exc", ref_out, [("primary", ("exc", builtin_ve, ("boom",)))] * len(ref_out))
+
+        # Drive same-type different-args exceptions and value-vs-exception through _run_seq + _compare_runs.
+        fn_pay_a = ast.parse("def f_pay(x):\n    raise ValueError('exp-payload')\n").body[0]
+        fn_pay_b = ast.parse("def f_pay(x):\n    raise ValueError('got-payload')\n").body[0]
+        assert isinstance(fn_pay_a, ast.FunctionDef) and isinstance(fn_pay_b, ast.FunctionDef)
+        pa_fn, pa_ns, _ = _compile_fn(fn_pay_a, under_jit=False)
+        pb_fn, pb_ns, _ = _compile_fn(fn_pay_b, under_jit=False)
+        out_pa, _, _ = _run_seq(pa_fn, pa_ns, [("primary", (1,))], None)
+        out_pb, _, _ = _run_seq(pb_fn, pb_ns, [("primary", (1,))], None)
+        _, args_msg = assert_mismatch("args", out_pa, out_pb)
+        self.assertIn("exp-payload", args_msg)
+        self.assertIn("got-payload", args_msg)
+        self.assertIsNone(_compare_runs(out_pa, out_pa, [], []))
+
+        fn_ve_exp = ast.parse("def f_div(x):\n    if x == 0:\n        raise ZeroDivisionError('div-zero')\n    return x\n").body[0]
+        fn_ve_got = ast.parse("def f_div(x):\n    return x\n").body[0]
+        assert isinstance(fn_ve_exp, ast.FunctionDef) and isinstance(fn_ve_got, ast.FunctionDef)
+        de_fn, de_ns, _ = _compile_fn(fn_ve_exp, under_jit=False)
+        dg_fn, dg_ns, _ = _compile_fn(fn_ve_got, under_jit=False)
+        out_de, _, _ = _run_seq(de_fn, de_ns, [("primary", (1,)), ("mutate", (0,))], None)
+        out_dg, _, _ = _run_seq(dg_fn, dg_ns, [("primary", (1,)), ("mutate", (0,))], None)
+        _, kind_msg = assert_mismatch("kind", out_de, out_dg)
+        self.assertIn("mutate", kind_msg)
+        self.assertIn("ZeroDivisionError", kind_msg)
+        self.assertIn("0", kind_msg)
+        self.assertIn("obs#4", kind_msg)
+
+        # Drive the same two checks through the real _run_stateful_sequence recorder & comparator.
+        orig_compile = compile
+        args_code = orig_compile(
+            "import v16\n"
+            "MODE = None\n"
+            "CALLS = 0\n"
+            "def f_state(a, b):\n"
+            "    global MODE, CALLS\n"
+            "    CALLS += 1\n"
+            "    if CALLS == 1:\n"
+            "        MODE = v16.is_enabled()\n"
+            "        return 42\n"
+            "    raise ValueError('state-got' if MODE else 'state-exp')\n",
+            "<stateful_args_test>",
+            "exec",
+        )
+        kind_code = orig_compile(
+            "import v16\n"
+            "MODE = None\n"
+            "CALLS = 0\n"
+            "def f_state(a, b):\n"
+            "    global MODE, CALLS\n"
+            "    CALLS += 1\n"
+            "    if CALLS == 1:\n"
+            "        MODE = v16.is_enabled()\n"
+            "        return 42\n"
+            "    if MODE:\n"
+            "        return 0\n"
+            "    raise ZeroDivisionError('state-div-zero')\n",
+            "<stateful_kind_test>",
+            "exec",
+        )
+        v16.enable(warmup=1)
+        with mock.patch("builtins.compile", return_value=args_code):
+            st_args, _ = _run_stateful_sequence(123)
+        self.assertIsNotNone(st_args, "stateful recorder missed same-type different-args exception")
+        assert st_args is not None
+        self.assertEqual(st_args[0], "args", st_args)
+        self.assertIn("state-exp", st_args[1])
+        self.assertIn("state-got", st_args[1])
+        with mock.patch("builtins.compile", return_value=kind_code):
+            st_kind, _ = _run_stateful_sequence(123)
+        self.assertIsNotNone(st_kind, "stateful recorder missed value-vs-exception mismatch")
+        assert st_kind is not None
+        self.assertEqual(st_kind[0], "kind", st_kind)
+        self.assertIn("step#1", st_kind[1])
+        self.assertIn("ZeroDivisionError", st_kind[1])
+        self.assertIn("0", st_kind[1])
 
     def test_repro_preserves_profiles(self) -> None:
+        import shlex
+        from unittest import mock
+
         stub = ast.parse("def f(x): return x").body[0]
         assert isinstance(stub, ast.FunctionDef)
         rec = _build_failure(7, 3, "dynamic", "val", "call#0[primary] x", None, [("primary", (1,))], None, stub, ("dynamic", "container"))
         self.assertEqual(rec["repro"], "--seed 7 --case 3 --profiles dynamic,container")
         found = _isolate_crash(13, [(0, 10), (10, 20)], multiprocessing.get_context("spawn"), probe_target=_crash_probe_selftest, profiles=("dynamic", "container"))
         self.assertEqual(found[0]["repro"], "--seed 13 --case 13 --profiles dynamic,container")
+
+        # Ordinary mixed-profile campaign failure must replay the same profile/case via run_single_case.
+        real_eval = _eval_case
+        mixed_profiles = ("dynamic", "container")
+        target_node, _, _, expected_profile, _ = _build_case(17, 1, mixed_profiles)
+        target_dump = ast.dump(target_node)
+        scalar_profile = _build_case(17, 1, ("scalar",))[3]
+        self.assertNotEqual(scalar_profile, expected_profile)
+
+        def fail_target(fn_node, calls, shadow, setup_stmts=None, opcode_counts=None, **kw):
+            if ast.dump(fn_node) == target_dump:
+                return ("val", "planted container mismatch"), {"compiled": True, "native_ok_returns": 1}
+            return real_eval(fn_node, calls, shadow, setup_stmts=setup_stmts, opcode_counts=opcode_counts, **kw)
+
+        with mock.patch.object(sys.modules[__name__], "_eval_case", side_effect=fail_target):
+            camp = run_fuzz_campaign(seed=17, count=2, workers=1, max_failures=5, profiles=mixed_profiles)
+        self.assertEqual(len(camp["failure_records"]), 1, camp)
+        f_rec = camp["failure_records"][0]
+        self.assertEqual((f_rec["case_idx"], f_rec["repro"]), (1, "--seed 17 --case 1 --profiles dynamic,container"))
+        self.assertEqual(f_rec["profile"], expected_profile)
+        toks = shlex.split(f_rec["repro"])
+        r_seed = int(toks[toks.index("--seed") + 1])
+        r_case = int(toks[toks.index("--case") + 1])
+        r_prof = toks[toks.index("--profiles") + 1]
+        with mock.patch.object(sys.modules[__name__], "_eval_case", side_effect=fail_target):
+            replayed = run_single_case(r_seed, r_case, profiles=r_prof)
+            wrong = run_single_case(r_seed, r_case)
+        self.assertEqual(len(replayed["failure_records"]), 1, replayed)
+        self.assertEqual(replayed["failure_records"][0]["profile"], expected_profile)
+        self.assertEqual(replayed["failure_records"][0]["repro"], "--seed 17 --case 1 --profiles dynamic,container")
+        self.assertEqual(wrong["failure_records"], [], wrong)
 
     def test_mutate_preserves_types_and_empty(self) -> None:
         fn_zero = ast.parse("def f(): return 1").body[0]
