@@ -362,21 +362,12 @@ uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits) {
 
 static _Atomic(V16SlowVc) g_slow_vc = NULL;
 
+#ifndef Py_GIL_DISABLED
 static inline uint32_t enter_unbox(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw,
     uint64_t *sig_out, size_t max_nargs, int check_arity
 ) {
     const PyFunctionObject *fo = (const PyFunctionObject *)func;
-#ifdef Py_GIL_DISABLED
-    int plain = 0, arity_ok = !check_arity;
-    Py_BEGIN_CRITICAL_SECTION(func);
-    plain = (fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL);
-    if (plain && check_arity && nargs <= max_nargs && fo->func_code != NULL)
-        arity_ok = (((const PyCodeObject *)fo->func_code)->co_argcount == (int)nargs);
-    Py_END_CRITICAL_SECTION();
-    if (!plain) return V16_ENTER_NOT_PLAIN;
-    if (nargs > max_nargs || !arity_ok) return V16_ENTER_BAD_ARGS;
-#else
     if (((uintptr_t)fo->func_defaults | (uintptr_t)fo->func_kwdefaults |
          (uintptr_t)fo->func_closure) != 0u)
         return V16_ENTER_NOT_PLAIN;
@@ -384,7 +375,6 @@ static inline uint32_t enter_unbox(
     if (check_arity && (fo->func_code == NULL ||
                         ((const PyCodeObject *)fo->func_code)->co_argcount != (int)nargs))
         return V16_ENTER_BAD_ARGS;
-#endif
     uint64_t sig = 0u;
     for (size_t i = 0; i < nargs; ++i) {
         PyObject *arg = args[i];

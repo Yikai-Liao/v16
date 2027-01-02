@@ -1240,7 +1240,11 @@ class TestPlainDefaultArgs(unittest.TestCase):
             self.assertEqual(scale(*args), exp, f"scale{args}")  # type: ignore[arg-type]
         assert_native_witness(self, _v16.inspect(scale), min_calls=4, label="scale")
         self.assertEqual(len(_v16.inspect(scale)["entries"]), 1)
-        self.assertTrue(v16.debug.dry_run(scale, (2,), arch="x86_64")["ok"])
+        dr = v16.debug.dry_run(scale, (2,), arch="x86_64")
+        self.assertTrue(
+            dr["ok"],
+            f"dry_run(scale, (2,), arch='x86_64') failed: {dr.get('error')!r}",
+        )
         self.assertEqual(flag_mul(7), -7)
         self.assertEqual(flag_mul(7, False), 7)
         assert_native_witness(self, _v16.inspect(flag_mul), min_calls=2, label="flag_mul")
@@ -1333,7 +1337,7 @@ class TestPlainDefaultArgs(unittest.TestCase):
             try:
                 for step in range(200):
                     target.__defaults__ = (20,) if step % 2 == 0 else (10,)
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001 - capture worker thread failure
                 errors.append(exc)
 
         def caller() -> None:
@@ -1342,7 +1346,7 @@ class TestPlainDefaultArgs(unittest.TestCase):
                     got = target(step)
                     if got not in (step + 10, step + 20):
                         raise AssertionError(f"bad result {got} for step={step}")
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:  # noqa: BLE001 - capture worker thread failure
                 errors.append(exc)
 
         ts = [threading.Thread(target=mutator), threading.Thread(target=caller)]
