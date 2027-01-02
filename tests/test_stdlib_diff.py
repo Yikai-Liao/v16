@@ -270,20 +270,22 @@ def _run_scenarios(use_jit: bool) -> dict[str, Any]:
     record("stdlib_fractions", (), _run_fractions)
     record("stdlib_ipaddress", (), _run_ipaddress)
     record("stdlib_tomllib", (), _run_tomllib)
-    stdlib_targets: list[tuple[str, Any]] = [
+    # Diagnostic-only baseline (NOT counted as native witnesses in `_clean_native_kernels()`):
+    # records whether real unedited stdlib functions compile yet without weakening witness gates.
+    stdlib_diagnostics: list[tuple[str, Any]] = [
         ("_pydecimal.Decimal.__add__", _pydecimal.Decimal.__add__),
         ("difflib.SequenceMatcher.ratio", difflib.SequenceMatcher.ratio),
         ("fractions.Fraction.limit_denominator", fractions.Fraction.limit_denominator),
         ("ipaddress.IPv4Address._ip_int_from_string", ipaddress.IPv4Address._ip_int_from_string.__func__),
         ("tomllib._parser.parse_array", tomllib._parser.parse_array),
     ]
-    meta: dict[str, Any] = {"v16_enabled": True, "kernels": {}, "stdlib_targets": {}, "stats": {}}
+    meta: dict[str, Any] = {"v16_enabled": True, "kernels": {}, "stdlib_diagnostics": {}, "stats": {}}
     if v16_mod is not None:
         meta["v16_enabled"] = bool(v16_mod.is_enabled())
         meta["kernels"] = {n: {k: v16_mod.inspect(f).get(k) for k in ("compiled", "native_ok_returns", "stock_fallbacks", "deopt_exits")} for n, f in hot_fns}
-        meta["stdlib_targets"] = {
+        meta["stdlib_diagnostics"] = {
             n: {k: v16_mod.inspect(f).get(k) for k in ("compiled", "native_ok_returns", "stock_fallbacks", "deopt_exits")}
-            for n, f in stdlib_targets
+            for n, f in stdlib_diagnostics
         }
         st = v16_mod.stats()
         meta["stats"] = {k: st.get(k) for k in ("compiled_functions", "native_calls", "bailout_calls", "watcher_invalidations")}
@@ -351,7 +353,7 @@ def run_mode1() -> dict[str, Any]:
     if int(stats.get("native_calls", 0)) <= 0:
         failures.append(f"Mode 1 native_calls floor violated: {stats}")
     return {"ok": not failures, "scenarios": results, "failures": failures, "kernels": meta.get("kernels", {}),
-            "stdlib_targets": meta.get("stdlib_targets", {}),
+            "stdlib_diagnostics": meta.get("stdlib_diagnostics", {}),
             "compiled_kernels": compiled, "stats": stats, "v16_enabled": meta.get("v16_enabled", False)}
 
 def run_mode2(raw_path: str, modules: list[str], timeout: int) -> dict[str, Any]:
@@ -401,6 +403,10 @@ def main(argv: list[str] | None = None) -> int:
         if not _MOD_RE.match(m): ap.error(f"Invalid module name: {m!r}")
     m1 = run_mode1()
     print(f"[mode1] ok={m1['ok']} v16_enabled={m1.get('v16_enabled')} compiled_kernels={m1.get('compiled_kernels')} stats={m1.get('stats')}")
+    diag = m1.get("stdlib_diagnostics") or {}
+    if diag:
+        diag_nat = sum(1 for v in diag.values() if v.get("compiled") is True and int(v.get("native_ok_returns", 0)) > 0)
+        print(f"  stdlib_diagnostics (non-witness): compiled={diag_nat}/{len(diag)}")
     if m1.get("error"): print(f"  ERROR: {m1['error']}", file=sys.stderr)
     for name, st in m1.get("scenarios", {}).items(): print(f"  scenario {name:24s} {st}")
     for msg in m1.get("failures", []): print(f"  FAIL: {msg}", file=sys.stderr)
