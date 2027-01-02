@@ -928,8 +928,18 @@ def _validate_grant_settlement(
             check=False,
         )
         if p_chk.returncode == 0 and p_chk.stdout.strip():
-            par_measured, par_errs = _measure_module_sloc_from_git(git_dir, p_chk.stdout.strip())
-            over_perm_at_merge = any(measured[m] > oj_caps[m] for m in ALL_MODULES)
+            par_sha = p_chk.stdout.strip()
+            par_measured, par_errs = _measure_module_sloc_from_git(git_dir, par_sha)
+            par_caps = oj_caps
+            try:
+                par_rj = _json_loads_strict(_git_show(git_dir, par_sha, "bench/ratchet.json"))
+                if isinstance(par_rj, dict) and par_rj.get("schema") == "v16.ratchet.v2":
+                    pc, pc_err = _validate_module_caps(par_rj.get("module_caps"), "parent module_caps")
+                    if pc_err is None and pc is not None:
+                        par_caps = pc
+            except Exception:
+                pass
+            over_perm_at_merge = any(measured[m] > par_caps[m] for m in ALL_MODULES)
             if not par_errs and over_perm_at_merge:
                 for mod in ALL_MODULES:
                     if mod not in changes and measured[mod] > par_measured[mod]:

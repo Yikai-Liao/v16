@@ -611,6 +611,12 @@ def run_self_test(scratch_root: Path | None = None) -> int:
                 eq("s2 push_for_audit pushed", res_ra.pushed, True)
                 eq("s2 push_for_audit pending_audit", res_ra.pending_audit, True)
                 eq("s2 push_for_audit new sha", res_ra.head_sha != s2_sha, True)
+                out_ra = _format_queue_output([res_ra])
+                eq("pending_audit output landed empty", out_ra["landed"], [])
+                eq("pending_audit output contains sha", [r["head_sha"] for r in out_ra["pending_audit"]], [res_ra.head_sha])  # type: ignore[index]
+                out_ok = _format_queue_output([res_s2])
+                eq("completed output has no pending_audit", "pending_audit" in out_ok, False)
+                eq("completed output landed sha", [r["head_sha"] for r in out_ok["landed"]], [res_s2.head_sha])  # type: ignore[index]
                 # Verify remote ref actually moved to the exact rebased SHA (LWBIz).
                 rem_s2 = _git_capture(s2_wt, "ls-remote", "--heads", "origin", "refs/heads/feat/s2-consumer", env=push_env).split()[0]
                 eq("origin/feat/s2-consumer", rem_s2, res_ra.head_sha)
@@ -665,6 +671,15 @@ def run_self_test(scratch_root: Path | None = None) -> int:
                     ),
                 )
     return 22
+
+
+def _format_queue_output(results: list[LandResult]) -> dict[str, object]:
+    landed = [r.__dict__ for r in results if not r.pending_audit]
+    pending = [r.__dict__ for r in results if r.pending_audit]
+    payload: dict[str, object] = {"ok": True, "landed": landed}
+    if pending:
+        payload["pending_audit"] = pending
+    return payload
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -734,12 +749,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"ERROR: {exc}\n")
         return 1
 
-    landed = [r.__dict__ for r in results if not r.pending_audit]
-    pending = [r.__dict__ for r in results if r.pending_audit]
-    payload: dict[str, object] = {"ok": True, "landed": landed}
-    if pending:
-        payload["pending_audit"] = pending
-    print(json.dumps(payload, indent=2))
+    print(json.dumps(_format_queue_output(results), indent=2))
     return 0
 
 

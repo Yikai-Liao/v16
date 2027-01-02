@@ -2866,7 +2866,29 @@ def _check_sloc_council(tmp: Path) -> int:
     rc_shb, rep_shb = _run_guard_diff(repo, hr_bad, sh_bad_head, approval="approved")
     if rc_shb == 0 or not any("grew ungranted module v16-ir" in str(x) for x in rep_shb.get("violations", [])):
         raise AssertionError(f"MISS [settle-headroom-overcap-rejected]: rc={rc_shb} rep={rep_shb}")
-    print("PASS [settle-headroom-unused-and-overcap] -> below-cap settles, over-cap+IR-growth blocked")
+    # LWFWi: intervening IR cap tighten (200->185) after unused below-cap merge (345 py, 190 ir) must still settle.
+    _git(repo, "checkout", "-q", "-B", "hr-ord-tightened", hr_ord)
+    _write_tree(repo, {
+        "crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\n" + "".join(f"pub const HI{i}: u32 = {i};\n" for i in range(180)),
+        **ratchet({"sloc_council": grant()}, caps_delta={"v16-ir": 185}),
+    })
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: tighten IR cap 200->185 after below-cap merge")
+    hr_tight_base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-B", "settle-hr-ord-tight", hr_tight_base)
+    st_tight = {
+        "consumer_pr": 42, "merged_sha": hr_ord[:12],
+        "actual_sloc": {"v16-py/rust": 345},
+        "outcome_receipts": [{"metric": "tier2_geomean", "actual": "1.24x", "evidence": "ci-report"}],
+    }
+    _write_tree(repo, ratchet({"sloc_council": None, "settlement": st_tight}, caps_delta={"v16-py/rust": 350, "v16-ir": 185}))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: settle unused Grant after IR tighten")
+    sht_head = _git(repo, "rev-parse", "HEAD")
+    rc_sht, rep_sht = _run_guard_diff(repo, hr_tight_base, sht_head, approval="approved")
+    if rc_sht != 0 or not rep_sht.get("ok"):
+        raise AssertionError(f"FALSE POSITIVE [settle-after-ungranted-tighten]: rc={rc_sht} rep={rep_sht}")
+    print("PASS [settle-headroom-unused-and-overcap] -> below-cap (+tighten) settles, over-cap+IR-growth blocked")
     passed += 1
 
     # Ancestral ordering tests for min(actual_sloc, mb_sloc) (LV5Bp).
