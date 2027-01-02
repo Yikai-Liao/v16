@@ -82,10 +82,14 @@ def capture_obs(fn: Callable[..., Any], args: list[Any] | tuple[Any, ...]) -> tu
         return ("val", fn(*args))
     except BaseException as exc:
         tb = exc.__traceback__
-        while tb is not None and tb.tb_next is not None:
-            tb = tb.tb_next
-        tb_line = tb.tb_lineno if tb is not None else None
-        return ("exc", type(exc), exc.args, tb_line)
+        try:
+            while tb is not None and tb.tb_next is not None:
+                tb = tb.tb_next
+            tb_line = tb.tb_lineno if tb is not None else None
+            return ("exc", type(exc), exc.args, tb_line)
+        finally:
+            # Break the frame <-> traceback cycle immediately so args/fn never linger for GC.
+            del tb
 
 
 def fmt_obs(entry: tuple[Any, ...]) -> str:

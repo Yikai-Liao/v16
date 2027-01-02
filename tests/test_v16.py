@@ -1597,6 +1597,22 @@ class TestV16Conformance(unittest.TestCase):
                 v16.verify(leak_scalar, (sample,), runs=3)
         leaked.clear()
 
+        # capture_obs must break traceback cycles immediately without waiting for cyclic GC.
+        from v16._oracle import capture_obs
+
+        def raise_on_sub(x):
+            return x[0]
+
+        probe_arg = float("1.234567")
+        self.assertLess(sys.getrefcount(probe_arg), 1 << 30)
+        rc_arg0, rc_fn0 = sys.getrefcount(probe_arg), sys.getrefcount(raise_on_sub)
+        for _ in range(10):
+            obs = capture_obs(raise_on_sub, (probe_arg,))
+            self.assertEqual(obs[0], "exc")
+            del obs
+        self.assertEqual(sys.getrefcount(probe_arg), rc_arg0)
+        self.assertEqual(sys.getrefcount(raise_on_sub), rc_fn0)
+
     def test_bisect_nvme_tmpdir(self):
         """bisect_command places scratch dirs outside /tmp even when TMPDIR=/tmp."""
         from unittest import mock
