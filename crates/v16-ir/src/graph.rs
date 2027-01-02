@@ -149,23 +149,7 @@ impl PrimGraph {
         use std::hash::{Hash, Hasher};
         #[cfg(test)]
         DIGEST_CALLS.with(|c| c.set(c.get() + 1));
-        struct FastHasher(u64);
-        impl Hasher for FastHasher {
-            fn finish(&self) -> u64 {
-                self.0
-            }
-            fn write(&mut self, bytes: &[u8]) {
-                let mut h = self.0;
-                for &b in bytes {
-                    h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-                }
-                self.0 = h;
-            }
-            fn write_u64(&mut self, i: u64) {
-                self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-            }
-        }
-        let mut h = FastHasher(0);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
         self.param_types.hash(&mut h);
         self.value_types.len().hash(&mut h);
         for v in self.value_types.values() {

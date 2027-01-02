@@ -675,10 +675,27 @@ fn guard_if(
     *cur = cont_bb;
 }
 
-/// Lower Python domain guards (math, div/rem, shifts, `f64->i64`) once into inline `PrimOp::Guard`.
-pub fn lower_domain_guards(g: &mut PrimGraph) {
+fn lower_domain_guards_impl(g: &mut PrimGraph) {
     use {BinaryOp as B, CmpPred as C, ConstVal as K, MathGuard as M, UnaryOp as U, ValType as T};
-    if g.domain_guards_lowered() {
+    let needs_guards = g.blocks.values().any(|b| {
+        b.insts.iter().any(|&iid| match g.insts[iid].op {
+            PrimOp::Unary { op: U::Math(m), .. } => !matches!(m.guard(), M::None),
+            PrimOp::Binary { op, lhs, .. } => matches!(
+                (g.value_types[lhs], op),
+                (T::F64, B::Div | B::FloorDiv | B::Mod)
+                    | (T::I64, B::FloorDiv | B::Mod | B::Shl | B::Shr)
+            ),
+            PrimOp::Cast { to: T::I64, val } => g.value_types[val] == T::F64,
+            PrimOp::Param { .. }
+            | PrimOp::Constant { .. }
+            | PrimOp::Unary { .. }
+            | PrimOp::Compare { .. }
+            | PrimOp::Cast { .. }
+            | PrimOp::Guard { .. }
+            | PrimOp::SafepointPoll { .. } => false,
+        })
+    });
+    if !needs_guards {
         return;
     }
     let mut const_i64 = SecondaryMap::<ValueId, Option<i64>>::new();
@@ -756,6 +773,14 @@ pub fn lower_domain_guards(g: &mut PrimGraph) {
             g.blocks[cur].insts.push(iid);
         }
     }
+}
+
+/// Lower Python domain guards (math, div/rem, shifts, `f64->i64`) once into inline `PrimOp::Guard`.
+pub fn lower_domain_guards(g: &mut PrimGraph) {
+    if g.domain_guards_lowered() {
+        return;
+    }
+    lower_domain_guards_impl(g);
     g.seal_domain_guards();
 }
 
@@ -765,7 +790,9 @@ pub fn optimize_graph(g: &mut PrimGraph) -> OptStats {
     let count = |g: &PrimGraph| g.blocks.values().map(|b| b.insts.len() as u32 + 1).sum();
     let (nodes_before, mut guards_hoisted_licm) = (count(g), 0u32);
     const_fold(g);
-    lower_domain_guards(g);
+    if !g.domain_guards_lowered() {
+        lower_domain_guards_impl(g);
+    }
     loop {
         let (mut ch, h) = elaborate(g, FOLD | GVN | LICM);
         guards_hoisted_licm += h;

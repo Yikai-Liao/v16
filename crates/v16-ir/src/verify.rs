@@ -402,17 +402,29 @@ mod tests {
             g.set_term(exit, Terminator::Return(x));
             let _ = PrimGraph::take_digest_calls();
             let raw = guards_in_loops(&g);
-            assert!(PrimGraph::take_digest_calls() <= 1, "raw count={count}");
+            let raw_calls = PrimGraph::take_digest_calls();
+            assert!(
+                raw_calls <= 1,
+                "{op:?} raw count={count} calls={raw_calls} max=1"
+            );
             assert_eq!(raw, count as u64, "raw {op:?} count={count}");
             crate::lower_domain_guards(&mut g);
             let _ = PrimGraph::take_digest_calls();
             let lowered = guards_in_loops(&g);
-            assert!(PrimGraph::take_digest_calls() <= 1, "lowered count={count}");
+            let lowered_calls = PrimGraph::take_digest_calls();
+            assert!(
+                lowered_calls <= 1,
+                "{op:?} lowered count={count} calls={lowered_calls} max=1"
+            );
             assert_eq!(lowered, count as u64, "lowered {op:?} count={count}");
             let _ = g.unary(body, UnaryOp::Math(op), cur);
             let _ = PrimGraph::take_digest_calls();
             let edited = guards_in_loops(&g);
-            assert!(PrimGraph::take_digest_calls() <= 1, "edited count={count}");
+            let edited_calls = PrimGraph::take_digest_calls();
+            assert!(
+                edited_calls <= 1,
+                "{op:?} edited count={count} calls={edited_calls} max=1"
+            );
             assert_eq!(
                 edited,
                 (count * 2 + 1) as u64,
