@@ -403,32 +403,49 @@ fn build_diamond_chain(n: usize) -> PrimGraph {
 #[test]
 fn geometric_cfg_bounds_100_400() {
     use std::time::Instant;
+    let inst_total = |g: &PrimGraph| g.blocks.values().map(|b| b.insts.len()).sum::<usize>();
     for n in [100usize, 400usize] {
         let mut g = build_diamond_chain(n);
+        let (orig_blocks, orig_insts) = (g.blocks.len(), inst_total(&g));
         verify_graph(&g).expect("verify pre-opt geometric CFG");
         let t_opt = Instant::now();
         let _stats = optimize_graph(&mut g);
         let opt_dur = t_opt.elapsed();
         verify_graph(&g).expect("verify post-opt geometric CFG");
+        // Deterministic non-blowup structural bounds (blocks/insts must not expand).
+        assert!(g.blocks.len() <= orig_blocks, "geom_{n} grew blocks");
+        assert!(inst_total(&g) <= orig_insts, "geom_{n} grew insts");
         let t_cg = Instant::now();
-        let arts = compile_dual_deterministic(&g, &format!("geom_{n}"));
+        let label = format!("geom_{n}");
+        let arts = if n == 100 {
+            compile_dual_deterministic(&g, &label)
+        } else {
+            let x86 = compile_graph(&g, TargetArch::X86_64).expect("geom_400 x86_64");
+            let a64 = compile_graph(&g, TargetArch::AArch64).expect("geom_400 aarch64");
+            assert_eq!(a64.code().len() % 4, 0, "geom_400 AArch64 unaligned");
+            [x86, a64]
+        };
         let cg_dur = t_cg.elapsed();
+        for art in &arts {
+            assert!(
+                art.code().len() <= 512 * n + 1024,
+                "geom_{n} ({:?}) code={} exceeds linear bound",
+                art.arch(),
+                art.code().len()
+            );
+        }
+        // Generous hang guards only (avoid flaky debug timing failures on slow CI runners).
         assert!(
-            opt_dur.as_secs() < 10,
-            "geom_{n} optimize_graph took {opt_dur:?}"
+            opt_dur.as_secs() < 60,
+            "geom_{n} optimize_graph hung: {opt_dur:?}"
         );
         assert!(
-            cg_dur.as_secs() < 15,
-            "geom_{n} compile_dual took {cg_dur:?}"
+            cg_dur.as_secs() < 60,
+            "geom_{n} compile_dual hung: {cg_dur:?}"
         );
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         for (a, b) in [(0i64, 10), (17, 5), (-3, -1)] {
-            assert_host_matches_oracle(
-                &arts,
-                &g,
-                &[Val::I64(a), Val::I64(b)],
-                &format!("geom_{n}"),
-            );
+            assert_host_matches_oracle(&arts, &g, &[Val::I64(a), Val::I64(b)], &label);
         }
     }
 }

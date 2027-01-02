@@ -446,6 +446,66 @@ fn verify_rejects_malformed_graphs() {
     ret_mis.set_term(rt, Terminator::Return(ra));
     ret_mis.set_term(rf, Terminator::ReturnTuple(Box::new([ra, rb])));
     assert_eq!(verify_graph(&ret_mis), Err(VerifyErr::ReturnTypeMismatch));
+
+    let mut bad_blk = PrimGraph::new_i64(1);
+    let ghost_bb = v16_ir::BlockId::new(99);
+    bad_blk.set_term(
+        bad_blk.entry,
+        Terminator::Jump {
+            target: ghost_bb,
+            args: vec![],
+        },
+    );
+    assert_eq!(verify_graph(&bad_blk), Err(VerifyErr::BadBlock(ghost_bb)));
+
+    let mut bad_inst = PrimGraph::new_i64(1);
+    let bip = bad_inst.param(bad_inst.entry, 0);
+    let ghost_iid = v16_ir::InstId::new(99);
+    bad_inst.blocks[bad_inst.entry].insts.push(ghost_iid);
+    bad_inst.set_term(bad_inst.entry, Terminator::Return(bip));
+    assert_eq!(verify_graph(&bad_inst), Err(VerifyErr::BadInst(ghost_iid)));
+
+    let mut bad_val = PrimGraph::new_i64(1);
+    let ghost_v = ValueId::new(99);
+    bad_val.set_term(bad_val.entry, Terminator::Return(ghost_v));
+    assert_eq!(verify_graph(&bad_val), Err(VerifyErr::BadValue(ghost_v)));
+
+    let mut dup_def = PrimGraph::new_i64(1);
+    let ddp = dup_def.param(dup_def.entry, 0);
+    let ddb = dup_def.add_block();
+    let _ = dup_def.add_block_param(ddb, ValType::I64);
+    dup_def.blocks[ddb].params[0].0 = ddp;
+    dup_def.set_term(
+        dup_def.entry,
+        Terminator::Jump {
+            target: ddb,
+            args: vec![ddp],
+        },
+    );
+    dup_def.set_term(ddb, Terminator::Return(ddp));
+    assert_eq!(verify_graph(&dup_def), Err(VerifyErr::DuplicateDef(ddp)));
+
+    let mut ty_mis = PrimGraph::new_i64(1);
+    let tmp = ty_mis.param(ty_mis.entry, 0);
+    let tmb = ty_mis.add_block();
+    ty_mis.set_term(
+        ty_mis.entry,
+        Terminator::BranchIf {
+            cond: tmp,
+            then_bb: tmb,
+            then_args: vec![],
+            else_bb: tmb,
+            else_args: vec![],
+        },
+    );
+    ty_mis.set_term(tmb, Terminator::Return(tmp));
+    assert_eq!(
+        verify_graph(&ty_mis),
+        Err(VerifyErr::TypeMismatch {
+            expected: ValType::Bool,
+            got: ValType::I64
+        })
+    );
 }
 
 #[test]
@@ -493,6 +553,27 @@ fn hypot_dekker_matches_fma_bits() {
     for &x in &edges {
         for &y in &edges {
             check(x, y);
+        }
+    }
+    // Targeted near-midpoint & huge-ratio pairs exercising `hypot_midpoint_safe`.
+    for scale in [
+        1.0,
+        f64::from_bits(0x23d0_0000_0000_0000), // 2^-450
+        f64::from_bits(0x5f30_0000_0000_0000), // 2^500
+    ] {
+        for (bx, by) in [
+            (289.0 / 256.0, 17.0 * f64::from_bits(0x3e10_0000_0000_0000)),
+            (25.0 / 16.0, 5.0 * f64::from_bits(0x3e30_0000_0000_0000)),
+            (1.0, f64::from_bits(0x3ca0_0000_0000_0000)), // y = 2^-53 * x
+            (1.0, f64::from_bits(0x3cb0_0000_0000_0000)), // y = 2^-52 * x
+            (1.0, f64::from_bits(0x3e40_0000_0000_0000)), // y = 2^-27 * x
+            (1.0, f64::from_bits(0x3e50_0000_0000_0000)), // y = 2^-26 * x
+        ] {
+            for d in -4i64..=4 {
+                let py = f64::from_bits((by * scale).to_bits().wrapping_add_signed(d));
+                check(bx * scale, py);
+                check(py, bx * scale);
+            }
         }
     }
     let mut s = 0x517c_c1b7_2722_0a95u64;

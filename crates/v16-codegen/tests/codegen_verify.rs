@@ -1553,6 +1553,7 @@ proptest! {
                     exp.to_bits()
                 );
             }
+            // Pre-S8v2 ABI reports STATUS_DEOPT without reason; exact reason checked on orig vs opt above.
             Err(EvalExit::Deopt(_)) => prop_assert_eq!(st, STATUS_DEOPT),
             Err(other) => prop_assert!(false, "unexpected opt exit {other:?}"),
         }
