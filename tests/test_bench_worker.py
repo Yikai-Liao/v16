@@ -574,7 +574,8 @@ class TestBenchWorker(unittest.TestCase):
                                 cb = saved_cb[0]
                                 if cb is None:
                                     raise AssertionError(
-                                        f"{label}: expected registered callback on attempt 2"
+                                        f"{label} attempt={attempt_idx[0]} n_arg={n_arg}: "
+                                        f"expected registered LINE callback, got {cb!r}"
                                     )
                                 for _ in range(64):
                                     cb(fn.__code__, 1)  # type: ignore[operator]
