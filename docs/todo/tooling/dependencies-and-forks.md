@@ -2,7 +2,7 @@
 
 > Enforces [`AGENTS.md`](../../../AGENTS.md) Architectural Sovereignty: **NO LLVM family, NO monolithic JIT lock-in**; reuse sharp, decoupled sub-JIT crates while owning Python-first IR, W^X-safe data-table ICs, SROA, RC, and deopt.
 
-## 1. Standalone Rust Crate Selection Table (Red-Team Verified)
+## 1. Standalone Rust Crate Selection Table
 
 | Crate | Current Status | License | Verdict | Exact Role & Rationale |
 |---|---|---|---|---|

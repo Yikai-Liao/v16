@@ -11,20 +11,20 @@
 | W^X CodePool & `.eh_frame` | `crates/v16-codepool/src/{os_wx,eh_frame,sym_table}.rs` | **Landed in `S2a` (`79881de`, PR #147)**: `O(log N)` half-open `[start_pc, end_pc)` `SymTable::lookup_pc` predecessor lookup + overlap rejection (plus W^X `memfd_create + F_SEAL_WRITE` & `gimli 0.34`). **Open**: live `SymSpec` registration (`S2c`) and multi-unit slab + bulk `__register_frame` (`W3-b`). |
 | Scalar-only codegen | `crates/v16-codegen/src/ra.rs` | `RegClass::Vector` hits `unreachable!()`; no loop unrolling or NEON/SSE2/AVX2 paths yet (correctly deferred until buffer/list IR & bounds-check hoisting exist). |
 
-## 2. Verified 2024–2026 SOTA Targets & Red-Team Corrections
+## 2. Verified 2024–2026 SOTA Targets & Design Constraints
 
 1. **Dual-Tier `regalloc2` (`Fastalloc` Tier-1 + `Ion` Tier-2 + `Checker`) + `GHSA-grwg-pjfq-cww7` Guard**:
-   - `regalloc2 0.15.x` ships `Algorithm::Fastalloc` (~6× faster single-pass backward RA) behind the same `Function` trait. Use `Fastalloc` for cold/huge functions, `Ion` for hot loops (since `Fastalloc` assigns stack spillslots to cross-block live-ins and used block params at block boundaries in `src/fastalloc/mod.rs:1344–1405`), `Checker` in tests, and always fail closed when `out.num_spillslots >= (1 << 24)`.
-   - **`Fastalloc` red-team pitfalls (`regalloc2 0.15.4`)**: `S8` (stack-map construction) and `S15` (`Fastalloc` Tier-1 configuration and fallback) must follow the single-authority pitfalls and mitigations in [`docs/design/decisions.md`](../../design/decisions.md#pinned-external-pitfalls).
+   - `regalloc2 0.15.x` ships `Algorithm::Fastalloc` (~6× faster single-pass backward RA) behind the same `Function` trait. Use `Fastalloc` for cold/huge functions, `Ion` for hot loops (since `Fastalloc` assigns stack spillslots to cross-block live-ins and used block params at block boundaries in `src/fastalloc/mod.rs`), `Checker` in tests, and always fail closed when `out.num_spillslots >= (1 << 24)`.
+   - **`Fastalloc` pitfalls (`regalloc2 0.15.4`)**: `S8` (stack-map construction) and `S15` (`Fastalloc` Tier-1 configuration and fallback) must follow the single-authority pitfalls and mitigations in [`docs/design/decisions.md`](../../design/decisions.md#pinned-external-pitfalls).
    - Keep **TPDE** (TUM, `arXiv:2505.22610`, May 2025: Wei 2007 + Kohn 2018 $O(N)$ loop-forest liveness + fused single-pass ISel/RA/encode, 8–24× faster than LLVM `-O0`) or V8 Maglev's `StraightForwardRegisterAllocator` as Tier-0 blueprint *only* if `Fastalloc` still misses latency budgets on huge cold functions.
    - Reject Copy-and-Patch / Deegen (PLDI 2025) for optimizing tier (forfeits cross-stencil global regalloc/ISel).
-2. **OSR with Exact Invalidation Semantics (Red-Team Fix)**:
+2. **OSR with Exact Invalidation Semantics**:
    - Follow V8 Maglev's OSR-via-deopt-through-interpreter model, **with V8 `dc8880d4cbe0` (Bug `416431775`) correction**: **DO invalidate OSR code on in-loop deopts** (only skip invalidation for outside-loop exits — skipping in-loop causes deopt-reentry thrashing!). Fuzz `deopt_frame_distance`.
 3. **Standalone `cranelift-isle` ISel (Wave 3+)**:
    - Verified completely decoupled (`islec` + `Context` trait, zero `cranelift-codegen` dep). Adopt once object/field/container memory ops land so addressing modes (`lea`, `madd`/`fmadd`, `cbz`/`tbz`) pay off.
 4. **Sealed W^X Slab + Bulk `.eh_frame` + `libgcc`/`libunwind` Parity**:
    - Batch functions into sealed W^X slabs and bulk-register `.eh_frame` (`SymTable::lookup_pc` already uses `BTreeMap` predecessor lookup as of `S2a` / `79881de`).
-   - **Red-team unwind trap**: `libgcc` replaced its global mutex with an optimistic B-tree, and glibc `_dl_find_object` only tracks loaded ELF objects (not raw JIT slabs). Crucially, `libgcc` `__register_frame` (CIE buffer) differs from LLVM `libunwind` (single FDE / `__unw_add_dynamic_fde`) — test bulk registration on **both Linux (`libgcc`) and macOS (`libunwind`)**! Watch Linux **SFrame V3** strictly as additive `perf`/eBPF profiling metadata, not DWARF replacement.
+   - **Unwind trap**: `libgcc` replaced its global mutex with an optimistic B-tree, and glibc `_dl_find_object` only tracks loaded ELF objects (not raw JIT slabs). Crucially, `libgcc` `__register_frame` (CIE buffer) differs from LLVM `libunwind` (single FDE / `__unw_add_dynamic_fde`) — test bulk registration on **both Linux (`libgcc`) and macOS (`libunwind`)**! Watch Linux **SFrame V3** strictly as additive `perf`/eBPF profiling metadata, not DWARF replacement.
 
 ## 3. Open-Source References (`// Ref:`)
 

@@ -8,7 +8,7 @@
 | Result boxing | `crates/v16-py/src/dispatch.rs` | `box_result` allocates fresh `PyLong`/`PyFloat`/`PyTuple` on every call without reusing CPython `small_ints` fast path. |
 | Calls & attribute ICs | `crates/v16-py/src/lifter.rs` | `emit_call` only handles `abs`/`int`/`float`/`range`/7 `math.*` intrinsics; **zero** callsite PICs, **zero** direct native-to-native calls, **zero** speculative inlining (`clbg_spectral_norm` stays at ~2.8–3.1× because outer loops call 2-line `_eval_a` through CPython). `LOAD_ATTR` only handles `math.<attr>`. |
 
-## 2. Hard V16 W^X Collision (Critical Red-Team Catch!)
+## 2. W^X Constraint
 
 - **NEVER implement in-place code-patching PICs**:
   1. `crates/v16-codepool/src/os_wx.rs` permanently seals Linux RX code pages with `F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE` before `mmap(..., PROT_READ | PROT_EXEC)` — **no writable alias exists**.

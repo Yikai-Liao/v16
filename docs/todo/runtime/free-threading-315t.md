@@ -15,9 +15,9 @@ Inspecting `crates/v16-py/c_island/py315.c` and `crates/v16-py/src/dispatch.rs` 
 
 ## 2. Verified 2024–2026 SOTA Design (`stria` + `seize 0.5.1`; Zero Lock-Free Map Bloat)
 
-After red-team review explicitly comparing our in-house `Yikai-Liao/stria` crate against external lock-free maps:
+Comparing `Yikai-Liao/stria` against external lock-free maps:
 
-- **`papaya 0.2.5`: REJECTED (`OVERKILL_OR_MISFIT`)** — redundant once 99.9% of hot calls hit a per-thread cache + cold-only `RwLock<stria::FlatMap>`. (Also rejected: `dashmap` due to reader `RwLock` cache-line bouncing, and `crossbeam-epoch`.)
+- **`papaya 0.2.5`: Rejected** — redundant once 99.9% of hot calls hit a per-thread cache + cold-only `RwLock<stria::FlatMap>`. (Also rejected: `dashmap` due to reader `RwLock` cache-line bouncing, and `crossbeam-epoch`.)
 - **Hot Path (0 Locks, 0 `Arc::clone`, 0 Shared-Counter `LOCK XADD`; Linux `fast-barrier` Avoids Hardware StoreLoad Fence)**:
   1. **Per-thread L1 cache**: C11 `_Thread_local` 2-way direct-mapped cache inside `crates/v16-py/c_island/py315.c` (avoids C→Rust TLS hop; use `stria::EpochCache` for Rust-side caches), keyed by `(func_key, sig)` and validated against a **per-function `AtomicU64` epoch** (never global `g_hot_epoch`!).
   2. **Per-function anchor L2 + optional `PyUnstable_Eval_RequestCodeExtraIndex` hint**:
@@ -34,7 +34,7 @@ Authoritative contract (including why `fetch_add(1, Acquire)` sequence SMR is un
 - **Converged SMR — `seize 0.5.1` (`fast-barrier`)**:
   - Reuses battle-tested Hyaline SMR (`sys_membarrier` on Linux; `mprotect` TLB-shootdown fallback on macOS/other Unix) with zero custom `unsafe` SMR memory-ordering code in `v16-codepool` / `v16-py`.
   - Outermost native entry calls `v16_smr_enter` (TLS nesting `depth` + single `Option<LocalGuard>`) **before** reading `epoch` / `pub_ptr`; `v16_smr_leave` drops the guard strictly after native execution, side-exit metadata reads, boxing, and counter updates finish—never across arbitrary Python callbacks, re-entrant `vectorcall`, `v16_resume_frame`, or blocking waits.
-  - Because `FnCounters` belongs to `FnRecord` (`crates/v16-py/src/dispatch.rs:253-257`) rather than `CodeUnit` (`crates/v16-codepool/src/lib.rs:140-146`), `v16_poll` must pin **every** resource touched after the poll (both `Arc<CompiledFn>` / `CodeUnit` **and** the invocation's `Arc<FnCounters>`, plus any side-exit descriptor) before dropping `LocalGuard` across `_Py_HandlePending`. On benign resume, re-acquire `LocalGuard` only after revalidating anchor and watched `epoch_checks`; on exit/deopt/exception (e.g., `_end_verify` removing `FnRecord`), keep updating the pinned `Arc<FnCounters>` without touching retired storage or crediting a replacement invocation.
+  - Because `FnCounters` belongs to `FnRecord` (`crates/v16-py/src/dispatch.rs`) rather than `CodeUnit` (`crates/v16-codepool/src/lib.rs`), `v16_poll` must pin **every** resource touched after the poll (both `Arc<CompiledFn>` / `CodeUnit` **and** the invocation's `Arc<FnCounters>`, plus any side-exit descriptor) before dropping `LocalGuard` across `_Py_HandlePending`. On benign resume, re-acquire `LocalGuard` only after revalidating anchor and watched `epoch_checks`; on exit/deopt/exception (e.g., `_end_verify` removing `FnRecord`), keep updating the pinned `Arc<FnCounters>` without touching retired storage or crediting a replacement invocation.
   - `RetiredBundle` (`CodeUnit` W^X mapping, `FnCounters`, `SymTable` range, `.eh_frame`, RW PIC tables) holds zero `PyObject*` references, so `collector.retire(...)` / `collector.reclaim()` never touch CPython APIs or locks. Darwin `arm64` guard entry cost and C→Rust hop overhead are verified empirically in `S5b`/`S5e`.
 - **Verified `PyFunction_SetVectorcall` hook protocol on `3.15t`**:
   - Disassembly of `PyFunction_SetVectorcall` in stock `libpython3.15t.so.1.0` confirms it internally wraps specialization version invalidation and `vectorcall` slot updates inside `stop_the_world` / `start_the_world`.
