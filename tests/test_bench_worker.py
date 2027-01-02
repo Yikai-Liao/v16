@@ -486,27 +486,211 @@ class TestBenchWorker(unittest.TestCase):
                         "failed to recover clean native execution",
                     ),
                 )
+                def run_with_retry_inspect(
+                    before_snap: dict[str, object],
+                    tail_snaps: list[dict[str, object]],
+                    *,
+                    target_fn: object | None = None,
+                    out_snaps: list[tuple[int, dict[str, object]]] | None = None,
+                ) -> None:
+                    # Keep returning `before_snap` across early-exit retries (before LINE activation
+                    # with zero hits), then yield `tail_snaps` only after the final attempt exits.
+                    active_fn = fn if target_fn is None else target_fn
+                    real_reg = sys.monitoring.register_callback
+                    real_set = sys.monitoring.set_events
+                    real_thread = audit_conformance.threading.Thread
+                    state = {"in_tail": False, "attempt_hit": False, "alive_at_en": False, "attempts": 0, "tail_i": 0}
+                    last_thread: list[object] = [None]
+
+                    class _SpyThread(real_thread):  # type: ignore[misc,valid-type]
+                        def __init__(self, *a: object, **kw: object) -> None:
+                            super().__init__(*a, **kw)
+                            last_thread[0] = self
+                            state["attempt_hit"] = False
+                            state["alive_at_en"] = False
+
+                    def spy_reg(tid: int, ev: int, cb: object) -> None:
+                        if cb is None:
+                            real_reg(tid, ev, None)
+                            return
+
+                        def wrapped(code: object, line: int) -> object:
+                            if (
+                                code is active_fn.__code__  # type: ignore[attr-defined]
+                                and audit_conformance.threading.current_thread() is last_thread[0]
+                            ):
+                                state["attempt_hit"] = True
+                            return cb(code, line)  # type: ignore[operator]
+
+                        real_reg(tid, ev, wrapped)
+
+                    def spy_set(tid: int, ev: int) -> None:
+                        if ev != 0:
+                            state["attempts"] += 1
+                            t = last_thread[0]
+                            state["alive_at_en"] = bool(t is not None and t.is_alive())  # type: ignore[attr-defined]
+                        elif state["attempt_hit"] or state["alive_at_en"] or state["attempts"] >= 4:
+                            state["in_tail"] = True
+                        real_set(tid, ev)
+
+                    def fake_inspect(_obj: object) -> dict[str, object]:
+                        if not state["in_tail"]:
+                            res = before_snap
+                        else:
+                            i = state["tail_i"]
+                            state["tail_i"] += 1
+                            res = tail_snaps[i]
+                        if out_snaps is not None:
+                            out_snaps.append((state["attempts"], res))
+                        return res
+
+                    with (
+                        mock.patch.object(v16, "inspect", side_effect=fake_inspect),
+                        mock.patch.object(audit_conformance.threading, "Thread", _SpyThread),
+                        mock.patch.object(sys.monitoring, "register_callback", side_effect=spy_reg),
+                        mock.patch.object(sys.monitoring, "set_events", side_effect=spy_set),
+                    ):
+                        audit_conformance._check_async_monitoring_interrupt(
+                            v16, debug, active_fn, label
+                        )
+
+                def run_ctrl_retry(
+                    baseline: dict[str, object],
+                    tail_snaps: list[dict[str, object]],
+                    seen_snaps: list[tuple[int, dict[str, object]]],
+                ) -> None:
+                    saved_cb: list[object] = [None]
+                    in_worker = [False]
+                    attempt_idx = [0]
+                    worker_holder: list[object] = [None]
+                    ctrl_thread = audit_conformance.threading.current_thread()
+                    real_set_ev = sys.monitoring.set_events
+
+                    class _Driver:
+                        __code__ = fn.__code__
+
+                        def __call__(self, n_arg: int) -> int:
+                            if attempt_idx[0] == 2 and n_arg != 32:
+                                cb = saved_cb[0]
+                                if cb is None:
+                                    raise AssertionError(
+                                        f"{label} attempt={attempt_idx[0]} n_arg={n_arg}: "
+                                        f"expected registered LINE callback, got {cb!r}"
+                                    )
+                                for _ in range(64):
+                                    cb(fn.__code__, 1)  # type: ignore[operator]
+                            return 0
+
+                    class _FakeCtrlThread:
+                        def __init__(self, target: object, daemon: bool = True) -> None:
+                            self._target = target
+                            attempt_idx[0] += 1
+                            self._idx = attempt_idx[0]
+                            worker_holder[0] = self
+
+                        def _run_worker(self) -> None:
+                            in_worker[0] = True
+                            try:
+                                self._target()  # type: ignore[operator]
+                            finally:
+                                in_worker[0] = False
+
+                        def start(self) -> None:
+                            if self._idx == 1:
+                                self._run_worker()
+
+                        def join(self, timeout: float | None = None) -> None:
+                            if self._idx == 2:
+                                self._run_worker()
+
+                        def is_alive(self) -> bool:
+                            return False
+
+                    class _FakeStarted:
+                        def set(self) -> None:
+                            pass
+
+                        def wait(self, timeout: float | None = None) -> bool:
+                            return True
+
+                    def outer_reg(_tid: int, _ev: int, cb: object) -> None:
+                        saved_cb[0] = cb
+
+                    def outer_set(tid: int, ev: int) -> None:
+                        if ev == 0:
+                            real_set_ev(tid, 0)
+                        elif attempt_idx[0] == 1 and saved_cb[0] is not None:
+                            # Controller-thread LINE event during early exit must not flip in_tail.
+                            saved_cb[0](fn.__code__, 1)  # type: ignore[operator]
+
+                    def fake_cur_thread() -> object:
+                        return worker_holder[0] if in_worker[0] else ctrl_thread
+
+                    def fake_ident() -> int:
+                        return 1111 if in_worker[0] else 2222
+
+                    with (
+                        mock.patch.object(audit_conformance, "verify_dual_isa_zero_nop", return_value=None),
+                        mock.patch.object(audit_conformance, "verify_hot_loop_zero_c_calls", return_value=None),
+                        mock.patch.object(audit_conformance.threading, "Thread", _FakeCtrlThread),
+                        mock.patch.object(audit_conformance.threading, "Event", _FakeStarted),
+                        mock.patch.object(audit_conformance.threading, "current_thread", side_effect=fake_cur_thread),
+                        mock.patch.object(audit_conformance.threading, "get_ident", side_effect=fake_ident),
+                        mock.patch.object(audit_conformance.time, "sleep", return_value=None),
+                        mock.patch.object(sys.monitoring, "register_callback", side_effect=outer_reg),
+                        mock.patch.object(sys.monitoring, "set_events", side_effect=outer_set),
+                    ):
+                        run_with_retry_inspect(
+                            baseline,
+                            tail_snaps,
+                            target_fn=_Driver(),
+                            out_snaps=seen_snaps,
+                        )
+
                 for kind, seq, pattern in cases:
                     with self.subTest(loop=label, case=kind):
-                        with mock.patch.object(v16, "inspect", side_effect=seq):
-                            with self.assertRaisesRegex(AssertionError, pattern):
-                                audit_conformance._check_async_monitoring_interrupt(
-                                    v16, debug, fn, label
-                                )
+                        with self.assertRaisesRegex(AssertionError, pattern):
+                            run_with_retry_inspect(seq[1], seq[2:])
+                with self.subTest(loop=label, case="ctrl_line_retry_missing_fallback"):
+                    baseline = snap(3, 0, 0, 0)
+                    tail = snap(3, 0, 0, 1)
+                    seen_snaps: list[tuple[int, dict[str, object]]] = []
+                    with self.assertRaisesRegex(AssertionError, "stock_fallbacks delta=0"):
+                        run_ctrl_retry(baseline, [tail], seen_snaps)
+                    self.assertEqual(
+                        [att for att, _ in seen_snaps],
+                        [0, 0, 1, 2],
+                        f"{label}: seen_snaps={seen_snaps!r}",
+                    )
+                    self.assertIs(seen_snaps[2][1], baseline, f"{label}: retry did not get baseline")
+                    self.assertIs(seen_snaps[3][1], tail, f"{label}: after did not get tail")
                 # Missing counter keys on before/after must fail loudly instead of defaulting to 0.
                 for drop_key in ("native_ok_returns", "stock_fallbacks", "deopt_exits"):
                     bad_after = snap(3, 1, 0, 1)
                     bad_after.pop(drop_key)
                     with self.subTest(loop=label, missing_key=drop_key):
-                        with mock.patch.object(
-                            v16,
-                            "inspect",
-                            side_effect=[snap(3, 0, 0, 0), snap(3, 0, 0, 0), bad_after],
+                        with self.assertRaisesRegex(
+                            AssertionError, rf"{label}\.after: missing counter key '{drop_key}'"
                         ):
-                            with self.assertRaisesRegex(AssertionError, f"missing counter key '{drop_key}'"):
-                                audit_conformance._check_async_monitoring_interrupt(
-                                    v16, debug, fn, label
-                                )
+                            run_with_retry_inspect(snap(3, 0, 0, 0), [bad_after])
+                    with self.subTest(loop=label, case="ctrl_line_retry_missing_key", missing_key=drop_key):
+                        baseline = snap(3, 0, 0, 0)
+                        seen_snaps = []
+                        with self.assertRaisesRegex(
+                            AssertionError, rf"{label}\.after: missing counter key '{drop_key}'"
+                        ):
+                            run_ctrl_retry(baseline, [bad_after], seen_snaps)
+                        self.assertEqual(
+                            [att for att, _ in seen_snaps],
+                            [0, 0, 1, 2],
+                            f"{label} ({drop_key}): seen_snaps={seen_snaps!r}",
+                        )
+                        self.assertIs(
+                            seen_snaps[2][1], baseline, f"{label} ({drop_key}): retry did not get baseline"
+                        )
+                        self.assertIs(
+                            seen_snaps[3][1], bad_after, f"{label} ({drop_key}): after did not get bad_after"
+                        )
                 # Swallowed _StopSpin returning normally must fail deterministically even with >=64 LINE hits.
                 saved_cb: list[object] = [None]
                 real_set_events = sys.monitoring.set_events
@@ -564,6 +748,241 @@ class TestBenchWorker(unittest.TestCase):
                             )
         finally:
             v16.disable()
+
+    def test_async_monitoring_retry_contract(self) -> None:
+        """Retry only on early exit; live miss, stale baseline, exhaustion, and timeout fail."""
+        import v16
+        from v16 import debug
+
+        sys.path.insert(0, str(REPO_ROOT / "bench/tools"))
+        try:
+            import audit_conformance
+        finally:
+            sys.path.pop(0)
+
+        def snap(nat: int, fb: int, deopt: int, cuts: int) -> dict[str, object]:
+            return {
+                "compiled": True,
+                "native_ok_returns": nat,
+                "stock_fallbacks": fb,
+                "deopt_exits": deopt,
+                "compile_metrics": {"cutpoint_hits": cuts},
+            }
+
+        def make_probe_fn(label: str):
+            def spin_while(n: int) -> int:
+                i = 0
+                acc = 1
+                while i < n:
+                    acc = (acc + i) ^ 3
+                    i += 1
+                return acc
+
+            def spin_for(n: int) -> int:
+                acc = 1
+                for i in range(n):
+                    acc = (acc + i) ^ 3
+                return acc
+
+            return spin_while if label == "spin_while" else spin_for
+
+        def run_case(
+            label: str,
+            schedule: list[tuple[bool, str]],
+            inspect_seq: list[dict[str, object]],
+            *,
+            run_n: int = 80_000_000,
+            out_seen: list[int] | None = None,
+            controller_line_on_1: bool = False,
+        ) -> list[int]:
+            # Each entry: (alive_at_enable, outcome) with outcome in {"miss", "hit", "hang"}.
+            real_fn = make_probe_fn(label)
+            saved_cb: list[object] = [None]
+            seen_ns: list[int] = [] if out_seen is None else out_seen
+            idx = [0]
+            real_set_events = sys.monitoring.set_events
+
+            class _Driver:
+                __code__ = real_fn.__code__
+
+                def __call__(self, n_arg: int) -> int:
+                    if idx[0] == 0:
+                        return 0
+                    seen_ns.append(n_arg)
+                    cur_entry = schedule[idx[0] - 1]
+                    if cur_entry[1] == "hit" and n_arg != 32:
+                        cb = saved_cb[0]
+                        if cb is None:
+                            raise AssertionError(
+                                f"{label} attempt={idx[0]} n_arg={n_arg}: "
+                                "expected registered LINE callback, got None"
+                            )
+                        for _ in range(64):
+                            cb(real_fn.__code__, 1)  # type: ignore[operator]
+                    return 0
+
+            driver = _Driver()
+
+            in_worker = [False]
+            real_get_ident = audit_conformance.threading.get_ident
+
+            class _FakeThread:
+                def __init__(self, target: object, daemon: bool = True) -> None:
+                    self._target = target
+                    self._entry = schedule[idx[0]]
+                    idx[0] += 1
+                    self._joined = False
+
+                def _run_as_worker(self) -> None:
+                    in_worker[0] = True
+                    try:
+                        self._target()  # type: ignore[operator]
+                    finally:
+                        in_worker[0] = False
+
+                def start(self) -> None:
+                    if self._entry[1] == "miss":
+                        self._run_as_worker()
+
+                def join(self, timeout: float | None = None) -> None:
+                    self._joined = True
+                    if self._entry[1] == "hit":
+                        self._run_as_worker()
+
+                def is_alive(self) -> bool:
+                    return self._entry[0] if not self._joined else (self._entry[1] == "hang")
+
+            class _FakeStarted:
+                def set(self) -> None:
+                    pass
+
+                def wait(self, timeout: float | None = None) -> bool:
+                    return True
+
+            def capture_cb(_tid: int, _ev: int, cb: object) -> None:
+                saved_cb[0] = cb
+
+            def fake_get_ident() -> int:
+                return 1111 if in_worker[0] else 2222 if controller_line_on_1 else real_get_ident()
+
+            def noop_events(tid: int, events: int) -> None:
+                if events == 0:
+                    real_set_events(tid, 0)
+                elif controller_line_on_1 and idx[0] == 1 and saved_cb[0] is not None:
+                    # Fire a stray controller-thread LINE event on attempt 1; must not count as worker hit.
+                    saved_cb[0](real_fn.__code__, 1)  # type: ignore[operator]
+
+            with (
+                mock.patch.object(v16, "inspect", side_effect=inspect_seq),
+                mock.patch.object(audit_conformance, "verify_dual_isa_zero_nop", return_value=None),
+                mock.patch.object(audit_conformance, "verify_hot_loop_zero_c_calls", return_value=None),
+                mock.patch.object(audit_conformance.threading, "Thread", _FakeThread),
+                mock.patch.object(audit_conformance.threading, "Event", _FakeStarted),
+                mock.patch.object(audit_conformance.threading, "get_ident", side_effect=fake_get_ident),
+                mock.patch.object(audit_conformance.time, "sleep", return_value=None),
+                mock.patch.object(sys.monitoring, "register_callback", side_effect=capture_cb),
+                mock.patch.object(sys.monitoring, "set_events", side_effect=noop_events),
+            ):
+                audit_conformance._check_async_monitoring_interrupt(
+                    v16, debug, driver, label, run_n=run_n
+                )
+            return seen_ns
+
+        for label in ("spin_while", "spin_for"):
+            # 1. Worker alive at enable that misses must fail on attempt 1 even if attempt 2 would hit.
+            with self.subTest(loop=label, case="live_miss_no_retry"):
+                seen_live: list[int] = []
+                with self.assertRaisesRegex(AssertionError, r"attempts=1, n=80000000,.*alive_at_enable=True"):
+                    run_case(
+                        label,
+                        [(True, "miss"), (True, "hit")],
+                        [snap(3, 0, 0, 0), snap(3, 0, 0, 0), snap(3, 1, 0, 1)],
+                        out_seen=seen_live,
+                    )
+                self.assertEqual(seen_live, [80_000_000], f"{label}: seen_live={seen_live!r}")
+            # 2. Early exit increments native_ok_returns; retry uses fresh baseline (4, not stale 3).
+            with self.subTest(loop=label, case="early_retry_recovers"):
+                seen = run_case(
+                    label,
+                    [(False, "miss"), (True, "hit")],
+                    [
+                        snap(3, 0, 0, 0),  # warmup
+                        snap(3, 0, 0, 0),  # attempt 1 before
+                        snap(4, 0, 0, 5),  # attempt 2 fresh before (early exit incremented native)
+                        snap(4, 1, 0, 6),  # after: nat=+0 fb=+1 cut=+1
+                        snap(4, 1, 0, 6),  # recovery before
+                        snap(5, 1, 0, 6),  # recovery after
+                    ],
+                )
+                self.assertEqual(seen, [80_000_000, 160_000_000, 32, 32], f"{label}: seen={seen!r}")
+            # 2b. Stray controller-thread LINE event on attempt 1 early exit must not suppress retry.
+            with self.subTest(loop=label, case="early_retry_ctrl_line"):
+                seen_ctrl = run_case(
+                    label,
+                    [(False, "miss"), (True, "hit")],
+                    [
+                        snap(3, 0, 0, 0),
+                        snap(3, 0, 0, 0),
+                        snap(4, 0, 0, 5),
+                        snap(4, 1, 0, 6),
+                        snap(4, 1, 0, 6),
+                        snap(5, 1, 0, 6),
+                    ],
+                    controller_line_on_1=True,
+                )
+                self.assertEqual(seen_ctrl, [80_000_000, 160_000_000, 32, 32], f"{label}: seen_ctrl={seen_ctrl!r}")
+            # 3. Early exit followed by bad final accounting fails with loop, attempt, n, and exact deltas.
+            with self.subTest(loop=label, case="early_retry_bad_delta"):
+                with self.assertRaisesRegex(
+                    AssertionError,
+                    rf"{label}.*attempt=2, n=160000000,.*stock_fallbacks delta=0.*cutpoint_hits delta=1",
+                ):
+                    run_case(
+                        label,
+                        [(False, "miss"), (True, "hit")],
+                        [snap(3, 0, 0, 0), snap(3, 0, 0, 0), snap(4, 0, 0, 5), snap(4, 0, 0, 6)],
+                    )
+            # 4. Exhaustion stops cleanly after exactly 4 attempts at 640_000_000.
+            with self.subTest(loop=label, case="exhaust_four_attempts"):
+                seen_ex: list[int] = []
+                with self.assertRaisesRegex(
+                    AssertionError,
+                    r"attempts=4, n=640000000, max_n=640000000, alive_at_enable=False",
+                ):
+                    run_case(
+                        label,
+                        [(False, "miss")] * 5,
+                        [snap(3, 0, 0, 0)] * 6,
+                        out_seen=seen_ex,
+                    )
+                self.assertEqual(
+                    seen_ex,
+                    [80_000_000, 160_000_000, 320_000_000, 640_000_000],
+                    f"{label}: seen_ex={seen_ex!r}",
+                )
+            # 4b. Smaller starting workload stops after 4 attempts (no 5th attempt at 1600).
+            with self.subTest(loop=label, case="exhaust_small_n_limit"):
+                seen_sm: list[int] = []
+                with self.assertRaisesRegex(
+                    AssertionError,
+                    r"attempts=4, n=800, max_n=640000000, alive_at_enable=False",
+                ):
+                    run_case(
+                        label,
+                        [(False, "miss")] * 5,
+                        [snap(3, 0, 0, 0)] * 6,
+                        run_n=100,
+                        out_seen=seen_sm,
+                    )
+                self.assertEqual(seen_sm, [100, 200, 400, 800], f"{label}: seen_sm={seen_sm!r}")
+            # 5. Timeout after one early finish identifies loop, attempt 2, n=160000000, and 3s limit.
+            with self.subTest(loop=label, case="timeout_attempt_2_diag"):
+                with self.assertRaisesRegex(AssertionError, rf"{label}.*attempt=2, n=160000000, hung > 3s"):
+                    run_case(
+                        label,
+                        [(False, "miss"), (True, "hang")],
+                        [snap(3, 0, 0, 0)] * 4,
+                    )
 
     def test_ood_rejects_bad_counters(self) -> None:
         """OOD generalization rejects missing or bool counters on both sum_while and sum_for."""

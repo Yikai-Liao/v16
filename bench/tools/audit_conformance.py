@@ -246,77 +246,106 @@ def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_00
 
     tool = sys.monitoring.PROFILER_ID
     hits = []
-    started = threading.Event()
     err = []
-    worker_id = [0]
     stopped = [False]
 
     class _StopSpin(BaseException):
         pass
 
-    def _on_line(code, _line):
-        if code is not fn.__code__ or threading.get_ident() != worker_id[0]:
+    cur_n = run_n
+    max_n = max(run_n, 640_000_000)
+    attempts = 0
+    while True:
+        attempts += 1
+        hits.clear()
+        err.clear()
+        stopped[0] = False
+        started = threading.Event()
+        worker_id = [0]
+
+        def _on_line(code, _line):
+            if code is not fn.__code__ or threading.get_ident() != worker_id[0]:
+                return None
+            hits.append(1)
+            if len(hits) >= 64:
+                raise _StopSpin()
             return None
-        hits.append(1)
-        if len(hits) >= 64:
-            raise _StopSpin()
-        return None
 
-    def runner():
-        worker_id[0] = threading.get_ident()
+        def runner(n_arg=cur_n):
+            worker_id[0] = threading.get_ident()
+            try:
+                started.set()
+                fn(n_arg)
+            except _StopSpin:
+                stopped[0] = True
+            except Exception as exc:
+                err.append(exc)
+
+        before = v16.inspect(fn)
+        before_cuts = _require_counter_int(before.get('compile_metrics'), 'cutpoint_hits', f'{label}.before.compile_metrics')
+        before_deopt = _require_counter_int(before, 'deopt_exits', f'{label}.before')
+        before_fb = _require_counter_int(before, 'stock_fallbacks', f'{label}.before')
+        before_nat = _require_counter_int(before, 'native_ok_returns', f'{label}.before')
+        tool_reserved = False
+        alive_at_enable = False
+        worker = threading.Thread(target=runner, daemon=True)
+        # Start the worker before reserving a monitoring tool id; registering a tool
+        # name alone counts as an observer in py315.c and forces stock entry.
+        worker.start()
         try:
-            started.set()
-            fn(run_n)
-        except _StopSpin:
-            stopped[0] = True
-        except Exception as exc:
-            err.append(exc)
-
-    before = v16.inspect(fn)
-    before_cuts = _require_counter_int(before.get('compile_metrics'), 'cutpoint_hits', f'{label}.before.compile_metrics')
-    before_deopt = _require_counter_int(before, 'deopt_exits', f'{label}.before')
-    before_fb = _require_counter_int(before, 'stock_fallbacks', f'{label}.before')
-    before_nat = _require_counter_int(before, 'native_ok_returns', f'{label}.before')
-    tool_reserved = False
-    worker = threading.Thread(target=runner, daemon=True)
-    # Start the worker before reserving a monitoring tool id; registering a tool
-    # name alone counts as an observer in py315.c and forces stock entry.
-    worker.start()
-    try:
-        assert started.wait(timeout=2.0), f'{label} worker failed to start'
-        time.sleep(0.002)
-        sys.monitoring.use_tool_id(tool, f'v16-safepoint-{label}')
-        tool_reserved = True
-        sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, _on_line)
-        sys.monitoring.set_local_events(tool, fn.__code__, sys.monitoring.events.LINE)
-        sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
-        worker.join(timeout=3.0)
-        assert not worker.is_alive(), f'{label} ignored async eval_breaker / safepoint_poll (hung > 3s)'
-    finally:
-        if tool_reserved:
-            sys.monitoring.set_events(tool, 0)
-            sys.monitoring.set_local_events(tool, fn.__code__, 0)
-            sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, None)
-            sys.monitoring.free_tool_id(tool)
-        if worker.is_alive():
-            worker.join(timeout=1.0)
-    if err:
-        raise err[0]
+            assert started.wait(timeout=2.0), (
+                f'{label} worker failed to start (attempt={attempts}, n={cur_n})'
+            )
+            time.sleep(0.002)
+            sys.monitoring.use_tool_id(tool, f'v16-safepoint-{label}')
+            tool_reserved = True
+            sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, _on_line)
+            sys.monitoring.set_local_events(tool, fn.__code__, sys.monitoring.events.LINE)
+            # Only retry if the worker already exited before LINE monitoring was activated;
+            # a worker still running under active LINE events that misses must fail immediately.
+            alive_at_enable = worker.is_alive()
+            sys.monitoring.set_events(tool, sys.monitoring.events.LINE)
+            worker.join(timeout=3.0)
+            assert not worker.is_alive(), (
+                f'{label} ignored async eval_breaker / safepoint_poll '
+                f'(attempt={attempts}, n={cur_n}, hung > 3s)'
+            )
+        finally:
+            if tool_reserved:
+                sys.monitoring.set_events(tool, 0)
+                sys.monitoring.set_local_events(tool, fn.__code__, 0)
+                sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, None)
+                sys.monitoring.free_tool_id(tool)
+            if worker.is_alive():
+                worker.join(timeout=1.0)
+        if err:
+            raise err[0]
+        if hits or stopped[0] or alive_at_enable or cur_n >= max_n or attempts >= 4:
+            break
+        cur_n = min(cur_n * 2, max_n)
     after = v16.inspect(fn)
     cut_delta = _require_counter_int(after.get('compile_metrics'), 'cutpoint_hits', f'{label}.after.compile_metrics') - before_cuts
     deopt_delta = _require_counter_int(after, 'deopt_exits', f'{label}.after') - before_deopt
     fb_delta = _require_counter_int(after, 'stock_fallbacks', f'{label}.after') - before_fb
     nat_delta = _require_counter_int(after, 'native_ok_returns', f'{label}.after') - before_nat
-    assert len(hits) > 0, f'{label} never responded to live async sys.monitoring LINE events'
-    assert stopped[0], f'{label} returned normally without propagating _StopSpin (hits={len(hits)})'
+    assert len(hits) > 0, (
+        f'{label} never responded to live async sys.monitoring LINE events '
+        f'(attempts={attempts}, n={cur_n}, max_n={max_n}, alive_at_enable={alive_at_enable})'
+    )
+    assert stopped[0], (
+        f'{label} returned normally without propagating _StopSpin '
+        f'(attempt={attempts}, n={cur_n}, hits={len(hits)})'
+    )
     assert cut_delta > deopt_delta, (
         f'{label} did not interrupt a native loop via safepoint poll '
-        f'(cutpoint_hits delta={cut_delta}, deopt_exits delta={deopt_delta}, hits={len(hits)})'
+        f'(attempt={attempts}, n={cur_n}, cutpoint_hits delta={cut_delta}, '
+        f'deopt_exits delta={deopt_delta}, hits={len(hits)})'
     )
     assert fb_delta == 1 and nat_delta == 0 and deopt_delta == 0, (
         f'{label} bad safepoint exit accounting '
-        f'(stock_fallbacks delta={fb_delta}, native_ok_returns delta={nat_delta}, '
-        f'deopt_exits delta={deopt_delta}, cutpoint_hits delta={cut_delta})'
+        f'(attempt={attempts}, n={cur_n}, stock_fallbacks delta={fb_delta}, '
+        f'native_ok_returns delta={nat_delta}, deopt_exits delta={deopt_delta}, '
+        f'cutpoint_hits delta={cut_delta})'
     )
     # Verify clean native recovery after monitoring teardown.
     with v16.disabled():
