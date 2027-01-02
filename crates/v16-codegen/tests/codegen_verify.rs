@@ -1469,7 +1469,7 @@ proptest! {
         let tbl = LibmTable::default();
         let rt = JitRuntime { eval_breaker_ptr: &eb, clean_eval_breaker: 0, libm_table: &tbl };
         let raw: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
-        let mut out_bits = 0u64;
+        let mut out_bits = 0xDEAD_BEEF_CAFE_BABEu64;
         // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
         let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
             unsafe { std::mem::transmute(unit.rx_ptr()) };
@@ -1534,7 +1534,7 @@ proptest! {
             libm_table: &tbl,
         };
         let raw: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
-        let mut out_bits = 0u64;
+        let mut out_bits = 0xDEAD_BEEF_CAFE_BABEu64;
         // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
         let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
             unsafe { std::mem::transmute(unit.rx_ptr()) };

@@ -406,6 +406,8 @@ fn geometric_cfg_bounds_100_400() {
     let inst_total = |g: &PrimGraph| g.blocks.values().map(|b| b.insts.len()).sum::<usize>();
     for n in [100usize, 400usize] {
         let mut g = build_diamond_chain(n);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let orig = g.clone();
         let (orig_blocks, orig_insts) = (g.blocks.len(), inst_total(&g));
         verify_graph(&g).expect("verify pre-opt geometric CFG");
         let t_opt = Instant::now();
@@ -413,8 +415,15 @@ fn geometric_cfg_bounds_100_400() {
         let opt_dur = t_opt.elapsed();
         verify_graph(&g).expect("verify post-opt geometric CFG");
         // Deterministic non-blowup structural bounds (blocks/insts must not expand).
-        assert!(g.blocks.len() <= orig_blocks, "geom_{n} grew blocks");
-        assert!(inst_total(&g) <= orig_insts, "geom_{n} grew insts");
+        let (post_blocks, post_insts) = (g.blocks.len(), inst_total(&g));
+        assert!(
+            post_blocks <= orig_blocks,
+            "geom_{n} grew blocks: post={post_blocks} > orig={orig_blocks}"
+        );
+        assert!(
+            post_insts <= orig_insts,
+            "geom_{n} grew insts: post={post_insts} > orig={orig_insts}"
+        );
         let t_cg = Instant::now();
         let label = format!("geom_{n}");
         let arts = if n == 100 {
@@ -427,9 +436,10 @@ fn geometric_cfg_bounds_100_400() {
         };
         let cg_dur = t_cg.elapsed();
         for art in &arts {
+            let limit = 512 * n + 1024;
             assert!(
-                art.code().len() <= 512 * n + 1024,
-                "geom_{n} ({:?}) code={} exceeds linear bound",
+                art.code().len() <= limit,
+                "geom_{n} ({:?}) code={} exceeds linear bound {limit}",
                 art.arch(),
                 art.code().len()
             );
@@ -445,7 +455,7 @@ fn geometric_cfg_bounds_100_400() {
         );
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         for (a, b) in [(0i64, 10), (17, 5), (-3, -1)] {
-            assert_host_matches_oracle(&arts, &g, &[Val::I64(a), Val::I64(b)], &label);
+            assert_host_matches_oracle(&arts, &orig, &[Val::I64(a), Val::I64(b)], &label);
         }
     }
 }
