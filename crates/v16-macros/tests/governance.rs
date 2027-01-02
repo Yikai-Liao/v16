@@ -1324,21 +1324,6 @@ fn strip_c_comments(src: &str) -> String {
     out
 }
 
-fn walk_ext(dir: &Path, root: &Path, exts: &[&str], out: &mut Vec<(String, PathBuf)>) {
-    for p in sorted_dir(dir) {
-        if p.is_dir() {
-            walk_ext(&p, root, exts, out);
-        } else if p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| exts.contains(&e))
-        {
-            let rel = p.strip_prefix(root).expect("under root").to_string_lossy();
-            out.push((rel.replace('\\', "/"), p));
-        }
-    }
-}
-
 fn is_strict_cfg_test_attr(attr: &Attribute) -> bool {
     if !matches!(attr.style, AttrStyle::Outer) {
         return false;
@@ -1581,6 +1566,304 @@ fn check_rust_test_names(src: &str, rel: &str) -> Result<Vec<String>, String> {
     Ok(errors)
 }
 
+const CORE_MODULES: &[&str] = &[
+    "v16-codepool",
+    "v16-macros",
+    "v16-ir",
+    "v16-codegen",
+    "v16-py/rust",
+    "v16-py/c_island",
+];
+const ALL_MODULES: &[&str] = &[
+    "v16-codepool",
+    "v16-macros",
+    "v16-ir",
+    "v16-codegen",
+    "v16-py/rust",
+    "v16-py/c_island",
+    "stdlib_math",
+];
+const ALLOWED_C_ISLAND: &[&str] = &["v16_py_island.h", "py315.c"];
+// Strictly monotonic allowlist of existing py315.c helpers without direct `_Py`/`->` tokens
+// in their own body (hot-cache/trampoline wrappers + public-API helpers awaiting P1-C Rust migration).
+const GRANDFATHERED_PUBLIC_C_HELPERS: &[&str] = &[
+    "v16_classify_builtin",
+    "v16_collect_live_functions",
+    "v16_dict_key_ascii",
+    "v16_enter_fast",
+    "v16_fn_set_vectorcall",
+    "v16_fn_stock_vectorcall",
+    "v16_hot_bump",
+    "v16_hot_epoch",
+    "v16_hot_init",
+    "v16_register_watchers",
+    "v16_unbox_scalar",
+    "v16_watch_dict",
+];
+
+fn ratchet_top_value<'a>(tts: &'a [TokenTree], key: &str) -> Option<&'a TokenTree> {
+    let want = format!("\"{key}\"");
+    for w in tts.windows(3) {
+        if let [TokenTree::Literal(k), TokenTree::Punct(c), v] = w
+            && k.to_string() == want
+            && c.as_char() == ':'
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn parse_exact_usize(tt: &TokenTree, ctx: &str) -> Result<usize, String> {
+    match tt {
+        TokenTree::Literal(l) => {
+            let s = l.to_string();
+            if s.chars().all(|c| c.is_ascii_digit()) {
+                s.parse::<usize>()
+                    .map_err(|_| format!("anti-magic[ratchet-schema]: bad int {ctx}={s}"))
+            } else {
+                Err(format!("anti-magic[ratchet-schema]: non-integer {ctx}={s}"))
+            }
+        }
+        other @ (TokenTree::Group(_) | TokenTree::Ident(_) | TokenTree::Punct(_)) => Err(format!(
+            "anti-magic[ratchet-schema]: non-integer {ctx}={other}"
+        )),
+    }
+}
+
+fn ratchet_module_caps(json: &str) -> Result<(BTreeMap<String, usize>, usize, usize), String> {
+    use TokenTree as TT;
+    let ts: TokenStream = json
+        .parse()
+        .map_err(|e| format!("anti-magic[ratchet-schema]: lex failed: {e}"))?;
+    let Some(TT::Group(root)) = ts.into_iter().next() else {
+        return Err("anti-magic[ratchet-schema]: expected root JSON object".to_string());
+    };
+    let tts: Vec<TT> = root.stream().into_iter().collect();
+    match ratchet_top_value(&tts, "schema") {
+        Some(TT::Literal(v)) if v.to_string() == "\"v16.ratchet.v2\"" => {}
+        other => {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: expected schema=\"v16.ratchet.v2\", got {other:?}"
+            ));
+        }
+    }
+    let Some(TT::Group(mc_group)) = ratchet_top_value(&tts, "module_caps") else {
+        return Err("anti-magic[ratchet-schema]: missing module_caps object".to_string());
+    };
+    let mtts: Vec<TT> = mc_group.stream().into_iter().collect();
+    let mut caps: BTreeMap<String, usize> = BTreeMap::new();
+    let mut i = 0usize;
+    while i < mtts.len() {
+        let Some(TT::Literal(k)) = mtts.get(i) else {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: bad module_caps key {:?}",
+                mtts.get(i)
+            ));
+        };
+        let raw_k = k.to_string();
+        let Some(key) = raw_k.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: non-string module_caps key {raw_k}"
+            ));
+        };
+        if !matches!(mtts.get(i + 1), Some(TT::Punct(p)) if p.as_char() == ':') {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: missing ':' after module_caps.{key}"
+            ));
+        }
+        let val_tt = mtts
+            .get(i + 2)
+            .ok_or_else(|| format!("anti-magic[ratchet-schema]: missing value for {key}"))?;
+        let val = parse_exact_usize(val_tt, &format!("module_caps.{key}"))?;
+        if caps.insert(key.to_string(), val).is_some() {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: duplicate module_caps.{key}"
+            ));
+        }
+        i += 3;
+        if let Some(TT::Punct(p)) = mtts.get(i)
+            && p.as_char() == ','
+        {
+            i += 1;
+        }
+    }
+    let expected: BTreeSet<String> = ALL_MODULES.iter().map(|s| (*s).to_string()).collect();
+    let got: BTreeSet<String> = caps.keys().cloned().collect();
+    if got != expected {
+        return Err(format!(
+            "anti-magic[ratchet-schema]: module_caps keys mismatch: got={got:?} expected={expected:?}"
+        ));
+    }
+    let core_cap: usize = CORE_MODULES.iter().map(|m| caps[*m]).sum();
+    let std_cap = caps["stdlib_math"];
+    if let Some(mc) = ratchet_top_value(&tts, "max_core_sloc") {
+        let got_core = parse_exact_usize(mc, "max_core_sloc")?;
+        if got_core != core_cap {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: max_core_sloc {got_core} != sum(CORE) {core_cap}"
+            ));
+        }
+    }
+    if let Some(ms) = ratchet_top_value(&tts, "max_stdlib_sloc") {
+        let got_std = parse_exact_usize(ms, "max_stdlib_sloc")?;
+        if got_std != std_cap {
+            return Err(format!(
+                "anti-magic[ratchet-schema]: max_stdlib_sloc {got_std} != stdlib_math {std_cap}"
+            ));
+        }
+    }
+    Ok((caps, core_cap, std_cap))
+}
+
+fn audit_header_no_fn_bodies(rel: &str, clean: &str, errors: &mut Vec<String>) {
+    let (mut cur, mut depth) = (String::new(), 0usize);
+    for line in clean.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        for ch in line.chars().chain(['\n']) {
+            match ch {
+                '{' if depth == 0 => {
+                    let d = cur.trim();
+                    if !(d.starts_with("extern") && d.contains('"')) && d.contains('(') {
+                        errors.push(format!(
+                            "c-island[header-body]: {rel}: function body forbidden in header"
+                        ));
+                    }
+                    depth = 1;
+                    cur.clear();
+                }
+                '{' => depth += 1,
+                '}' if depth > 0 => depth -= 1,
+                '}' => cur.clear(),
+                ';' if depth == 0 => cur.clear(),
+                _ if depth == 0 => cur.push(ch),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn audit_public_c_helpers(rel: &str, clean: &str, errors: &mut Vec<String>) {
+    let internal_markers = [
+        "_Py",
+        "->ob_",
+        "->ma_",
+        "->co_",
+        "->func_",
+        "->vectorcall",
+        "->eval_breaker",
+        "->instr_ptr",
+        "->interp",
+        "->m_ml",
+        "DK_",
+        "PY_GIL_DISABLED",
+    ];
+    let bytes = clean.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut stmt_start = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                if depth == 0 {
+                    let header = clean[stmt_start..i].trim();
+                    let body_start = i + 1;
+                    let mut j = body_start;
+                    let mut bd = 1usize;
+                    while j < bytes.len() && bd > 0 {
+                        if bytes[j] == b'{' {
+                            bd += 1;
+                        } else if bytes[j] == b'}' {
+                            bd -= 1;
+                        }
+                        j += 1;
+                    }
+                    if let Some((before, _)) = header.split_once('(') {
+                        let name = before
+                            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .rfind(|w| !w.is_empty())
+                            .unwrap_or("");
+                        if name.starts_with("v16_") && !header.trim_start().starts_with("typedef") {
+                            let body = &clean[body_start..j.saturating_sub(1)];
+                            let uses_internal = internal_markers.iter().any(|m| body.contains(m));
+                            if !uses_internal && !GRANDFATHERED_PUBLIC_C_HELPERS.contains(&name) {
+                                errors.push(format!(
+                                    "c-island[public-api-in-c]: {rel}: `{name}` uses only public API; implement in Rust via pyo3-ffi"
+                                ));
+                            }
+                        }
+                    }
+                    i = j;
+                    stmt_start = i;
+                    continue;
+                }
+                depth += 1;
+            }
+            b'}' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => stmt_start = i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn audit_c_island_dir(dir: &Path, root: &Path) -> (Vec<String>, usize) {
+    let mut errors = Vec::new();
+    let mut sloc = 0usize;
+    let Ok(rd) = fs::read_dir(dir) else {
+        errors.push(format!(
+            "c-island[whitelist]: cannot read {}",
+            dir.display()
+        ));
+        return (errors, 0);
+    };
+    let mut seen = BTreeSet::new();
+    let mut paths = Vec::new();
+    for entry in rd {
+        let entry = entry.expect("c_island dir entry");
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let ft = fs::symlink_metadata(&path)
+            .expect("c_island metadata")
+            .file_type();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if ft.is_symlink() || !ft.is_file() {
+            errors.push(format!(
+                "c-island[whitelist]: {rel}: symlinks and subdirectories forbidden"
+            ));
+            continue;
+        }
+        if !ALLOWED_C_ISLAND.contains(&name) {
+            errors.push(format!(
+                "c-island[whitelist]: {rel}: unexpected file (allowed: {ALLOWED_C_ISLAND:?})"
+            ));
+            continue;
+        }
+        seen.insert(name.to_string());
+        paths.push((name.to_string(), rel, path));
+    }
+    paths.sort();
+    for req in ALLOWED_C_ISLAND {
+        if !seen.contains(*req) {
+            errors.push(format!("c-island[whitelist]: missing required file {req}"));
+        }
+    }
+    for (name, rel, path) in paths {
+        let src = fs::read_to_string(path).expect("read c_island file");
+        let clean = strip_c_comments(&src);
+        sloc += clean.lines().filter(|ln| !ln.trim().is_empty()).count();
+        if name == "v16_py_island.h" {
+            audit_header_no_fn_bodies(&rel, &clean, &mut errors);
+        } else {
+            audit_public_c_helpers(&rel, &clean, &mut errors);
+        }
+    }
+    (errors, sloc)
+}
+
 #[test]
 fn workspace_sloc_and_rust_test_names() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1588,14 +1871,22 @@ fn workspace_sloc_and_rust_test_names() {
         .nth(2)
         .expect("repo root");
     let ratchet = fs::read_to_string(root.join("bench/ratchet.json")).expect("read ratchet.json");
-    let max_core = ratchet_u64(&ratchet, "max_core_sloc");
-    let max_stdlib = ratchet_u64(&ratchet, "max_stdlib_sloc");
+    let mut errors = Vec::new();
+    let (caps, max_core, max_stdlib) = match ratchet_module_caps(&ratchet) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            panic!("{e}");
+        }
+    };
+    let mut mod_sloc: BTreeMap<String, usize> = ALL_MODULES
+        .iter()
+        .map(|m| ((*m).to_string(), 0usize))
+        .collect();
     let mut core_sloc = 0usize;
     let mut stdlib_sloc = 0usize;
     let mut excl_core = 0usize;
     let mut excl_stdlib = 0usize;
     let mut crate_excl: BTreeMap<String, usize> = BTreeMap::new();
-    let mut errors = Vec::new();
 
     for cdir in sorted_dir(&root.join("crates")) {
         if !cdir.is_dir() {
@@ -1606,6 +1897,11 @@ fn workspace_sloc_and_rust_test_names() {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
+        let rust_mod_key = if cname == "v16-py" {
+            "v16-py/rust".to_string()
+        } else {
+            cname.clone()
+        };
         let mut src_rs = Vec::new();
         walk_rs(&cdir.join("src"), root, &mut src_rs);
         for (rel, path) in src_rs {
@@ -1615,23 +1911,32 @@ fn workspace_sloc_and_rust_test_names() {
                     if is_stdlib_rs(&rel) {
                         stdlib_sloc += prod;
                         excl_stdlib += excl;
+                        *mod_sloc.entry("stdlib_math".to_string()).or_insert(0) += prod;
                     } else {
                         core_sloc += prod;
                         excl_core += excl;
                         *crate_excl.entry(cname.clone()).or_insert(0) += excl;
+                        if mod_sloc.contains_key(&rust_mod_key) {
+                            *mod_sloc.entry(rust_mod_key.clone()).or_insert(0) += prod;
+                        } else {
+                            errors.push(format!(
+                                "anti-magic[module-cap]: unmapped crate {cname} ({rel})"
+                            ));
+                        }
                     }
                 }
                 Err(e) => errors.push(e),
             }
         }
-        let mut c_files = Vec::new();
-        walk_ext(&cdir.join("c_island"), root, &["c", "h"], &mut c_files);
-        for (_rel, path) in c_files {
-            let src = fs::read_to_string(path).expect("read c/h");
-            core_sloc += strip_c_comments(&src)
-                .lines()
-                .filter(|ln| !ln.trim().is_empty())
-                .count();
+        if cname == "v16-py" {
+            let (c_errs, c_sloc) = audit_c_island_dir(&cdir.join("c_island"), root);
+            errors.extend(c_errs);
+            core_sloc += c_sloc;
+            *mod_sloc.entry("v16-py/c_island".to_string()).or_insert(0) += c_sloc;
+        } else if cdir.join("c_island").exists() {
+            errors.push(format!(
+                "c-island[whitelist]: unexpected c_island/ under {cname}"
+            ));
         }
         let mut all_rs = Vec::new();
         walk_rs(&cdir, root, &mut all_rs);
@@ -1643,14 +1948,23 @@ fn workspace_sloc_and_rust_test_names() {
             }
         }
     }
+    for m in ALL_MODULES {
+        let used = mod_sloc[*m];
+        let cap = caps[*m];
+        if used > cap {
+            errors.push(format!(
+                "anti-magic[module-sloc]: {m} {used} > module_caps[{m}] {cap}"
+            ));
+        }
+    }
     if core_sloc > max_core {
         errors.push(format!(
-            "anti-magic[core-sloc]: {core_sloc} > max_core_sloc {max_core}"
+            "anti-magic[core-sloc]: {core_sloc} > derived core cap {max_core}"
         ));
     }
     if stdlib_sloc > max_stdlib {
         errors.push(format!(
-            "anti-magic[stdlib-sloc]: {stdlib_sloc} > max_stdlib_sloc {max_stdlib}"
+            "anti-magic[stdlib-sloc]: {stdlib_sloc} > stdlib_math cap {max_stdlib}"
         ));
     }
     let excl_by_crate = crate_excl
@@ -1658,21 +1972,89 @@ fn workspace_sloc_and_rust_test_names() {
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join(",");
+    let mods_summary = ALL_MODULES
+        .iter()
+        .map(|m| format!("{m}={}/{}", mod_sloc[*m], caps[*m]))
+        .collect::<Vec<_>>()
+        .join(",");
     // Emit authoritative measurement before asserting policy verdicts so `--sloc` keeps exact
-    // production counts even when over `max_core_sloc` / `max_stdlib_sloc`, while skipping
-    // partial totals if any source file failed to parse.
+    // production counts even when over a module cap, while skipping partial totals on parse errors.
     if !errors
         .iter()
         .any(|e| e.starts_with("anti-magic[sloc-parse]"))
     {
         eprintln!(
-            "governance_sloc: core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} cfg_test_ex={excl_core} core / {excl_stdlib} stdlib crates_excl={excl_by_crate}"
+            "governance_sloc: core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} cfg_test_ex={excl_core} core / {excl_stdlib} stdlib crates_excl={excl_by_crate} mods={mods_summary}"
         );
     }
     assert!(
         errors.is_empty(),
-        "syn governance violations (core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} excl={excl_core}/{excl_stdlib}):\n{}",
+        "syn governance violations (core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} excl={excl_core}/{excl_stdlib} mods={mods_summary}):\n{}",
         errors.join("\n")
+    );
+}
+
+#[test]
+fn ratchet_v2_and_c_island_rules() {
+    let ok_json = r#"{
+        "schema": "v16.ratchet.v2",
+        "module_caps": {
+            "v16-codepool": 100, "v16-macros": 50, "v16-ir": 200,
+            "v16-codegen": 300, "v16-py/rust": 400, "v16-py/c_island": 50,
+            "stdlib_math": 75
+        },
+        "max_core_sloc": 1100,
+        "max_stdlib_sloc": 75
+    }"#;
+    let (_, core_cap, std_cap) = ratchet_module_caps(ok_json).expect("valid v2 ratchet");
+    assert_eq!((core_cap, std_cap), (1100, 75));
+    for (name, bad) in [
+        ("v1", ok_json.replace("v16.ratchet.v2", "v16.ratchet.v1")),
+        ("core_mismatch", ok_json.replace("1100", "1101")),
+        (
+            "std_mismatch",
+            ok_json.replace("\"max_stdlib_sloc\": 75", "\"max_stdlib_sloc\": 76"),
+        ),
+        ("missing_mod", ok_json.replace("\"v16-macros\": 50,", "")),
+        (
+            "extra_mod",
+            ok_json.replace("\"stdlib_math\": 75", "\"stdlib_math\": 75, \"extra\": 1"),
+        ),
+        ("neg_cap", ok_json.replace("50,", "-1,")),
+    ] {
+        assert!(
+            ratchet_module_caps(&bad).is_err(),
+            "accepted bad ratchet [{name}]"
+        );
+    }
+    let mut hdr_errs = Vec::new();
+    audit_header_no_fn_bodies(
+        "v16_py_island.h",
+        "int v16_ok(int x);\nstruct S { int a; };\n",
+        &mut hdr_errs,
+    );
+    assert!(hdr_errs.is_empty(), "unexpected hdr errors: {hdr_errs:?}");
+    audit_header_no_fn_bodies(
+        "v16_py_island.h",
+        "static inline int v16_bad(void) { return 0; }\n",
+        &mut hdr_errs,
+    );
+    assert_eq!(
+        hdr_errs.len(),
+        1,
+        "expected header-body error: {hdr_errs:?}"
+    );
+    let mut pub_errs = Vec::new();
+    audit_public_c_helpers(
+        "py315.c",
+        "int v16_watch_dict(int id, void *d) { return PyDict_Watch(id, d); }\n\
+         int v16_has_int(void *x) { return _PyLong_Sign(x); }\n\
+         int v16_pure_new(void *x) { return PyList_Size(x); }\n",
+        &mut pub_errs,
+    );
+    assert!(
+        pub_errs.len() == 1 && pub_errs[0].contains("v16_pure_new"),
+        "unexpected public-api-in-c errors: {pub_errs:?}"
     );
 }
 

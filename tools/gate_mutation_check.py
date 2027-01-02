@@ -42,9 +42,22 @@ exclude = []
 stdlib = ["crates/*/src/stdlib/**/*.rs", "crates/*/src/stdlib_*.rs"]
 """
 
+CLEAN_MODULE_CAPS = {
+    "v16-codepool": 100,
+    "v16-macros": 50,
+    "v16-ir": 200,
+    "v16-codegen": 200,
+    "v16-py/rust": 350,
+    "v16-py/c_island": 100,
+    "stdlib_math": 500,
+}
+
 CLEAN_RATCHET = {
+    "schema": "v16.ratchet.v2",
     "max_unsafe_codepool": 10,
     "max_unsafe_py": 20,
+    "module_caps": CLEAN_MODULE_CAPS,
+    "sloc_council": None,
     "max_core_sloc": 1000,
     "max_stdlib_sloc": 500,
     "max_bare_assert_false_compiled": 5,
@@ -639,13 +652,23 @@ def _check_static_mutations(tmp: Path) -> int:
         ),
         (
             "stdlib-sloc-exceeds-cap",
-            "anti-magic[stdlib-sloc]",
+            "anti-magic[module-sloc]",
             {"crates/v16-ir/src/stdlib_math.rs": "// SPDX-License-Identifier: MIT\n" + "pub const X: u32 = 1;\n" * 510},
         ),
         (
             "core-sloc-float-cap",
-            "anti-magic[core-sloc]",
+            "[ratchet]",
             {"bench/ratchet.json": json.dumps(dict(CLEAN_RATCHET, max_core_sloc=1000.5), indent=2) + "\n"},
+        ),
+        (
+            "c-island-extra-file",
+            "c-island[whitelist]",
+            {"crates/v16-py/c_island/v16_py_island.h": "int v16_x(void);\n", "crates/v16-py/c_island/py315.c": "int v16_x(void) { return 0; }\n", "crates/v16-py/c_island/buf_runtime.c": "int bad(void) { return 0; }\n"},
+        ),
+        (
+            "c-island-header-body",
+            "c-island[header-body]",
+            {"crates/v16-py/c_island/v16_py_island.h": "static inline int v16_x(void) { return 0; }\n", "crates/v16-py/c_island/py315.c": "int v16_y(void) { return 0; }\n"},
         ),
     ]
     for name, expected, overrides in static_cases:
@@ -704,6 +727,7 @@ def _check_diff_mutations(tmp: Path) -> int:
     )
     # Positive: valid monotonic shrink-only bench/ratchet.json update passes with ZERO label
     tighter_ratchet = json.loads(json.dumps(CLEAN_RATCHET))
+    tighter_ratchet["module_caps"]["v16-ir"] = 150
     tighter_ratchet["max_core_sloc"] = 950
     tighter_ratchet["overall"]["min_geomean_speedup"] = 1.30
     run_branch(
@@ -2001,7 +2025,7 @@ def _check_sloc_council_diagnostics() -> int:
 
 
 def _check_sloc_council(tmp: Path) -> int:
-    from governance_probe import check_adapters
+    from governance_probe import OUTCOME_LABEL, _run_workflow, check_adapters
 
     repo = tmp / "sloc_council"
     _init_git_repo(repo)
@@ -2010,43 +2034,82 @@ def _check_sloc_council(tmp: Path) -> int:
     _git(repo, "commit", "-qam", "test: install real BASE guard")
     base = _git(repo, "rev-parse", "HEAD")
 
-    def council(
-        ceiling: str = "max_core_sloc",
-        old: int = 1000,
-        new: int = 1050,
+    def grant(
+        changes: dict[str, dict[str, object]] | None = None,
         **overrides: object,
     ) -> dict[str, object]:
         rec: dict[str, object] = {
-            "ceiling": ceiling,
-            "from": old,
-            "to": new,
+            "stage": 1,
+            "consumer_pr": 42,
+            "base_sha": base[:12],
+            "changes": changes if changes is not None else {"v16-py/rust": {"from": 350, "to": 450}},
+            "buy_before_build_check": "checked pyo3-ffi 0.30.1, stria, and smallvec",
+            "expected_outcomes": [
+                {"metric": "tier2_geomean", "target": ">=1.20x", "witness": "honest_leaderboard"}
+            ],
             "verdict": "approved",
             "rationale": "Measured post-simplification protocol closure cost",
-            "evidence": ["paired bench +1.18x", "retired legacy path -90 SLOC"],
+            "evidence": ["paired bench +1.22x", "retired legacy path -90 SLOC"],
             "reviewers": [
-                {"family": "openai", "model": "gpt-6.3-astra", "verdict": "approved"},
-                {"family": "anthropic", "id": "claude-opus-4", "verdict": "approved"},
+                {"family": "openai", "model": "gpt-6.3-astra", "verdict": "approved", "head_sha": base[:12]},
+                {"family": "anthropic", "id": "claude-opus-4", "verdict": "approved", "receipt": "r-2"},
             ],
         }
         rec.update(overrides)
         return rec
 
-    def ratchet(extra: dict[str, object]) -> dict[str, str]:
-        return {"bench/ratchet.json": json.dumps(dict(CLEAN_RATCHET, **extra), indent=2) + "\n"}
+    def ratchet(extra: dict[str, object], caps_delta: dict[str, int] | None = None) -> dict[str, str]:
+        doc = json.loads(json.dumps(CLEAN_RATCHET))
+        if caps_delta:
+            doc["module_caps"].update(caps_delta)
+            doc["max_core_sloc"] = sum(doc["module_caps"][m] for m in ("v16-codepool", "v16-macros", "v16-ir", "v16-codegen", "v16-py/rust", "v16-py/c_island"))
+            doc["max_stdlib_sloc"] = doc["module_caps"]["stdlib_math"]
+        doc.update(extra)
+        return {"bench/ratchet.json": json.dumps(doc, indent=2) + "\n"}
 
-    valid_core = ratchet({"max_core_sloc": 1050, "sloc_council": council()})
+    valid_grant = ratchet({"sloc_council": grant()})
     cases = [
-        ("sloc-council-unapproved-rejected", valid_core, "unapproved", "[ratchet]"),
-        ("sloc-council-valid-approved-ok", valid_core, "approved", None),
+        ("sloc-council-unapproved-rejected", valid_grant, "unapproved", "[ratchet]"),
+        ("sloc-council-valid-approved-ok", valid_grant, "approved", None),
         (
-            "sloc-council-stdlib-approved-ok",
-            ratchet({"max_stdlib_sloc": 550, "sloc_council": council("max_stdlib_sloc", 500, 550)}),
+            "sloc-council-stage1-raises-cap-rejected",
+            ratchet({"sloc_council": grant()}, caps_delta={"v16-py/rust": 450}),
             "approved",
-            None,
+            "[ratchet]",
         ),
         (
-            "sloc-council-wrong-ceiling-rejected",
-            ratchet({"max_stdlib_sloc": 550, "sloc_council": council("max_core_sloc", 500, 550)}),
+            "sloc-council-direct-mod-raise-rejected",
+            ratchet({}, caps_delta={"v16-ir": 250}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-mirror-mismatch-rejected",
+            ratchet({"max_core_sloc": 1001}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-missing-consumer-pr-rejected",
+            ratchet({"sloc_council": grant(consumer_pr=0)}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-missing-bbb-rejected",
+            ratchet({"sloc_council": grant(buy_before_build_check="")}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-missing-outcomes-rejected",
+            ratchet({"sloc_council": grant(expected_outcomes=[])}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-bad-base-sha-rejected",
+            ratchet({"sloc_council": grant(base_sha="NOTHEX")}),
             "approved",
             "[ratchet]",
         ),
@@ -2054,11 +2117,10 @@ def _check_sloc_council(tmp: Path) -> int:
             "sloc-council-single-family-rejected",
             ratchet(
                 {
-                    "max_core_sloc": 1050,
-                    "sloc_council": council(
+                    "sloc_council": grant(
                         reviewers=[
-                            {"family": "OpenAI", "model": "m1", "verdict": "approved"},
-                            {"family": " openai ", "model": "m2", "verdict": "approved"},
+                            {"family": "OpenAI", "model": "m1", "verdict": "approved", "receipt": "r1"},
+                            {"family": " openai ", "model": "m2", "verdict": "approved", "receipt": "r2"},
                         ]
                     ),
                 }
@@ -2070,12 +2132,11 @@ def _check_sloc_council(tmp: Path) -> int:
             "sloc-council-dissent-rejected",
             ratchet(
                 {
-                    "max_core_sloc": 1050,
-                    "sloc_council": council(
+                    "sloc_council": grant(
                         reviewers=[
-                            {"family": "openai", "model": "m1", "verdict": "approved"},
-                            {"family": "google", "model": "m2", "verdict": "approved"},
-                            {"family": "anthropic", "model": "m3", "verdict": "changes_requested"},
+                            {"family": "openai", "model": "m1", "verdict": "approved", "receipt": "r1"},
+                            {"family": "google", "model": "m2", "verdict": "approved", "receipt": "r2"},
+                            {"family": "anthropic", "model": "m3", "verdict": "changes_requested", "receipt": "r3"},
                         ]
                     ),
                 }
@@ -2087,12 +2148,11 @@ def _check_sloc_council(tmp: Path) -> int:
             "sloc-council-missing-verdict-rejected",
             ratchet(
                 {
-                    "max_core_sloc": 1050,
-                    "sloc_council": council(
+                    "sloc_council": grant(
                         reviewers=[
-                            {"family": "openai", "model": "m1", "verdict": "approved"},
-                            {"family": "google", "model": "m2", "verdict": "approved"},
-                            {"family": "anthropic", "model": "m3"},
+                            {"family": "openai", "model": "m1", "verdict": "approved", "receipt": "r1"},
+                            {"family": "google", "model": "m2", "verdict": "approved", "receipt": "r2"},
+                            {"family": "anthropic", "model": "m3", "receipt": "r3"},
                         ]
                     ),
                 }
@@ -2104,12 +2164,11 @@ def _check_sloc_council(tmp: Path) -> int:
             "sloc-council-three-approved-ok",
             ratchet(
                 {
-                    "max_core_sloc": 1050,
-                    "sloc_council": council(
+                    "sloc_council": grant(
                         reviewers=[
-                            {"family": "openai", "model": "m1", "verdict": "approved"},
-                            {"family": "google", "model": "m2", "verdict": "approved"},
-                            {"family": "anthropic", "model": "m3", "verdict": "approved"},
+                            {"family": "openai", "model": "m1", "verdict": "approved", "receipt": "r1"},
+                            {"family": "google", "model": "m2", "verdict": "approved", "receipt": "r2"},
+                            {"family": "anthropic", "model": "m3", "verdict": "approved", "receipt": "r3"},
                         ]
                     ),
                 }
@@ -2119,86 +2178,85 @@ def _check_sloc_council(tmp: Path) -> int:
         ),
         (
             "sloc-council-mixed-cargo-cfg-rejected",
-            valid_core | {".cargo/config.toml": "[build]\njobs = 2\n"},
+            valid_grant | {".cargo/config.toml": "[build]\njobs = 2\n"},
             "approved",
             "[ratchet]",
         ),
         (
             "sloc-council-mixed-bench-rejected",
-            valid_core | {"bench/extra.py": "# bench\n"},
+            valid_grant | {"bench/extra.py": "# bench\n"},
             "approved",
             "[ratchet]",
         ),
         (
             "sloc-council-missing-evidence-rejected",
-            ratchet({"max_core_sloc": 1050, "sloc_council": council(evidence=[])}),
-            "approved",
-            "[ratchet]",
-        ),
-        (
-            "sloc-council-missing-ceiling-rejected",
-            ratchet(
-                {
-                    "max_core_sloc": 1050,
-                    "sloc_council": {k: v for k, v in council().items() if k != "ceiling"},
-                }
-            ),
+            ratchet({"sloc_council": grant(evidence=[])}),
             "approved",
             "[ratchet]",
         ),
         (
             "sloc-council-stale-from-rejected",
-            ratchet({"max_core_sloc": 1050, "sloc_council": council(old=950, new=1050)}),
-            "approved",
-            "[ratchet]",
-        ),
-        (
-            "sloc-council-stale-to-rejected",
-            ratchet({"max_core_sloc": 1050, "sloc_council": council(old=1000, new=1025)}),
+            ratchet({"sloc_council": grant(changes={"v16-py/rust": {"from": 300, "to": 450}})}),
             "approved",
             "[ratchet]",
         ),
         (
             "sloc-council-bool-bounds-rejected",
-            ratchet({"max_core_sloc": 1050, "sloc_council": council(old=True, new=1050)}),
+            ratchet({"sloc_council": grant(changes={"v16-py/rust": {"from": True, "to": 450}})}),
             "approved",
             "[ratchet]",
         ),
         (
-            "sloc-council-float-from-rejected",
-            ratchet({"max_core_sloc": 1050, "sloc_council": council(old=1000.0, new=1050)}),
-            "approved",
-            "[ratchet]",
-        ),
-        (
-            "sloc-council-float-to-rejected",
-            ratchet({"max_core_sloc": 1050, "sloc_council": council(old=1000, new=1050.0)}),
+            "sloc-council-float-bounds-rejected",
+            ratchet({"sloc_council": grant(changes={"v16-py/rust": {"from": 350.0, "to": 450}})}),
             "approved",
             "[ratchet]",
         ),
         (
             "sloc-council-mixed-engine-rejected",
-            valid_core | {"crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\npub fn x() {}\n"},
+            valid_grant | {"crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\npub fn x() {}\n"},
             "approved",
             "[ratchet]",
         ),
         (
             "sloc-council-unsafe-still-rejected",
-            ratchet({"max_core_sloc": 1050, "max_unsafe_py": 21, "sloc_council": council()}),
-            "approved",
-            "[ratchet]",
-        ),
-        (
-            "sloc-council-unsafe-ceiling-rejected",
-            ratchet({"max_unsafe_py": 21, "sloc_council": council("max_unsafe_py", 20, 21)}),
+            ratchet({"max_unsafe_py": 21, "sloc_council": grant()}),
             "approved",
             "[ratchet]",
         ),
         (
             "sloc-council-lower-no-record-ok",
-            ratchet({"max_core_sloc": 950}),
+            ratchet({}, caps_delta={"v16-ir": 150}),
             "approved",
             None,
+        ),
+        (
+            "c-island-extra-c-diff-rejected",
+            {
+                "crates/v16-py/c_island/v16_py_island.h": "int v16_x(void);\n",
+                "crates/v16-py/c_island/py315.c": "int v16_x(void) { return 0; }\n",
+                "crates/v16-py/c_island/buf_runtime.c": "int bad(void) { return 0; }\n",
+            },
+            "approved",
+            "c-island[whitelist]",
+        ),
+        (
+            "c-island-header-body-diff-rejected",
+            {
+                "crates/v16-py/c_island/v16_py_island.h": "static inline int v16_x(void) { return 0; }\n",
+                "crates/v16-py/c_island/py315.c": "int v16_y(void) { return 0; }\n",
+            },
+            "approved",
+            "c-island[header-body]",
+        ),
+        (
+            "c-island-over-cap-diff-rejected",
+            {
+                "crates/v16-py/c_island/v16_py_island.h": "int v16_x(void);\n",
+                "crates/v16-py/c_island/py315.c": "".join(f"int f{i}(void) {{ return {i}; }}\n" for i in range(105)),
+            },
+            "approved",
+            "[ratchet]",
         ),
     ]
     passed = 0
@@ -2221,6 +2279,116 @@ def _check_sloc_council(tmp: Path) -> int:
                 require_workflow_help=(name == "sloc-council-unapproved-rejected"),
             )
         print(f"PASS [{name}] -> {veto or 'allowed'}")
+        passed += 1
+
+    # Symlink inside c_island/ must be rejected directly from git tree mode 120000.
+    _git(repo, "checkout", "-q", "-B", "c-island-symlink-rejected", base)
+    sym_dir = repo / "crates/v16-py/c_island"
+    sym_dir.mkdir(parents=True, exist_ok=True)
+    (sym_dir / "v16_py_island.h").write_text("int v16_x(void);\n", encoding="utf-8")
+    (sym_dir / "py315.c").symlink_to("../src/lib.rs")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: c-island symlink")
+    sym_head = _git(repo, "rev-parse", "HEAD")
+    rc, rep = _run_guard_diff(repo, base, sym_head, approval="approved")
+    if rc == 0 or not any("symlinks forbidden" in str(x) for x in rep.get("violations", [])):
+        raise AssertionError(f"MISS [c-island-symlink-rejected]: rc={rc} rep={rep}")
+    print("PASS [c-island-symlink-rejected] -> c-island[whitelist]")
+    passed += 1
+
+    # Stage-2 consumer PR enforcement + Settlement slack burning on a Grant-seeded base.
+    _git(repo, "checkout", "-q", "-B", "grant-base", base)
+    _write_tree(repo, valid_grant)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: seed active Stage-1 Grant")
+    grant_base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-B", "consumer-head", grant_base)
+    _write_tree(repo, {"crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\npub fn c() -> u32 { 1 }\n"})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: consumer PR diff")
+    consumer_head = _git(repo, "rev-parse", "HEAD")
+    sloc_over_file = tmp / "sloc_over.json"
+    sloc_over_file.write_text(json.dumps({"v16-py/rust": 410}), encoding="utf-8")
+    sloc_cap_file = tmp / "sloc_cap.json"
+    sloc_cap_file.write_text(json.dumps({"v16-py/rust": 460}), encoding="utf-8")
+    sloc_unauth_file = tmp / "sloc_unauth.json"
+    sloc_unauth_file.write_text(json.dumps({"v16-ir": 210}), encoding="utf-8")
+    sloc_ok_file = tmp / "sloc_ok.json"
+    sloc_ok_file.write_text(json.dumps({"v16-py/rust": 340}), encoding="utf-8")
+
+    def run_s2(pr_n: int, outcome: str, sloc_p: Path) -> tuple[int, dict]:
+        proc = subprocess.run(
+            [
+                sys.executable, str(GUARD_SCRIPT), "--git-dir", str(repo), "--check-diff",
+                "--base", grant_base, "--head", consumer_head,
+                "--pr-number", str(pr_n), "--council-outcome", outcome,
+                "--head-sloc-json", str(sloc_p), "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        return proc.returncode, json.loads(proc.stdout)
+
+    for s2_name, pr_n, outcome, sloc_p, want_tag in (
+        ("stage2-missing-outcome-label", 42, "unapproved", sloc_over_file, "[sloc-grant]"),
+        ("stage2-wrong-pr-rejected", 99, "approved", sloc_over_file, "[sloc-grant]"),
+        ("stage2-over-grant-to-rejected", 42, "approved", sloc_cap_file, "[sloc-grant]"),
+        ("stage2-unauth-module-rejected", 42, "approved", sloc_unauth_file, "[sloc-grant]"),
+        ("stage2-valid-approved-ok", 42, "approved", sloc_over_file, None),
+        ("stage2-under-perm-no-label-ok", 99, "unapproved", sloc_ok_file, None),
+    ):
+        rc, rep = run_s2(pr_n, outcome, sloc_p)
+        if want_tag is None:
+            if rc != 0 or not rep.get("ok"):
+                raise AssertionError(f"FALSE POSITIVE [{s2_name}]: rc={rc} rep={rep}")
+        elif rc == 0 or not any(want_tag in str(x) for x in rep.get("violations", [])):
+            raise AssertionError(f"MISS [{s2_name}]: want={want_tag} rc={rc} rep={rep}")
+        print(f"PASS [{s2_name}] -> {want_tag or 'allowed'}")
+        passed += 1
+
+    # Verify synchronize revokes council-outcome-audited in real bench-governance-guard.yml.
+    _git(repo, "update-ref", "refs/pull/1/head", consumer_head)
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        rc, out = _run_workflow(
+            repo, grant_base, consumer_head, Path(scratch),
+            action="synchronize", label="", live=False,
+            live_labels_list=[OUTCOME_LABEL],
+        )
+    if rc != 0:
+        raise AssertionError(f"synchronize with {OUTCOME_LABEL} failed unexpectedly: {rc} {out}")
+    print("PASS [stage2-synchronize-revokes-outcome-label] -> revoked")
+    passed += 1
+
+    # Settlement tests (Grant -> null, burning unused slack).
+    def settle_doc(cap_val: int, actual_val: int, **st_over: object) -> dict[str, str]:
+        st: dict[str, object] = {
+            "consumer_pr": 42,
+            "merged_sha": consumer_head[:12],
+            "actual_sloc": {"v16-py/rust": actual_val},
+            "outcome_receipts": [{"metric": "tier2_geomean", "actual": "1.24x", "evidence": "ci-report"}],
+        }
+        st.update(st_over)
+        return ratchet({"sloc_council": None, "settlement": st}, caps_delta={"v16-py/rust": cap_val})
+
+    for st_name, edits, approval, want_tag in (
+        ("settlement-burns-slack-ok", settle_doc(410, 410), "approved", None),
+        ("settlement-keeps-slack-rejected", settle_doc(450, 410), "approved", "[ratchet]"),
+        ("settlement-below-from-keeps-from-ok", settle_doc(350, 340), "approved", None),
+        ("settlement-wrong-pr-rejected", settle_doc(410, 410, consumer_pr=7), "approved", "[ratchet]"),
+        ("settlement-missing-receipt-rejected", settle_doc(410, 410, outcome_receipts=[]), "approved", "[ratchet]"),
+        ("settlement-unapproved-rejected", settle_doc(410, 410), "unapproved", "[ratchet]"),
+    ):
+        _git(repo, "checkout", "-q", "-B", st_name, grant_base)
+        _write_tree(repo, edits)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", f"test: {st_name}")
+        st_head = _git(repo, "rev-parse", "HEAD")
+        rc, rep = _run_guard_diff(repo, grant_base, st_head, approval=approval)
+        if want_tag is None:
+            if rc != 0 or not rep.get("ok"):
+                raise AssertionError(f"FALSE POSITIVE [{st_name}]: rc={rc} rep={rep}")
+        elif rc == 0 or not any(want_tag in str(x) for x in rep.get("violations", [])):
+            raise AssertionError(f"MISS [{st_name}]: want={want_tag} rc={rc} rep={rep}")
+        print(f"PASS [{st_name}] -> {want_tag or 'allowed'}")
         passed += 1
     return passed
 
@@ -2350,6 +2518,11 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
         if f"{ir_want} code" not in line:
             raise AssertionError(f"text row drifted [{prefix}]: got {line!r}, want {ir_want} code")
     # Adding 1 Rust prod line plus 4 C lines containing comment markers in literals increases counts by +1 and +4.
+    ratchet_p = copy_root / "bench/ratchet.json"
+    rj_plus = json.loads(ratchet_p.read_text(encoding="utf-8"))
+    rj_plus["module_caps"]["v16-py/c_island"] += 4
+    rj_plus["max_core_sloc"] += 4
+    ratchet_p.write_text(json.dumps(rj_plus, indent=2) + "\n", encoding="utf-8")
     rep_p = copy_root / "crates/v16-ir/src/rep.rs"
     rep_p.write_text(rep_p.read_text(encoding="utf-8") + "\npub const SLOC_PROBE: u32 = 1;\n", encoding="utf-8")
     c_p = copy_root / "crates/v16-py/c_island/py315.c"
@@ -2366,10 +2539,10 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
     ):
         if got != exp:
             raise AssertionError(f"sloc +1/+4c prod line drift [{name}]: got {got}, expected {exp}")
-    # Over-ceiling workspace still reports exact authoritative production and exclusion counts.
-    ratchet_p = copy_root / "bench/ratchet.json"
+    # Over-ceiling workspace (restoring c_island cap to +0) still reports exact production and exclusion counts.
     rj = json.loads(ratchet_p.read_text(encoding="utf-8"))
-    rj["max_core_sloc"] = plus1["total"]["code"] - 1
+    rj["module_caps"]["v16-py/c_island"] -= 4
+    rj["max_core_sloc"] -= 4
     ratchet_p.write_text(json.dumps(rj, indent=2) + "\n", encoding="utf-8")
     over_json = subprocess.run(
         [sys.executable, str(GUARD_SCRIPT), "--root", str(copy_root), "--sloc", "--json"],
@@ -2380,14 +2553,14 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
         check=False,
     )
     if over_json.returncode == 0:
-        raise AssertionError("expected non-zero exit when over max_core_sloc")
+        raise AssertionError("expected non-zero exit when over module_caps[v16-py/c_island]")
     over = json.loads(over_json.stdout)
     if (
         over["total"]["code"] != plus1["total"]["code"]
         or over["subsystems"]["ir"]["code"] != plus1["subsystems"]["ir"]["code"]
         or over["rust_sloc"]["crates"]["v16-ir"]["code"] != plus1["rust_sloc"]["crates"]["v16-ir"]["code"]
         or over["excluded_test_code"] != base["excluded_test_code"] + 6
-        or not any("anti-magic[core-sloc]" in e for e in over["parse_errors"])
+        or not any("anti-magic[module-sloc]: v16-py/c_island" in e for e in over["parse_errors"])
     ):
         raise AssertionError(f"over-ceiling --sloc --json lost production counts: {over}")
     over_txt = subprocess.run(
@@ -2398,8 +2571,8 @@ def _check_sloc_authority_cfg_test(tmp: Path) -> int:
         text=True,
         check=False,
     )
-    if over_txt.returncode == 0 or "anti-magic[core-sloc]" not in over_txt.stderr:
-        raise AssertionError(f"expected non-zero core-sloc error in text mode: rc={over_txt.returncode} err={over_txt.stderr!r}")
+    if over_txt.returncode == 0 or "anti-magic[module-sloc]: v16-py/c_island" not in over_txt.stderr:
+        raise AssertionError(f"expected non-zero module-sloc error in text mode: rc={over_txt.returncode} err={over_txt.stderr!r}")
     want_core_hdr = f"Core Engine SLOC (Rust + C11 island): {plus1['total']['code']} code"
     want_excl = f"cfg_test_ex : {base['excluded_test_code'] + 6:6d} core"
     if want_core_hdr not in over_txt.stdout or want_excl not in over_txt.stdout:

@@ -71,6 +71,10 @@ fn audit_header_prototypes(path: &Path, clean: &str) {
                 '{' if depth == 0 => {
                     let d = cur.trim();
                     if !(d.starts_with("extern") && d.contains('"')) {
+                        assert!(
+                            !d.contains('('),
+                            "{p}: function body forbidden in header: {d}"
+                        );
                         check(d);
                         depth = 1;
                     }
@@ -91,13 +95,33 @@ fn audit_header_prototypes(path: &Path, clean: &str) {
     assert!(count > 0, "{p}: no v16_* prototypes found");
 }
 
-fn audit_c_island(dir: &Path) {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .expect("read c_island/")
-        .filter_map(|e| e.ok().map(|ent| ent.path()))
-        .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("c" | "h")))
-        .collect();
+fn audit_c_island(dir: &Path, allowed_c_name: &str) {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir).expect("read c_island/") {
+        let entry = entry.expect("c_island dir entry");
+        let path = entry.path();
+        let ft = fs::symlink_metadata(&path)
+            .expect("c_island metadata")
+            .file_type();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        assert!(
+            !ft.is_symlink() && ft.is_file(),
+            "{}: symlinks and subdirectories forbidden in c_island/",
+            path.display()
+        );
+        assert!(
+            name == "v16_py_island.h" || name == allowed_c_name,
+            "{}: unexpected file in c_island/ (allowed: v16_py_island.h, {allowed_c_name})",
+            path.display()
+        );
+        entries.push(path);
+    }
     entries.sort();
+    assert!(
+        entries.len() == 2,
+        "c_island/ must contain exactly v16_py_island.h and {allowed_c_name}, found {}",
+        entries.len()
+    );
 
     for path in entries {
         let p = path.display();
@@ -140,8 +164,9 @@ fn main() {
         (3, 15) => "c_island/py315.c",
         (maj, min) => panic!("unsupported CPython {maj}.{min}; V16 c_island supports: 3.15"),
     };
+    let allowed_c_name = island_c.strip_prefix("c_island/").expect("c_island prefix");
     println!("cargo:rerun-if-env-changed=PYO3_PYTHON");
-    audit_c_island(Path::new("c_island"));
+    audit_c_island(Path::new("c_island"), allowed_c_name);
 
     let py = cfg.executable().expect("pyo3-build-config Python missing");
     let script = "import sysconfig; print(sysconfig.get_path('include'))";

@@ -1,9 +1,9 @@
 {
-  "schema": "v16.ratchet.v1",
+  "schema": "v16.ratchet.v2",
   "baseline_commit": "8377da9",
   "ratchet_mode": "refactor",
   "phase": "rust-slice2-cutover",
-  "notes": "Post-PR#126 structural diet (9942 Core SLOC) and dual-family blind-reviewed M2-C1 (+301, v16_resume_frame), M2-A (+561, tp_dict/RetKind::None/LOAD_DEREF), and M2-B1 (~+650, non-recursive inliner + staticmethod/closure guards): calibrated max_core_sloc to 12000 and max_unsafe_py to 60 for C11 island wrappers.",
+  "notes": "v16.ratchet.v2: per-module caps (derived Core sum = 12000; c_island locked at +0 = 1157), fail-closed c_island whitelist, and two-stage parliamentary sloc_council Grant protocol. Legacy max_core_sloc/max_stdlib_sloc are read-only derived mirrors for v1->v2 transition compatibility.",
   "tiers": {
     "tier1_scalar_math": {
       "measured_geomean": 2.32,
@@ -30,6 +30,16 @@
     "min_native_count": 5,
     "total_cases": 54
   },
+  "module_caps": {
+    "v16-codepool": 760,
+    "v16-macros": 210,
+    "v16-ir": 2050,
+    "v16-codegen": 2520,
+    "v16-py/rust": 5303,
+    "v16-py/c_island": 1157,
+    "stdlib_math": 500
+  },
+  "sloc_council": null,
   "max_core_sloc": 12000,
   "max_stdlib_sloc": 500,
   "max_unsafe_codepool": 22,

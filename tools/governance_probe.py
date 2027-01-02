@@ -17,11 +17,12 @@ from land_queue import LandQueueError, _check_base_authority_diff
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/bench-governance-guard.yml"
 LABEL = "trusted-bench-governance"
+OUTCOME_LABEL = "council-outcome-audited"
 
 
 def _run_workflow(
     repo: Path, base: str, head: str, scratch: Path, *, action: str, label: str, live: bool, attempt: int = 1,
-    api_error: str | None = None,
+    api_error: str | None = None, pr_number: int = 1, live_labels_list: list[str] | None = None,
 ) -> tuple[int, str]:
     # BaseLoader keeps the YAML key 'on' a string. Exercise the real step and its event bindings.
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
@@ -47,29 +48,32 @@ def _run_workflow(
         "${{ github.repository }}": "fixture/repo",
         "${{ github.event.action }}": action,
         "${{ github.event.label.name }}": label,
-        "${{ github.event.pull_request.number }}": "1",
+        "${{ github.event.pull_request.number }}": str(pr_number),
         "${{ github.event.pull_request.base.sha }}": base,
         "${{ github.event.pull_request.head.sha }}": head,
     }
     (scratch / "python3").symlink_to(sys.executable)
     gh = scratch / "gh"
-    gh.write_text('''#!/bin/sh
+    gh.write_text(f'''#!/bin/sh
 set -eu
-endpoint=repos/fixture/repo/issues/1/labels
+endpoint=repos/fixture/repo/issues/{pr_number}/labels
 case "$*" in
     "api --paginate --slurp $endpoint") echo "$PAGES"; exit "$API_RC" ;;
-    "api repos/fixture/repo/pulls/1") echo "$PULL" ;;
+    "api repos/fixture/repo/pulls/{pr_number}") echo "$PULL" ;;
     "api -X DELETE $endpoint/trusted-bench-governance") touch "$RUNNER_TEMP/revoked" ;;
+    "api -X DELETE $endpoint/council-outcome-audited") touch "$RUNNER_TEMP/revoked-outcome" ;;
     *) exit 2 ;;
 esac
 ''', encoding="utf-8")
     gh.chmod(0o755)
     # Rewrite the one expected remote to the fixture and forbid network transports.
+    names = live_labels_list if live_labels_list is not None else ([LABEL] if live else [])
+    pages_payload = json.dumps([[{"name": "other"}], [{"name": n} for n in names]]) if names else "[[]]"
     env = {
         **{key: inputs[value] for key, value in step["env"].items()},
         "PATH": f"{scratch}:{os.environ['PATH']}", "TMPDIR": str(scratch), "RUNNER_TEMP": str(scratch),
         "GITHUB_RUN_ATTEMPT": str(attempt), "API_RC": "1" if api_error == "exit" else "0",
-        "PAGES": '[[{"name":"other"}],[{"name":"trusted-bench-governance"}]]' if live else '[[]]',
+        "PAGES": pages_payload,
         "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file",
         "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.{repo.as_uri()}.insteadOf",
         "GIT_CONFIG_VALUE_0": "https://x-access-token:offline@github.com/fixture/repo.git",
@@ -80,18 +84,21 @@ esac
     event_path = scratch / "event.json"
     event_path.write_text(json.dumps({"pull_request": event}), encoding="utf-8")
     env["GITHUB_EVENT_PATH"] = str(event_path)
+    pull_labels = [] if api_error == "revoked" else [{"name": n} for n in names]
     current = {
         **event,
         "base": {"ref": "other" if api_error == "branch" else "main", "sha": head if api_error == "retarget" else base},
         "head": {"sha": base if api_error == "push" else head},
-        "labels": [{"name": LABEL}] if live and api_error != "revoked" else [],
+        "labels": pull_labels,
     }
     if api_error in event:
         current[api_error] = {"draft": True, "state": "closed", "updated_at": "2027-01-01T00:01:00Z"}.get(api_error, "edited")
     env["PULL"] = json.dumps(current)
     proc = subprocess.run(["bash", "-c", step["run"]], env=env, cwd=scratch, capture_output=True, text=True, timeout=30)
-    if (scratch / "revoked").exists() != (live and action == "synchronize"):
+    if (scratch / "revoked").exists() != (LABEL in names and action == "synchronize"):
         raise AssertionError(f"wrong label revocation for {action}/{head}: {proc.stderr}")
+    if (scratch / "revoked-outcome").exists() != (OUTCOME_LABEL in names and action == "synchronize"):
+        raise AssertionError(f"wrong outcome-label revocation for {action}/{head}: {proc.stderr}")
     return proc.returncode, proc.stdout + proc.stderr
 
 
