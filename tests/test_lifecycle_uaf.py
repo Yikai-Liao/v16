@@ -665,12 +665,18 @@ class TestLifecycleUaf(unittest.TestCase):
         self.assertEqual(cp.returncode, 0, diag)
         self.assertEqual(cp.stdout.strip(), "FIN_OK", diag)
         self.assertEqual(cp.stderr, "", diag)
+        def _check_mismatch(rc: int, out: str, err: str) -> None:
+            bad_diag = f"rc={rc} stdout={out!r} stderr={err!r}"
+            self.assertEqual(rc, 0, bad_diag)
+            self.assertNotIn("FIN_OK", out, bad_diag)
+            self.assertIn("fin_hot(7) returned 15, expected 16", err, bad_diag)
+
         bad_script = _shutdown_script(16)
         _assert_no_assert_calls(bad_script)
         bad_cp = subprocess.run([sys.executable, "-O", "-c", bad_script], env=env, capture_output=True, text=True, timeout=30)
-        bad_diag = f"stdout={bad_cp.stdout!r} stderr={bad_cp.stderr!r}"
-        self.assertNotIn("FIN_OK", bad_cp.stdout, bad_diag)
-        self.assertIn("fin_hot(7) returned 15, expected 16", bad_cp.stderr, bad_diag)
+        _check_mismatch(bad_cp.returncode, bad_cp.stdout, bad_cp.stderr)
+        with self.assertRaises(AssertionError):
+            _check_mismatch(-6, bad_cp.stdout, bad_cp.stderr)
 
 
 if __name__ == "__main__":
