@@ -829,14 +829,26 @@ class TestFreeThreadedRaces(unittest.TestCase):
         self.assertEqual(gv(5), 15)
         self.assertEqual(gv(5), 15)
         tok = _V16._v16._begin_verify(gv)
+        self.assertNotEqual(tok, 0, f"expected nonzero verify token, got {tok!r}")
         try:
             pre_v = _V16.inspect(gv)
-            self.assertEqual(gv(5), 15)
-            self.assertEqual(gv(5), 15)
+            self.assertEqual(pre_v["stock_fallbacks"], 0, pre_v)
+            self.assertEqual(pre_v["deopt_exits"], 0, pre_v)
+            dh_pre = _V16.stats()["direct_hot_hits"] if is_ft else 0
+            r1 = gv(5)
+            r2 = gv(5)
+            dh_post = _V16.stats()["direct_hot_hits"] if is_ft else 0
+            self.assertEqual((r1, r2), (15, 15))
             post_v = _V16.inspect(gv)
             self.assertGreaterEqual(post_v["native_ok_returns"], pre_v["native_ok_returns"] + 2)
-            self.assertEqual(post_v["stock_fallbacks"], pre_v["stock_fallbacks"])
-            self.assertEqual(post_v["deopt_exits"], pre_v["deopt_exits"])
+            self.assertEqual(post_v["stock_fallbacks"], 0, post_v)
+            self.assertEqual(post_v["deopt_exits"], 0, post_v)
+            if is_ft:
+                self.assertEqual(
+                    dh_post,
+                    dh_pre + 2,
+                    f"verify direct_hot_hits: pre={dh_pre} post={dh_post} want=+2",
+                )
         finally:
             _V16._v16._end_verify(gv, tok)
 
@@ -856,41 +868,57 @@ class TestFreeThreadedRaces(unittest.TestCase):
             expect_eq(g(5), 15, "warmup #1")
             expect_eq(g(5), 15, "warmup #2")
             tok = v16._v16._begin_verify(g)
-            # Confirm fault-free hot hits work during verify().
-            pre_v = v16.inspect(g)
-            expect_eq(g(5), 15, "verify hit #1")
-            expect_eq(g(5), 15, "verify hit #2")
-            pre = v16.inspect(g)
-            if pre["native_ok_returns"] < pre_v["native_ok_returns"] + 2:
-                raise AssertionError(f"verify hot hits missed: pre_v={pre_v!r} pre={pre!r}")
-            expect_eq(pre["active"], True, f"pre active={pre!r}")
-
-            v16._v16._test_arm_watcher_panic(1)
-            v16._v16._test_watcher_gate_hook(1, g)
-            out = []
-            def worker():
-                # Fresh thread has an empty _Thread_local hot cache so call #1 enters dispatch_slow.
-                out.append(g(5))
-                out.append(g(5))
-            t = threading.Thread(target=worker)
-            t.start()
-            deadline = time.monotonic() + 2.0
-            while v16._v16._test_watcher_gate_hook(2) != 2 and time.monotonic() < deadline:
-                time.sleep(0.001)
-            expect_eq(v16._v16._test_watcher_gate_hook(2), 2, "worker paused past watcher gate")
+            if not tok:
+                raise AssertionError(f"expected nonzero verify token, got {tok!r}")
             try:
-                ns["G"] = 99
+                pre_v = v16.inspect(g)
+                if pre_v["native_ok_returns"] < 1:
+                    raise AssertionError(f"warmup native_ok_returns pre_v={pre_v!r}")
+                expect_eq(pre_v["stock_fallbacks"], 0, f"warmup stock_fallbacks pre_v={pre_v!r}")
+                expect_eq(pre_v["deopt_exits"], 0, f"warmup deopt_exits pre_v={pre_v!r}")
+                # Isolate repeated g(5) calls while tok is live and require direct_hot_hits += 2.
+                dh_pre = v16.stats()["direct_hot_hits"]
+                r1 = g(5)
+                r2 = g(5)
+                dh_post = v16.stats()["direct_hot_hits"]
+                expect_eq((r1, r2), (15, 15), "verify hot hits")
+                expect_eq(dh_post, dh_pre + 2, f"verify direct_hot_hits pre={dh_pre} post={dh_post}")
+                pre = v16.inspect(g)
+                if pre["native_ok_returns"] < pre_v["native_ok_returns"] + 2:
+                    raise AssertionError(f"verify native_ok missed: pre_v={pre_v!r} pre={pre!r}")
+                expect_eq(pre["stock_fallbacks"], 0, f"verify stock_fallbacks pre={pre!r}")
+                expect_eq(pre["deopt_exits"], 0, f"verify deopt_exits pre={pre!r}")
+                expect_eq(pre["active"], True, f"pre active={pre!r}")
+
+                v16._v16._test_arm_watcher_panic(1)
+                v16._v16._test_watcher_gate_hook(1, g)
+                out = []
+                def worker():
+                    # Fresh thread has an empty _Thread_local hot cache so call #1 enters dispatch_slow.
+                    out.append(g(5))
+                    out.append(g(5))
+                t = threading.Thread(target=worker)
+                t.start()
+                deadline = time.monotonic() + 2.0
+                while v16._v16._test_watcher_gate_hook(2) != 2 and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                expect_eq(v16._v16._test_watcher_gate_hook(2), 2, "worker paused past watcher gate")
+                try:
+                    ns["G"] = 99
+                finally:
+                    v16._v16._test_watcher_gate_hook(3)
+                t.join(timeout=5.0)
+                expect_eq(t.is_alive(), False, "worker hung")
+                expect_eq(out, [104, 104], f"worker post-fault results={out!r}")
+                expect_eq(g(5), 104, "main post-fault g(5)")
+                expect_eq(v16.is_enabled(), False, "is_enabled after watcher panic")
+                post = v16.inspect(g)
+                expect_eq(post["active"], False, f"post active={post!r}")
+                expect_eq(post["native_ok_returns"], pre["native_ok_returns"], f"post native_ok={post!r}")
+                expect_eq(post["stock_fallbacks"], 0, f"post stock_fallbacks={post!r}")
+                expect_eq(post["deopt_exits"], 0, f"post deopt_exits={post!r}")
             finally:
-                v16._v16._test_watcher_gate_hook(3)
-            t.join(timeout=5.0)
-            expect_eq(t.is_alive(), False, "worker hung")
-            expect_eq(out, [104, 104], f"worker post-fault results={out!r}")
-            expect_eq(g(5), 104, "main post-fault g(5)")
-            expect_eq(v16.is_enabled(), False, "is_enabled after watcher panic")
-            post = v16.inspect(g)
-            expect_eq(post["active"], False, f"post active={post!r}")
-            expect_eq(post["native_ok_returns"], pre["native_ok_returns"], f"post native_ok={post!r}")
-            v16._v16._end_verify(g, tok)
+                v16._v16._end_verify(g, tok)
         """)
         proc = subprocess.run(
             [sys.executable, "-c", script, _V16.__name__],
