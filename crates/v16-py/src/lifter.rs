@@ -1934,33 +1934,17 @@ fn build_ret_kind_stats(
                         }
                     }
                     _ => {
-                        if is_tuple
-                            && ty != ValType::Bool
-                            && orig.iter().any(|o| match *o {
-                                RetOrigin::Const(ck) => {
-                                    const_slots.get(&ck).copied().unwrap_or(0) >= 2
-                                }
-                                RetOrigin::Val(uv) => val_slots.get(&uv).copied().unwrap_or(0) >= 2,
-                                RetOrigin::Param(_) | RetOrigin::Global => false,
-                            })
-                        {
-                            let abs_ambig = !abs_eps.is_empty()
-                                && orig.iter().any(|o| {
-                                    matches!(
-                                        *o,
-                                        RetOrigin::Val(uv)
-                                            if val_slots.get(&uv).copied().unwrap_or(0) >= 2
-                                    )
-                                })
+                        let val_dup = orig.iter().any(|o| {
+                            matches!(*o, RetOrigin::Val(u) if val_slots.get(&u).copied().unwrap_or(0) >= 2)
+                        });
+                        let const_dup = orig.iter().any(|o| {
+                            matches!(*o, RetOrigin::Const(ck) if const_slots.get(&ck).copied().unwrap_or(0) >= 2)
+                        });
+                        if is_tuple && ty != ValType::Bool && (val_dup || const_dup) {
+                            let abs_ambig = val_dup
+                                && !abs_eps.is_empty()
                                 && slot_origs.values().flatten().any(|o| {
-                                    matches!(
-                                        *o,
-                                        RetOrigin::Val(w)
-                                            if matches!(
-                                                def_op[w.as_u32() as usize],
-                                                DefKind::AbsI64(_)
-                                            )
-                                    )
+                                    matches!(*o, RetOrigin::Val(w) if matches!(def_op[w.as_u32() as usize], DefKind::AbsI64(_)))
                                 });
                             return Err(if abs_ambig {
                                 LiftErr::UnsupportedSigGlobal {

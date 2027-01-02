@@ -1587,16 +1587,44 @@ class TestReturnIdentityAndCredit(unittest.TestCase):
         sa0, sb0 = surv(100000)  # type: ignore[operator]
         self.assertIs(sa0, sb0)
         self.assertEqual(_v16.inspect(surv)["native_ok_returns"], 0)
-        for _ in range(250):
+        for churn_i in range(250):
             tmp_ns: dict[str, object] = {}
             exec("def tf(x: int) -> tuple[int, int]:\n    y = x + 1\n    return y, abs(y)\n", tmp_ns)
             tf = tmp_ns["tf"]
             ta, tb = tf(100000)  # type: ignore[operator]
-            self.assertIs(ta, tb)
+            self.assertIs(ta, tb, f"churn_i={churn_i} x=100000 got=({ta!r}, {tb!r})")
         surv_ns["op_s"] = int
         sa1, sb1 = surv(100000)  # type: ignore[operator]
         self.assertIs(sa1, sb1)
         self.assertEqual(_v16.inspect(surv)["native_ok_returns"], 1)
+        # LWkcU: explicit _v16.call honors valid global & blocked_sigs blocks past 8 calls and recovers.
+        flag_val = int("100001")
+        ex_ns: dict[str, object] = {"FLAG": flag_val, "op_c": abs}
+        exec(
+            "def flag_fn():\n    return FLAG\n"
+            "def pair_c(x: int) -> tuple[int, int]:\n    y = x + 1\n    return y, op_c(y)\n",
+            ex_ns,
+        )
+        flag_fn, pair_c = ex_ns["flag_fn"], ex_ns["pair_c"]
+        lifts0 = _v16.stats()["lift_attempts"]
+        for k in range(12):
+            got_f = _v16.call(flag_fn)  # type: ignore[arg-type]
+            self.assertIs(got_f, flag_val, f"flag call={k} got={got_f!r}")
+        self.assertLessEqual(_v16.stats()["lift_attempts"] - lifts0, 2)
+        self.assertEqual(_v16.inspect(flag_fn)["native_ok_returns"], 0)
+        ex_ns["FLAG"] = True
+        self.assertIs(_v16.call(flag_fn), True)  # type: ignore[arg-type]
+        self.assertEqual(_v16.inspect(flag_fn)["native_ok_returns"], 1)
+        lifts1 = _v16.stats()["lift_attempts"]
+        for k in range(12):
+            pca, pcb = _v16.call(pair_c, 100000)  # type: ignore[arg-type]
+            self.assertIs(pca, pcb, f"pair_c call={k} got=({pca!r}, {pcb!r})")
+        self.assertLessEqual(_v16.stats()["lift_attempts"] - lifts1, 2)
+        self.assertEqual(_v16.inspect(pair_c)["native_ok_returns"], 0)
+        ex_ns["op_c"] = int
+        pcr_a, pcr_b = _v16.call(pair_c, 100000)  # type: ignore[arg-type]
+        self.assertIs(pcr_a, pcr_b)
+        self.assertEqual(_v16.inspect(pair_c)["native_ok_returns"], 1)
 
     def test_ret_fresh_float_and_range(self) -> None:
         def two_nan() -> tuple[float, float]:
