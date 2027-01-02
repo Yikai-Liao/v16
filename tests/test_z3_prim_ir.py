@@ -266,16 +266,31 @@ class TestZ3PrimIrRules(unittest.TestCase):
         res, detail = self._solve(z3.And(valid_count, z3.Not(fits)))
         self.assertEqual(res, z3.sat, f"shl missing overflow check mutant escaped: {detail}")
 
+    def _hw_ashr64(self, a: z3.BitVecRef, shift: z3.BitVecRef) -> z3.BitVecRef:
+        # Both x86_64 (`sar`) and AArch64 (`asr`) mask 64-bit shift counts to 6 bits (& 63).
+        return a >> (shift & z3.BitVecVal(63, 64))
+
     def test_shr_i64_clamp_exact(self) -> None:
         a, s = z3.BitVecs("a s", 64)
         clamped = z3.If(s <= 63, s, z3.BitVecVal(63, 64))
-        got = a >> clamped
+        got = self._hw_ashr64(a, clamped)
+        res, detail = self._solve(z3.And(s >= 0, z3.Not(z3.ULT(clamped, z3.BitVecVal(64, 64)))))
+        self.assertEqual(res, z3.unsat, f"shr clamp out of [0, 63]: {detail}")
         # For any s >= 64, exact floor(a / 2^s) is 0 for a >= 0 and -1 for a < 0.
-        exact = z3.If(s >= 64, z3.If(a < 0, z3.BitVecVal(-1, 64), z3.BitVecVal(0, 64)), a >> s)
+        exact = z3.If(s >= 64, z3.If(a < 0, z3.BitVecVal(-1, 64), z3.BitVecVal(0, 64)), self._hw_ashr64(a, s))
         res, detail = self._solve(z3.And(s >= 0, got != exact))
         self.assertEqual(res, z3.unsat, f"shr clamp exact: {detail}")
-        # Planted bug: logical right shift disagrees on negative operands.
-        res, detail = self._solve(z3.And(s >= 0, z3.LShR(a, clamped) != exact))
+        for lbl, a_val, s_val, exp_val in (("1>>64", 1, 64, 0), ("-2>>64", -2, 64, -1)):
+            cond = z3.And(a == z3.BitVecVal(a_val, 64), s == z3.BitVecVal(s_val, 64))
+            res, detail = self._solve(z3.And(cond, got != z3.BitVecVal(exp_val, 64)))
+            self.assertEqual(res, z3.unsat, f"shr boundary {lbl} != {exp_val}: {detail}")
+        # Planted bugs: clamp <= 64 (wraps to 0 on hardware), unclamped shift, or logical shift.
+        bad_clamp = z3.If(s <= 64, s, z3.BitVecVal(63, 64))
+        res, detail = self._solve(z3.And(s >= 0, self._hw_ashr64(a, bad_clamp) != exact))
+        self.assertEqual(res, z3.sat, f"shr <=64 clamp mutant escaped: {detail}")
+        res, detail = self._solve(z3.And(s >= 0, self._hw_ashr64(a, s) != exact))
+        self.assertEqual(res, z3.sat, f"shr unclamped mutant escaped: {detail}")
+        res, detail = self._solve(z3.And(s >= 0, z3.LShR(a, clamped & z3.BitVecVal(63, 64)) != exact))
         self.assertEqual(res, z3.sat, f"shr logical shift mutant escaped: {detail}")
 
     def test_opt_i64_identities_sound(self) -> None:
