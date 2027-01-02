@@ -76,10 +76,20 @@ jobs:
           outcome_approved = fresh_event and event_label == outcome_label and outcome_label in present
           approval = "approved" if approved else "unapproved"
           outcome_approval = "approved" if outcome_approved else "unapproved"
+          merge_tree_proc = subprocess.run([
+              "git", "-C", str(scratch / "repo.git"), "merge-tree", "--write-tree",
+              os.environ["BASE_SHA"], os.environ["HEAD_SHA"],
+          ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+          if merge_tree_proc.returncode != 0 or not merge_tree_proc.stdout.strip():
+              sys.exit(
+                  f"PR conflicts with current main (rc={merge_tree_proc.returncode}); "
+                  "rebase before governance evaluation."
+              )
+          merge_tree_sha = merge_tree_proc.stdout.strip().splitlines()[0].strip()
           head_sloc_path = scratch / "head_sloc.json"
           sloc_proc = subprocess.run([
               sys.executable, "-I", scratch / "repo_guard.py", "--git-dir", scratch / "repo.git",
-              "--measure-git-sloc", "--head", os.environ["HEAD_SHA"],
+              "--measure-git-sloc", "--head", merge_tree_sha,
           ], stdout=subprocess.PIPE)
           if sloc_proc.returncode != 0:
               sys.exit(f"BASE repo_guard --measure-git-sloc failed (rc={sloc_proc.returncode})")

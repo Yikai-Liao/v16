@@ -723,6 +723,26 @@ def _check_static_mutations(tmp: Path) -> int:
             "c-island[public-api-in-c]",
             {"crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n", "crates/v16-py/c_island/py315.c": "int v16_y(void *x) { int _Py = 0; (void)_Py; return PyList_Size(x); }\n"},
         ),
+        (
+            "c-island-dk-substring-spoof",
+            "c-island[public-api-in-c]",
+            {"crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n", "crates/v16-py/c_island/py315.c": "int v16_y(void) { enum { SDK_VERSION = 1 }; return PyLong_FromLong(SDK_VERSION); }\n"},
+        ),
+        (
+            "c-island-gil-substring-spoof",
+            "c-island[public-api-in-c]",
+            {"crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n", "crates/v16-py/c_island/py315.c": "int v16_y(void) { int MY_PY_GIL_DISABLED = 1; return MY_PY_GIL_DISABLED; }\n"},
+        ),
+        (
+            "docs-duplicate-council-old",
+            "duplicates SLOC council policy",
+            {"docs/todo/README.md": "- **SLOC ceiling shortfalls:** if the production design still exceeds `max_core_sloc` after simplification, `tools/repo_guard.py` blocks ceiling increases even with `trusted-bench-governance`.\n"},
+        ),
+        (
+            "docs-duplicate-council-schema",
+            "duplicates SLOC council policy",
+            {"docs/notes.md": "## Other Heading\nRecord a `sloc_council` with 2 distinct reviewers and verdict approved.\n"},
+        ),
     ]
     for name, expected, overrides in static_cases:
         d = tmp / f"static_{name}"
@@ -1730,9 +1750,10 @@ def _assert_sloc_council_decision(
     expected_ok = veto is None
     matched = not report["violations"] if expected_ok else any(veto in v for v in report["violations"])
     if rc != int(not expected_ok) or report["ok"] is not expected_ok or not matched:
+        inp = edits.get("bench/ratchet.json") if "bench/ratchet.json" in edits else edits
         raise AssertionError(
             f"wrong sloc_council decision [{name}/{approval}]: "
-            f"input={edits.get('bench/ratchet.json')!r} expected {veto!r}, got {rc=} {report}"
+            f"input={inp!r} expected {veto!r}, got {rc=} {report}"
         )
 
 
@@ -2018,8 +2039,32 @@ def _check_approval_help_contract() -> int:
         "positive-both-effects",
         "Waive [trusted-files] notices and permit council-approved SLOC ratchet raises; malformed records are never waived.",
     )
-    print("PASS [approval-help-contract] -> land_queue --help ok; path-only/omitted/negated rejected")
-    return 2 + len(bad_wordings)
+    # Simulate commenting out the second sys.exit guidance string in bench-governance-guard.yml (LU4sf).
+    wf_src = (REPO_ROOT / ".github/workflows/bench-governance-guard.yml").read_text(encoding="utf-8")
+    commented_wf = wf_src.replace(
+        '                  f"a Stage-1 council SLOC Grant, or settlement; apply {outcome_label} for a Stage-2 "',
+        '                  # f"a Stage-1 council SLOC Grant, or settlement; apply {outcome_label} for a Stage-2 "',
+    )
+    accepted_cm = False
+    try:
+        idx_gv = commented_wf.index('"Governance veto.')
+        block_gv = "\n".join(
+            ln for ln in commented_wf[idx_gv : idx_gv + 360].splitlines() if not ln.lstrip().startswith("#")
+        )
+        assert_approval_help_text("commented-wf-exit", block_gv)
+    except AssertionError:
+        pass
+    else:
+        accepted_cm = True
+    _assert_detector_rejects(
+        "approval-help-contract/commented-wf-exit",
+        "commented Stage-1 council line in bench-governance-guard.yml",
+        accepted_cm,
+        expected_desc="AssertionError rejecting missing council guidance",
+        got_desc="accepted",
+    )
+    print("PASS [approval-help-contract] -> land_queue --help ok; path-only/omitted/negated/commented rejected")
+    return 3 + len(bad_wordings)
 
 
 def _check_sloc_council_diagnostics() -> int:
@@ -2039,6 +2084,14 @@ def _check_sloc_council_diagnostics() -> int:
             "[ratchet]",
             (0, {"ok": True, "violations": []}),
             ("sloc-council-dissent-rejected/approved", "changes_requested", "anthropic", "[ratchet]", "rc=0"),
+        ),
+        (
+            "c-island-only-missed-veto",
+            {"crates/v16-py/c_island/py315.c": "int sneaky(void) { return 1; }\n"},
+            "approved",
+            "c-island[public-api-in-c]",
+            (0, {"ok": True, "violations": []}),
+            ("c-island-only-missed-veto/approved", "int sneaky(void)", "c-island[public-api-in-c]", "rc=0"),
         ),
     ]
     for name, edits, approval, veto, (rc, report), expected_parts in bad_cases:
@@ -2149,6 +2202,18 @@ def _check_sloc_council(tmp: Path) -> int:
         (
             "sloc-council-stage1-raises-cap-rejected",
             ratchet({"sloc_council": grant()}, caps_delta={"v16-py/rust": 450}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-stage1-lowers-other-cap-rejected",
+            ratchet({"sloc_council": grant()}, caps_delta={"v16-ir": 190}),
+            "approved",
+            "[ratchet]",
+        ),
+        (
+            "sloc-council-stage1-lowers-granted-cap-rejected",
+            ratchet({"sloc_council": grant()}, caps_delta={"v16-py/rust": 340}),
             "approved",
             "[ratchet]",
         ),
@@ -2540,7 +2605,7 @@ def _check_sloc_council(tmp: Path) -> int:
     print("PASS [stage2-synchronize-revokes-outcome-label] -> revoked")
     passed += 1
 
-    # P1-A / P2-2 / P2-3e regressions on --measure-git-sloc and strict JSON parsing.
+    # P1-A / P2-2 / P2-3e / LV5Ba / LV5BU / LV5BY regressions.
     ir_grant = ratchet({"sloc_council": {
         "stage": 1, "consumer_pr": 42, "base_sha": base[:12],
         "changes": {"v16-ir": {"from": 200, "to": 450}},
@@ -2561,6 +2626,8 @@ def _check_sloc_council(tmp: Path) -> int:
     for p1a_name, ir_src, want_err in (
         ("macro-strip-cfg-test", f"emit_prod!(#[cfg(test)] mod hidden_prod {{\n{hidden_body}}});\n", "[sloc-grant]"),
         ("fn-body-cfg-test", f"pub fn live() -> u32 {{\n#[cfg(test)]\nmod inner_h {{\n{hidden_body}}}\n0\n}}\n", "[sloc-grant]"),
+        ("nested-pub-mod-cfg-test", f"pub mod outer {{\n#[cfg(test)]\nmod inner_h {{\n{hidden_body}}}\n}}\n", "[sloc-grant]"),
+        ("cfg-test-doctor-attr", f"#[cfg(test)]\n#[doctor(not_doc)]\nmod fake_t {{\n{hidden_body}}}\n", "[sloc-grant]"),
         ("cfg-test-unclosed-brace", "#[cfg(test)]\nmod bad {\npub fn x() -> u32 { 1 }\n", "anti-magic[sloc-parse]"),
     ):
         _git(repo, "checkout", "-q", "-B", p1a_name, ir_grant_base)
@@ -2573,6 +2640,133 @@ def _check_sloc_council(tmp: Path) -> int:
             raise AssertionError(f"MISS [{p1a_name}]: want={want_err} rc={rc_p1a} rep={rep_p1a}")
         print(f"PASS [{p1a_name}] -> {want_err}")
         passed += 1
+
+    # Nested stdlib_*.rs inside a subdir must be owned by its crate (v16-ir), not stdlib_math (LV5Ba).
+    _git(repo, "checkout", "-q", "-B", "nested-stdlib-name", base)
+    _write_tree(repo, {"crates/v16-ir/src/sub/stdlib_ops.rs": "pub fn s1() -> u32 { 1 }\npub fn s2() -> u32 { 2 }\n"})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: nested stdlib_ops.rs")
+    ns_head = _git(repo, "rev-parse", "HEAD")
+    ns_proc = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT), "--git-dir", str(repo), "--measure-git-sloc", "--head", ns_head],
+        capture_output=True, text=True, check=False,
+    )
+    ns_mods = json.loads(ns_proc.stdout) if ns_proc.returncode == 0 else {}
+    if ns_proc.returncode != 0 or ns_mods.get("stdlib_math") != 0 or ns_mods.get("v16-ir", 0) < 2:
+        raise AssertionError(f"MISS [nested-stdlib-name]: rc={ns_proc.returncode} out={ns_proc.stdout!r}")
+    print("PASS [nested-stdlib-name] -> attributed to v16-ir, not stdlib_math")
+    passed += 1
+
+    # LV5BU: divergent 340 + 8 (PR) + 5 (main) = 353 > 350 must require Stage-2 outcome approval.
+    _git(repo, "checkout", "-q", "-B", "div-base", grant_base)
+    _write_tree(repo, {"crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\n" + "".join(f"pub const B{i}: u32 = {i};\n" for i in range(340))})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: div base 340")
+    div_base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-B", "div-main", div_base)
+    _write_tree(repo, {"crates/v16-py/src/main_extra.rs": "".join(f"pub const M{i}: u32 = {i};\n" for i in range(5))})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: div main +5 (345)")
+    div_main = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-B", "div-pr", div_base)
+    _write_tree(repo, {"crates/v16-py/src/pr_extra.rs": "".join(f"pub const P{i}: u32 = {i};\n" for i in range(8))})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: div pr +8 (348)")
+    div_pr = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/pull/42/head", div_pr)
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        rc_div_no, out_div_no = _run_workflow(
+            repo, div_main, div_pr, Path(scratch),
+            action="opened", label="", live=False, pr_number=42, live_labels_list=[],
+        )
+    if rc_div_no == 0 or "[sloc-grant]" not in out_div_no:
+        raise AssertionError(f"MISS [divergent-merge-353-blocked]: rc={rc_div_no} out={out_div_no}")
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        rc_div_ok, out_div_ok = _run_workflow(
+            repo, div_main, div_pr, Path(scratch),
+            action="labeled", label=OUTCOME_LABEL, live=False, pr_number=42, live_labels_list=[OUTCOME_LABEL],
+        )
+    if rc_div_ok != 0:
+        raise AssertionError(f"FALSE POSITIVE [divergent-merge-353-approved]: rc={rc_div_ok} out={out_div_ok}")
+    print("PASS [divergent-merge-353] -> unapproved blocked, approved allowed")
+    passed += 1
+
+    # LV5BY: over-cap consumer may not grow ANY ungranted module even inside remaining headroom.
+    _git(repo, "checkout", "-q", "-B", "headroom-base", grant_base)
+    _write_tree(repo, {
+        "crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\n" + "".join(f"pub const HB{i}: u32 = {i};\n" for i in range(340)),
+        "crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\n" + "".join(f"pub const HI{i}: u32 = {i};\n" for i in range(180)),
+    })
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: headroom base py=340 ir=180")
+    hr_base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-B", "headroom-grow-ir", hr_base)
+    _write_tree(repo, {
+        "crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\n" + "".join(f"pub const HB{i}: u32 = {i};\n" for i in range(410)),
+        "crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\n" + "".join(f"pub const HI{i}: u32 = {i};\n" for i in range(190)),
+    })
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: headroom consumer grows ir 180->190")
+    hr_bad = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/pull/42/head", hr_bad)
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        rc_hr, out_hr = _run_workflow(
+            repo, hr_base, hr_bad, Path(scratch),
+            action="labeled", label=OUTCOME_LABEL, live=False, pr_number=42, live_labels_list=[OUTCOME_LABEL],
+        )
+    if rc_hr == 0 or "ungranted modules may not grow" not in out_hr:
+        raise AssertionError(f"MISS [consumer-ungranted-headroom-growth]: rc={rc_hr} out={out_hr}")
+    # Also verify ordinary below-cap PR growing ir 180->190 stays allowed.
+    _git(repo, "checkout", "-q", "-B", "headroom-ordinary", hr_base)
+    _write_tree(repo, {
+        "crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\n" + "".join(f"pub const HB{i}: u32 = {i};\n" for i in range(345)),
+        "crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\n" + "".join(f"pub const HI{i}: u32 = {i};\n" for i in range(190)),
+    })
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: ordinary below-cap growth")
+    hr_ord = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/pull/42/head", hr_ord)
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        rc_ord, out_ord = _run_workflow(
+            repo, hr_base, hr_ord, Path(scratch),
+            action="opened", label="", live=False, pr_number=42, live_labels_list=[],
+        )
+    if rc_ord != 0:
+        raise AssertionError(f"FALSE POSITIVE [ordinary-below-cap-growth]: rc={rc_ord} out={out_ord}")
+    # Also verify growth detector across every ungranted module (all 6 besides v16-py/rust).
+    for un_mod, un_rel, un_line in (
+        ("v16-codepool", "crates/v16-codepool/src/lib.rs", "pub const U_CP: u32 = 1;\n"),
+        ("v16-macros", "crates/v16-macros/src/lib.rs", "pub const U_MC: u32 = 1;\n"),
+        ("v16-ir", "crates/v16-ir/src/extra.rs", "pub const U_IR: u32 = 1;\n"),
+        ("v16-codegen", "crates/v16-codegen/src/lib.rs", "pub const U_CG: u32 = 1;\n"),
+        ("v16-py/c_island", "crates/v16-py/c_island/py315.c", "int v16_extra(void) { return _Py_X(); }\n"),
+        ("stdlib_math", "crates/v16-py/src/stdlib_math.rs", "pub const U_SM: u32 = 1;\n"),
+    ):
+        br = f"headroom-ungranted-{un_mod.replace('/', '-')}"
+        _git(repo, "checkout", "-q", "-B", br, hr_base)
+        _write_tree(repo, {
+            "crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\n" + "".join(f"pub const HB{i}: u32 = {i};\n" for i in range(410)),
+            un_rel: un_line,
+        })
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", f"test: headroom grow {un_mod}")
+        ug_head = _git(repo, "rev-parse", "HEAD")
+        proc_ug = subprocess.run(
+            [
+                sys.executable, str(GUARD_SCRIPT), "--git-dir", str(repo), "--check-diff",
+                "--base", hr_base, "--head", ug_head, "--pr-number", "42",
+                "--council-outcome", "approved", "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        rep_ug = json.loads(proc_ug.stdout)
+        if proc_ug.returncode == 0 or not any(
+            f"module {un_mod} grew" in str(x) and "ungranted modules may not grow" in str(x)
+            for x in rep_ug.get("violations", [])
+        ):
+            raise AssertionError(f"MISS [ungranted-grow-{un_mod}]: rc={proc_ug.returncode} rep={rep_ug}")
+    print("PASS [consumer-ungranted-headroom-growth] -> all 6 ungranted modules blocked over-cap, allowed below-cap")
+    passed += 1
 
     # C quote-parity check inside --measure-git-sloc (`char q = '"';` must not eat trailing lines).
     _git(repo, "checkout", "-q", "-B", "c-quote-parity", base)
@@ -2635,8 +2829,48 @@ def _check_sloc_council(tmp: Path) -> int:
         st.update(st_over)
         return ratchet({"sloc_council": None, "settlement": st}, caps_delta={"v16-py/rust": cap_val})
 
+    # Ancestral ordering tests for min(actual_sloc, mb_sloc) (LV5Bp).
+    _git(repo, "checkout", "-q", "-B", "consumer-410-then-340", consumer_410)
+    _write_tree(
+        repo,
+        {
+            "crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\n"
+            + "".join(f"pub const S{i}: u32 = {i};\n" for i in range(340))
+        },
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: shrink main to 340 after 410 consumer")
+    shrunk_after_410 = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-q", "-B", "consumer-380", grant_base)
+    _write_tree(
+        repo,
+        {
+            "crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\n"
+            + "".join(f"pub const M{i}: u32 = {i};\n" for i in range(380))
+        },
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: consumer PR 380 lines")
+    consumer_380 = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-B", "consumer-380-then-410", consumer_380)
+    _write_tree(
+        repo,
+        {
+            "crates/v16-py/src/lib.rs": "// SPDX-License-Identifier: MIT\n"
+            + "".join(f"pub const G{i}: u32 = {i};\n" for i in range(410))
+        },
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: later main 410 after 380 consumer")
+    grew_after_380 = _git(repo, "rev-parse", "HEAD")
+
     for st_name, s_base, edits, approval, want_tag in (
         ("settlement-burns-slack-ok", consumer_410, settle_doc(410, 410, consumer_410), "approved", None),
+        ("settlement-after-shrink-350-ok", shrunk_after_410, settle_doc(350, 410, consumer_410), "approved", None),
+        ("settlement-after-shrink-410-rejected", shrunk_after_410, settle_doc(410, 410, consumer_410), "approved", "[ratchet]"),
+        ("settlement-after-growth-380-ok", grew_after_380, settle_doc(380, 380, consumer_380), "approved", None),
+        ("settlement-after-growth-410-rejected", grew_after_380, settle_doc(410, 380, consumer_380), "approved", "[ratchet]"),
         ("settlement-inflated-actual-rejected", consumer_410, settle_doc(440, 440, consumer_410), "approved", "[ratchet]"),
         ("settlement-keeps-slack-rejected", consumer_410, settle_doc(450, 410, consumer_410), "approved", "[ratchet]"),
         ("settlement-below-from-keeps-from-ok", consumer_340, settle_doc(350, 340, consumer_340), "approved", None),

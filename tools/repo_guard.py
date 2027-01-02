@@ -151,12 +151,14 @@ _C_INTERNAL_MARKERS = (
     "->instr_ptr",
     "->interp",
     "->m_ml",
-    "DK_",
-    "PY_GIL_DISABLED",
 )
 _PY_INTERNAL_USE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])_Py[A-Za-z0-9_]*\s*[\(\[\*]|sizeof\s*\(\s*_Py[A-Za-z0-9_]*\s*\)"
+    r"(?<![A-Za-z0-9_])_Py[A-Za-z0-9_]*\s*[\(\[\*]"
+    r"|sizeof\s*\(\s*_Py[A-Za-z0-9_]*\s*\)"
+    r"|(?<![A-Za-z0-9_])DK_(?:IS_|ENTRIES|MASK|LOG_SIZE|SIZE|IXSIZE|REFCOUNT|KEYS_)[A-Z0-9_]*"
+    r"|(?<![A-Za-z0-9_])PY_GIL_DISABLED(?![A-Za-z0-9_])"
 )
+_INERT_MOD_ATTRS = frozenset({"allow", "expect", "warn", "deny", "forbid", "doc"})
 _RUST_MOD_HDR_RE = re.compile(
     r"^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*$"
 )
@@ -625,19 +627,27 @@ def _rust_prod_code_lines(src: str, rel: str) -> tuple[int, str | None]:
             g_end = attrs[idx_b][1]
             bodies.append(attrs[idx_b][4].strip())
             idx_b += 1
+        def _attr_is_inert(body_txt: str) -> bool:
+            s = body_txt.strip()
+            if s.replace(" ", "").replace("\t", "").replace("\n", "") == "cfg(test)":
+                return True
+            if s.startswith(("r#", "::")):
+                return False
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(.*)$", s, re.S)
+            if m is None or m.group(1) not in _INERT_MOD_ATTRS:
+                return False
+            tail = m.group(2).lstrip()
+            return tail == "" or tail[0] in ("(", "=")
+
         has_cfg_test = any(b.replace(" ", "").replace("\t", "").replace("\n", "") == "cfg(test)" for b in bodies)
-        all_inert = all(
-            b.replace(" ", "").replace("\t", "").replace("\n", "") == "cfg(test)"
-            or b.startswith(("doc", "allow("))
-            for b in bodies
-        )
+        all_inert = all(_attr_is_inert(b) for b in bodies)
         group_end_at[g_start] = (g_end, idx_b, has_cfg_test and all_inert)
         idx_a = idx_b
     pending_cfg_test_start: int | None = None
     while i < n:
         if i in attr_by_start:
             g_end, _next_idx, is_cfg_test = group_end_at.get(i, (attrs[attr_by_start[i]][1], 0, False))
-            if paren_d == 0 and bracket_d == 0 and all(brace_stack) and is_cfg_test:
+            if paren_d == 0 and bracket_d == 0 and not brace_stack and is_cfg_test:
                 pending_cfg_test_start = i
             i = g_end
             continue
@@ -655,7 +665,7 @@ def _rust_prod_code_lines(src: str, rel: str) -> tuple[int, str | None]:
                 hdr_buf.clear()
                 pending_cfg_test_start = None
         elif ch == "{":
-            if paren_d == 0 and bracket_d == 0 and all(brace_stack):
+            if paren_d == 0 and bracket_d == 0 and not brace_stack:
                 hdr = "".join(hdr_buf).strip()
                 is_mod = bool(_RUST_MOD_HDR_RE.match(hdr))
                 if is_mod and pending_cfg_test_start is not None:
@@ -680,7 +690,7 @@ def _rust_prod_code_lines(src: str, rel: str) -> tuple[int, str | None]:
             if paren_d == 0 and bracket_d == 0:
                 hdr_buf.clear()
                 pending_cfg_test_start = None
-        elif paren_d == 0 and bracket_d == 0 and all(brace_stack):
+        elif paren_d == 0 and bracket_d == 0 and not brace_stack:
             hdr_buf.append(ch)
         i += 1
     if brace_stack:
@@ -714,8 +724,8 @@ def _measure_module_sloc_from_git(git_dir: str, rev: str) -> tuple[dict[str, int
             if err is not None:
                 errs.append(err)
                 continue
-            fname = parts[-1]
-            if (fname.startswith("stdlib_") and fname.endswith(".rs")) or "/src/stdlib/" in rel:
+            tail = "/".join(parts[3:])
+            if tail.startswith(("stdlib/", "stdlib_")):
                 mods["stdlib_math"] += count
             else:
                 key = "v16-py/rust" if cname == "v16-py" else cname
@@ -908,6 +918,24 @@ def _validate_grant_settlement(
     for mod in ALL_MODULES:
         if mod not in changes and nj_caps[mod] > oj_caps[mod]:
             return f"settlement raised non-granted module {mod}: {oj_caps[mod]}->{nj_caps[mod]}"
+    if git_dir is not None and measured is not None:
+        import subprocess
+
+        p_chk = subprocess.run(
+            ["git", "-C", git_dir, "rev-parse", "--verify", f"{msha}^1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if p_chk.returncode == 0 and p_chk.stdout.strip():
+            par_measured, par_errs = _measure_module_sloc_from_git(git_dir, p_chk.stdout.strip())
+            if not par_errs:
+                for mod in ALL_MODULES:
+                    if mod not in changes and measured[mod] > par_measured[mod]:
+                        return (
+                            f"settlement merged_sha {msha[:12]} grew ungranted module {mod}: "
+                            f"{par_measured[mod]}->{measured[mod]}"
+                        )
     receipts = st.get("outcome_receipts")
     if not isinstance(receipts, list) or not receipts:
         return "settlement missing outcome_receipts"
@@ -929,6 +957,7 @@ def _check_module_sloc_against_caps(
     *,
     pr_number: int | None,
     council_outcome_approved: bool,
+    base_module_sloc: dict[str, int] | None = None,
 ) -> list[str]:
     errs: list[str] = []
     if set(head_module_sloc.keys()) != set(ALL_MODULES):
@@ -938,10 +967,11 @@ def _check_module_sloc_against_caps(
     for mod, used in sorted(head_module_sloc.items()):
         if not _is_exact_int(used) or used < 0:
             errs.append(f"[ratchet] invalid head_module_sloc[{mod}]: {used!r}")
-            continue
-        cap = base_caps[mod]
-        if used <= cap:
-            continue
+    if errs:
+        return errs
+    over_perm = [mod for mod in sorted(ALL_MODULES) if head_module_sloc[mod] > base_caps[mod]]
+    for mod in over_perm:
+        used, cap = head_module_sloc[mod], base_caps[mod]
         if not isinstance(grant, dict):
             errs.append(f"[ratchet] module {mod} ({used}) > module_caps[{mod}] ({cap})")
             continue
@@ -960,6 +990,18 @@ def _check_module_sloc_against_caps(
             errs.append(
                 f"[sloc-grant] module {mod} ({used}>{cap}) missing council-outcome-audited Stage-2 approval"
             )
+    if over_perm and isinstance(grant, dict) and pr_number == grant.get("consumer_pr") and base_module_sloc is not None:
+        changes = grant.get("changes", {})
+        for mod in sorted(ALL_MODULES):
+            if mod in changes:
+                continue
+            b_val = base_module_sloc.get(mod)
+            h_val = head_module_sloc[mod]
+            if _is_exact_int(b_val) and h_val > b_val:
+                errs.append(
+                    f"[sloc-grant] module {mod} grew ({b_val}->{h_val}) while consuming Grant; "
+                    "ungranted modules may not grow"
+                )
     return errs
 
 
@@ -1223,6 +1265,20 @@ def check_markdown(root: str, files: list[str], cache: dict[str, str]) -> list[s
                         cl = sp.split("#", 1)[0].split(":", 1)[0].rstrip(".,;)")
                         if cl.endswith(CITED_EXT) and not os.path.exists(os.path.join(root, cl)):
                             errs.append(f"markdown {rel}:{ln}: missing path {cl}")
+        if rel not in ("AGENTS.md", "CLAUDE.md", ".agentic-review.md"):
+            low = "\n".join(line for _, line in rows).lower()
+            has_dup_council = (
+                "sloc_council" in low
+                and any(
+                    t in low
+                    for t in ("reviewers", "verdict", "pure-governance", "distinct", "expected_outcomes", "module_caps")
+                )
+            ) or (
+                "trusted-bench-governance" in low
+                and any(t in low for t in ("max_core_sloc", "max_stdlib_sloc", "ceiling", "sloc_council", "module_caps"))
+            )
+            if has_dup_council:
+                errs.append(f"markdown {rel}: duplicates SLOC council policy (link AGENTS.md#iron-laws instead)")
     return errs
 
 
@@ -2643,11 +2699,11 @@ def check_diff(
                     n_grant = nj.get("sloc_council")
                     if o_err is None and n_err is None and o_caps is not None and n_caps is not None:
                         if o_grant is None and isinstance(n_grant, dict):
-                            # Stage 1 Grant: permanent module_caps MUST stay unchanged (or tighten).
+                            # Stage 1 Grant: permanent module_caps MUST remain strictly unchanged.
                             for mod in ALL_MODULES:
-                                if n_caps[mod] > o_caps[mod]:
+                                if n_caps[mod] != o_caps[mod]:
                                     v.append(
-                                        f"[ratchet] Stage-1 Grant cannot raise permanent module_caps[{mod}]: "
+                                        f"[ratchet] Stage-1 Grant must leave permanent module_caps[{mod}] unchanged: "
                                         f"{o_caps[mod]}->{n_caps[mod]}"
                                     )
                             reason = _validate_sloc_grant(
@@ -2760,8 +2816,8 @@ def check_diff(
     c_errs, _ = _audit_c_island_tree(git_dir, head)
     v.extend(c_errs)
     try:
-        base_ratchet = json.loads(show(mb, "bench/ratchet.json"))
-    except (json.JSONDecodeError, ValueError):
+        base_ratchet = _json_loads_strict(show(base, "bench/ratchet.json"))
+    except Exception:
         base_ratchet = {}
     if (
         not valid_settlement
@@ -2776,6 +2832,7 @@ def check_diff(
             else:
                 measured, m_errs = _measure_module_sloc_from_git(git_dir, head)
                 v.extend(m_errs)
+            base_measured, b_m_errs = _measure_module_sloc_from_git(git_dir, base)
             if not m_errs or head_module_sloc is not None:
                 v.extend(
                     _check_module_sloc_against_caps(
@@ -2784,6 +2841,7 @@ def check_diff(
                         base_ratchet.get("sloc_council"),
                         pr_number=pr_number,
                         council_outcome_approved=council_outcome_approved,
+                        base_module_sloc=base_measured if not b_m_errs else None,
                     )
                 )
 

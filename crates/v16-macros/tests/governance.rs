@@ -1753,6 +1753,7 @@ fn parse_grant_ceilings(
     Ok(out)
 }
 
+#[derive(Debug)]
 struct RatchetCaps {
     caps: BTreeMap<String, usize>,
     grants: BTreeMap<String, usize>,
@@ -1959,13 +1960,23 @@ fn audit_header_no_fn_bodies(rel: &str, raw: &str, errors: &mut Vec<String>) {
 
 fn has_py_internal_use(body: &str) -> bool {
     let bytes = body.as_bytes();
+    let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let dk_prefixes = [
+        b"DK_IS_".as_slice(),
+        b"DK_ENTRIES",
+        b"DK_MASK",
+        b"DK_LOG_SIZE",
+        b"DK_SIZE",
+        b"DK_IXSIZE",
+        b"DK_REFCOUNT",
+        b"DK_KEYS_",
+    ];
     let mut i = 0usize;
-    while i + 3 <= bytes.len() {
-        if &bytes[i..i + 3] == b"_Py"
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-        {
+    while i < bytes.len() {
+        let word_start = i == 0 || !is_id(bytes[i - 1]);
+        if word_start && bytes[i..].starts_with(b"_Py") {
             let mut j = i + 3;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            while j < bytes.len() && is_id(bytes[j]) {
                 j += 1;
             }
             let mut k = j;
@@ -1983,6 +1994,15 @@ fn has_py_internal_use(body: &str) -> bool {
                 return true;
             }
         }
+        if word_start && dk_prefixes.iter().any(|pfx| bytes[i..].starts_with(pfx)) {
+            return true;
+        }
+        if word_start
+            && bytes[i..].starts_with(b"PY_GIL_DISABLED")
+            && !bytes.get(i + 15).copied().is_some_and(is_id)
+        {
+            return true;
+        }
         i += 1;
     }
     false
@@ -1999,8 +2019,6 @@ fn audit_public_c_helpers(rel: &str, raw: &str, errors: &mut Vec<String>) {
         "->instr_ptr",
         "->interp",
         "->m_ml",
-        "DK_",
-        "PY_GIL_DISABLED",
     ];
     let stripped = strip_c_comments_and_literals(&raw.replace("\\\r\n", "").replace("\\\n", ""));
     let clean: String = stripped
@@ -2264,6 +2282,20 @@ fn workspace_sloc_and_rust_test_names() {
     );
 }
 
+fn expect_rejected<T: std::fmt::Debug>(
+    kind: &str,
+    label: &str,
+    input: &str,
+    result: Result<T, String>,
+) -> Result<(), String> {
+    match result {
+        Err(_) => Ok(()),
+        Ok(val) => Err(format!(
+            "MISS [{kind}/{label}]: expected Err, got Ok({val:?}) input={input:?}"
+        )),
+    }
+}
+
 #[test]
 fn ratchet_v2_and_c_island_rules() {
     let ok_json = r#"{
@@ -2315,11 +2347,15 @@ fn ratchet_v2_and_c_island_rules() {
             ),
         ),
     ] {
-        assert!(
-            ratchet_module_caps(&bad).is_err(),
-            "accepted bad ratchet [{name}]"
-        );
+        expect_rejected("ratchet", name, &bad, ratchet_module_caps(&bad))
+            .unwrap_or_else(|m| panic!("{m}"));
     }
+    let sim_ratchet = expect_rejected("ratchet", "sim", ok_json, Ok("accepted"));
+    let sim_ratchet_msg = sim_ratchet.expect_err("simulated ratchet miss must error");
+    assert!(
+        sim_ratchet_msg.contains("v16.ratchet.v2") && sim_ratchet_msg.contains("Ok(\"accepted\")"),
+        "incomplete ratchet miss diagnostic: {sim_ratchet_msg}"
+    );
     let mut hdr_errs = Vec::new();
     audit_header_no_fn_bodies(
         "v16_py_island.h",
@@ -2350,17 +2386,31 @@ fn ratchet_v2_and_c_island_rules() {
     ] {
         let mut e = Vec::new();
         audit_header_no_fn_bodies("v16_py_island.h", bad_hdr, &mut e);
-        assert!(!e.is_empty(), "expected header-body error [{label}]: {e:?}");
+        let res = if e.is_empty() {
+            Ok("accepted")
+        } else {
+            Err(e.join("; "))
+        };
+        expect_rejected("header-body", label, bad_hdr, res).unwrap_or_else(|m| panic!("{m}"));
     }
+    let sim_hdr = expect_rejected("header-body", "sim", "int v16_bad(void) {}", Ok("accepted"));
+    let sim_hdr_msg = sim_hdr.expect_err("simulated header miss must error");
+    assert!(
+        sim_hdr_msg.contains("int v16_bad(void) {}") && sim_hdr_msg.contains("Ok(\"accepted\")"),
+        "incomplete header miss diagnostic: {sim_hdr_msg}"
+    );
     let mut pub_errs = Vec::new();
     audit_public_c_helpers(
         "py315.c",
         "int v16_watch_dict(int id, void *d) { return PyDict_Watch(id, d); }\n\
          int v16_has_int(void *x) { return _PyLong_Sign(x); }\n\
+         int v16_dk_ok(void *k) { return DK_IS_UNICODE(k); }\n\
          int v16_pure_new(void *x) { return PyList_Size(x); }\n\
          static int sneaky_pub(void *x) { return PyList_Size(x); }\n\
          int v16_spoof(void *x) { (void)\"_Py\"; return PyList_Size(x); }\n\
          int v16_var_spoof(void *x) { int _Py = 0; (void)_Py; return PyList_Size(x); }\n\
+         int v16_sdk_spoof(void) { enum { SDK_VERSION = 1 }; return PyLong_FromLong(SDK_VERSION); }\n\
+         int v16_gil_spoof(void) { int MY_PY_GIL_DISABLED = 1; return MY_PY_GIL_DISABLED; }\n\
          int v16_kr(x) void *x; { return PyList_Size(x); }\n\
          int v16_desync(void) { char c = '{'; (void)c; return _Py_X(); }\n\
          int v16_after(void *x) { return PyList_Size(x); }\n",
@@ -2371,6 +2421,8 @@ fn ratchet_v2_and_c_island_rules() {
         "sneaky_pub",
         "v16_spoof",
         "v16_var_spoof",
+        "v16_sdk_spoof",
+        "v16_gil_spoof",
         "K&R",
         "v16_after",
     ] {
@@ -2382,6 +2434,7 @@ fn ratchet_v2_and_c_island_rules() {
     assert!(
         !pub_errs.iter().any(|m| m.contains("v16_watch_dict")
             || m.contains("v16_has_int")
+            || m.contains("v16_dk_ok")
             || m.contains("v16_desync")),
         "unexpected false positive in public-api-in-c: {pub_errs:?}"
     );
