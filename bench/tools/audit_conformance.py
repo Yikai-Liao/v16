@@ -262,6 +262,8 @@ def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_00
     before = v16.inspect(fn)
     before_cuts = (before.get('compile_metrics') or {}).get('cutpoint_hits', 0)
     before_deopt = before.get('deopt_exits', 0)
+    before_fb = before.get('stock_fallbacks', 0)
+    before_nat = before.get('native_ok_returns', 0)
     tool_reserved = False
     worker = threading.Thread(target=runner, daemon=True)
     # Start the worker before reserving a monitoring tool id; registering a tool
@@ -290,10 +292,30 @@ def _check_async_monitoring_interrupt(v16, debug_mod, fn, label, run_n=80_000_00
     after = v16.inspect(fn)
     cut_delta = (after.get('compile_metrics') or {}).get('cutpoint_hits', 0) - before_cuts
     deopt_delta = after.get('deopt_exits', 0) - before_deopt
+    fb_delta = after.get('stock_fallbacks', 0) - before_fb
+    nat_delta = after.get('native_ok_returns', 0) - before_nat
     assert len(hits) > 0, f'{label} never responded to live async sys.monitoring LINE events'
     assert cut_delta > deopt_delta, (
         f'{label} did not interrupt a native loop via safepoint poll '
         f'(cutpoint_hits delta={cut_delta}, deopt_exits delta={deopt_delta}, hits={len(hits)})'
+    )
+    assert fb_delta == 1 and nat_delta == 0 and deopt_delta == 0, (
+        f'{label} bad safepoint exit accounting '
+        f'(stock_fallbacks delta={fb_delta}, native_ok_returns delta={nat_delta}, '
+        f'deopt_exits delta={deopt_delta}, cutpoint_hits delta={cut_delta})'
+    )
+    # Verify clean native recovery after monitoring teardown.
+    with v16.disabled():
+        expected_rec = fn(32)
+    rec_before = v16.inspect(fn)
+    got_rec = fn(32)
+    rec_after = v16.inspect(fn)
+    assert canonical(got_rec) == canonical(expected_rec), (
+        f'{label} post-safepoint recovery mismatch: expected={expected_rec!r} got={got_rec!r}'
+    )
+    assert is_clean_native_delta(rec_before, rec_after), (
+        f'{label} failed to recover clean native execution after safepoint teardown: '
+        f'before={rec_before} after={rec_after}'
     )
 
 
@@ -425,11 +447,21 @@ def verify_live_primitive_coverage(
             (s_sa.libm_frame_pure, (1, 64)),
         )
         for fn, sample_args in live_probes:
+            with v16.disabled():
+                expected = fn(*sample_args)
             for _ in range(2):
-                fn(*sample_args)
+                got_warm = fn(*sample_args)
+                assert canonical(got_warm) == canonical(expected), (
+                    f'supplemental probe warmup parity mismatch on {fn.__qualname__}{sample_args!r}: '
+                    f'expected={expected!r} got={got_warm!r}'
+                )
             before = v16.inspect(fn)
-            fn(*sample_args)
+            got = fn(*sample_args)
             after = v16.inspect(fn)
+            assert canonical(got) == canonical(expected), (
+                f'supplemental probe parity mismatch on {fn.__qualname__}{sample_args!r}: '
+                f'expected={expected!r} got={got!r}'
+            )
             if is_clean_native_delta(before, after):
                 emitted |= collect_emitted_ops(after.get('prim_ir'))
 

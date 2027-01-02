@@ -399,8 +399,113 @@ class TestBenchWorker(unittest.TestCase):
         finally:
             v16.disable()
 
+    def test_safepoint_rejects_bad_accounting(self) -> None:
+        """Forced safepoint must reject missing fallback, extra native credit, and failed recovery."""
+        import v16
+        from v16 import debug
+
+        sys.path.insert(0, str(REPO_ROOT / "bench/tools"))
+        try:
+            import audit_conformance
+        finally:
+            sys.path.pop(0)
+
+        v16.enable(warmup=2)
+        try:
+            def spin_while(n: int) -> int:
+                i = 0
+                acc = 1
+                while i < n:
+                    acc = (acc + i) ^ 3
+                    i += 1
+                return acc
+
+            def spin_for(n: int) -> int:
+                acc = 1
+                for i in range(n):
+                    acc = (acc + i) ^ 3
+                return acc
+
+            def snap(nat: int, fb: int, deopt: int, cuts: int) -> dict[str, object]:
+                return {
+                    "compiled": True,
+                    "native_ok_returns": nat,
+                    "stock_fallbacks": fb,
+                    "deopt_exits": deopt,
+                    "compile_metrics": {"cutpoint_hits": cuts},
+                }
+
+            for fn, label in ((spin_while, "spin_while"), (spin_for, "spin_for")):
+                for _ in range(4):
+                    fn(32)
+                cases = (
+                    (
+                        "missing_fallback",
+                        [snap(3, 0, 0, 0), snap(3, 0, 0, 0), snap(3, 0, 0, 1)],
+                        "stock_fallbacks delta=0",
+                    ),
+                    (
+                        "extra_native_credit",
+                        [snap(3, 0, 0, 0), snap(3, 0, 0, 0), snap(4, 1, 0, 1)],
+                        "native_ok_returns delta=1",
+                    ),
+                    (
+                        "failed_recovery",
+                        [
+                            snap(3, 0, 0, 0),
+                            snap(3, 0, 0, 0),
+                            snap(3, 1, 0, 1),
+                            snap(3, 1, 0, 1),
+                            snap(3, 2, 0, 1),
+                        ],
+                        "failed to recover clean native execution",
+                    ),
+                )
+                for kind, seq, pattern in cases:
+                    with self.subTest(loop=label, case=kind):
+                        with mock.patch.object(v16, "inspect", side_effect=seq):
+                            with self.assertRaisesRegex(AssertionError, pattern):
+                                audit_conformance._check_async_monitoring_interrupt(
+                                    v16, debug, fn, label
+                                )
+        finally:
+            v16.disable()
+
+    def test_probe_rejects_wrong_return(self) -> None:
+        """Supplemental live probes must reject wrong results even with clean counters."""
+        import suites.scalar_algebra as s_sa
+        import v16
+        from v16 import debug
+
+        sys.path.insert(0, str(REPO_ROOT / "bench/tools"))
+        try:
+            import audit_conformance
+        finally:
+            sys.path.pop(0)
+
+        caps = _registry.BuildCapabilityContext.detect(v16)
+        seven_ops = ["Param", "Constant", "Unary", "Binary", "Compare", "Cast", "SafepointPoll"]
+        clean_before = {"compiled": True, "native_ok_returns": 5, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": seven_ops}
+        clean_after = {"compiled": True, "native_ok_returns": 6, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": seven_ops}
+
+        def fake_libm(seed: int, n: int) -> float:
+            return 0.0 if v16.is_enabled() else 123.5
+
+        v16.enable(warmup=2)
+        try:
+            with (
+                mock.patch.object(s_sa, "libm_frame_pure", new=fake_libm),
+                mock.patch.object(v16, "inspect", side_effect=[clean_before, clean_after] * 4),
+            ):
+                with self.assertRaisesRegex(AssertionError, r"parity mismatch.*fake_libm"):
+                    audit_conformance.verify_live_primitive_coverage(
+                        v16, debug, "py315t", [], caps, live_windows=[]
+                    )
+        finally:
+            v16.disable()
+
     def test_live_coverage_rejects_dry_run_only(self) -> None:
-        """Dry-run IR containing Cast must not satisfy live PrimIR coverage checks."""
+        """Dry-run IR and dirty counter windows must not satisfy live PrimIR coverage."""
         import v16
         from v16 import debug
 
@@ -413,9 +518,15 @@ class TestBenchWorker(unittest.TestCase):
         caps = _registry.BuildCapabilityContext.detect(v16)
         six_ops = ["Param", "Constant", "Unary", "Binary", "Compare", "SafepointPoll"]
         seven_ops = six_ops + ["Cast"]
-        before = {"compiled": True, "native_ok_returns": 1, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": six_ops}
-        after_no_cast = {"compiled": True, "native_ok_returns": 2, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": six_ops}
-        after_with_cast = {"compiled": True, "native_ok_returns": 2, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": seven_ops}
+        before = {"compiled": True, "native_ok_returns": 5, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": six_ops}
+        after_no_cast = {"compiled": True, "native_ok_returns": 6, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": six_ops}
+        after_with_cast = {"compiled": True, "native_ok_returns": 6, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": seven_ops}
+        dirty_windows = (
+            ("zero_native_delta", {"compiled": True, "native_ok_returns": 5, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": seven_ops}),
+            ("fallback_delta", {"compiled": True, "native_ok_returns": 6, "stock_fallbacks": 1, "deopt_exits": 0, "prim_ir": seven_ops}),
+            ("deopt_delta", {"compiled": True, "native_ok_returns": 6, "stock_fallbacks": 0, "deopt_exits": 1, "prim_ir": seven_ops}),
+            ("uncompiled_after", {"compiled": False, "native_ok_returns": 6, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": seven_ops}),
+        )
         fake_dr = {"ok": True, "flat_ssa": [{"id": i, "op": op} for i, op in enumerate(seven_ops)]}
 
         with (
@@ -426,6 +537,17 @@ class TestBenchWorker(unittest.TestCase):
                 audit_conformance.verify_live_primitive_coverage(
                     v16, debug, "py315", [], caps, live_windows=[(before, after_no_cast)]
                 )
+            for label, dirty_after in dirty_windows:
+                with self.subTest(dirty=label):
+                    with self.assertRaisesRegex(AssertionError, r"missing=\['Cast'\]"):
+                        audit_conformance.verify_live_primitive_coverage(
+                            v16,
+                            debug,
+                            "py315",
+                            [],
+                            caps,
+                            live_windows=[(before, after_no_cast), (before, dirty_after)],
+                        )
 
         emitted = audit_conformance.verify_live_primitive_coverage(
             v16, debug, "py315", [], caps, live_windows=[(before, after_with_cast)]
