@@ -372,14 +372,16 @@ impl ElabCtx {
                 | Terminator::ReturnTuple(_)
                 | Terminator::Deopt { .. } => None,
             };
-            let branch = match g.blocks[bb].term.clone() {
+            let branch = match &g.blocks[bb].term {
                 Terminator::BranchIf {
                     cond,
                     then_bb,
                     then_args,
                     else_bb,
                     else_args,
-                } if then_args.is_empty() && else_args.is_empty() => Some((cond, then_bb, else_bb)),
+                } if then_args.is_empty() && else_args.is_empty() => {
+                    Some((*cond, *then_bb, *else_bb))
+                }
                 Terminator::Jump { .. }
                 | Terminator::BranchIf { .. }
                 | Terminator::Return(_)
@@ -675,100 +677,134 @@ fn guard_if(
     *cur = cont_bb;
 }
 
-fn lower_domain_guards_impl(g: &mut PrimGraph) {
-    use {BinaryOp as B, CmpPred as C, ConstVal as K, MathGuard as M, UnaryOp as U, ValType as T};
-    let needs_guards = g.blocks.values().any(|b| {
-        b.insts.iter().any(|&iid| match g.insts[iid].op {
-            PrimOp::Unary { op: U::Math(m), .. } => !matches!(m.guard(), M::None),
-            PrimOp::Binary { op, lhs, .. } => matches!(
-                (g.value_types[lhs], op),
-                (T::F64, B::Div | B::FloorDiv | B::Mod)
-                    | (T::I64, B::FloorDiv | B::Mod | B::Shl | B::Shr)
-            ),
-            PrimOp::Cast { to: T::I64, val } => g.value_types[val] == T::F64,
-            PrimOp::Param { .. }
-            | PrimOp::Constant { .. }
-            | PrimOp::Unary { .. }
-            | PrimOp::Compare { .. }
-            | PrimOp::Cast { .. }
-            | PrimOp::Guard { .. }
-            | PrimOp::SafepointPoll { .. } => false,
-        })
-    });
-    if !needs_guards {
-        return;
-    }
-    let mut const_i64 = SecondaryMap::<ValueId, Option<i64>>::new();
-    for blk in g.blocks.values() {
-        for &iid in &blk.insts {
-            if let (PrimOp::Constant { val: K::I64(c) }, Some((v, _))) =
-                (g.insts[iid].op, g.insts[iid].result)
-            {
-                const_i64[v] = Some(c);
-            }
-        }
-    }
+enum GuardPlan {
+    Cmp(CmpPred, ValueId, ConstVal, bool),
+    Cmp2([(CmpPred, ValueId, ConstVal, bool); 2]),
+    AbsCmp(CmpPred, ValueId, ConstVal, bool),
+    If {
+        abs: bool,
+        val: ValueId,
+        take: (CmpPred, ConstVal),
+        chk: (CmpPred, ConstVal),
+    },
+    IntDiv(ValueId, ValueId),
+}
+
+fn guard_plan(g: &PrimGraph, op: PrimOp) -> Option<GuardPlan> {
+    use {
+        BinaryOp as B, CmpPred as C, ConstVal as K, GuardPlan as P, MathGuard as M, UnaryOp as U,
+        ValType as T,
+    };
     let inf = K::f64(f64::INFINITY);
-    for bb in g.blocks.keys().collect::<Vec<_>>() {
+    match op {
+        PrimOp::Unary {
+            op: U::Math(m),
+            val,
+        } => match m.guard() {
+            M::None => None,
+            M::NonNeg => Some(P::Cmp(C::Lt, val, K::f64(0.0), true)),
+            M::Pos => Some(P::Cmp(C::Le, val, K::f64(0.0), true)),
+            M::GeOne => Some(P::Cmp(C::Lt, val, K::f64(1.0), true)),
+            M::GtNegOne => Some(P::Cmp(C::Le, val, K::f64(-1.0), true)),
+            M::Finite => Some(P::AbsCmp(C::Eq, val, inf, true)),
+            M::Unit => Some(P::AbsCmp(C::Gt, val, K::f64(1.0), true)),
+            M::OpenUnit => Some(P::AbsCmp(C::Ge, val, K::f64(1.0), true)),
+            M::ExpMax(b) => Some(P::If {
+                abs: false,
+                val,
+                take: (C::Gt, K::F64(b)),
+                chk: (C::Eq, inf),
+            }),
+            M::AbsExpMax(b) => Some(P::If {
+                abs: true,
+                val,
+                take: (C::Gt, K::F64(b)),
+                chk: (C::Eq, inf),
+            }),
+        },
+        PrimOp::Binary { op, lhs, rhs } => match (g.value_types[lhs], op) {
+            (T::F64, B::Div | B::FloorDiv | B::Mod) => Some(P::Cmp(C::Ne, rhs, K::f64(0.0), false)),
+            (T::I64, B::FloorDiv | B::Mod) => Some(P::IntDiv(lhs, rhs)),
+            (T::I64, B::Shl) => Some(P::Cmp2([
+                (C::Ge, rhs, K::I64(0), false),
+                (C::Lt, rhs, K::I64(64), false),
+            ])),
+            (T::I64, B::Shr) => Some(P::Cmp(C::Ge, rhs, K::I64(0), false)),
+            _ => None,
+        },
+        PrimOp::Cast { to: T::I64, val } if g.value_types[val] == T::F64 => Some(P::Cmp2([
+            (C::Ge, val, K::F64(F64_I64_MIN_BITS), false),
+            (C::Lt, val, K::F64(F64_I64_MAX_BITS), false),
+        ])),
+        PrimOp::Param { .. }
+        | PrimOp::Constant { .. }
+        | PrimOp::Unary { .. }
+        | PrimOp::Compare { .. }
+        | PrimOp::Cast { .. }
+        | PrimOp::Guard { .. }
+        | PrimOp::SafepointPoll { .. } => None,
+    }
+}
+
+fn lower_domain_guards_impl(g: &mut PrimGraph) {
+    use {CmpPred as C, ConstVal as K, GuardPlan as P, UnaryOp as U};
+    let mut const_i64: Option<SecondaryMap<ValueId, Option<i64>>> = None;
+    let orig_blocks = g.blocks.len();
+    for b_idx in 0..orig_blocks {
+        let bb = BlockId::new(b_idx);
+        if !g.blocks[bb]
+            .insts
+            .iter()
+            .any(|&iid| guard_plan(g, g.insts[iid].op).is_some())
+        {
+            continue;
+        }
         let orig = std::mem::take(&mut g.blocks[bb].insts);
         let mut cur = bb;
         for iid in orig {
-            match g.insts[iid].op {
-                PrimOp::Unary {
-                    op: U::Math(m),
-                    val,
-                } => {
-                    let mg = m.guard();
-                    let x = match mg {
-                        M::Finite | M::Unit | M::OpenUnit | M::AbsExpMax(_) => {
-                            g.unary(cur, U::Abs, val)
-                        }
-                        M::None | M::NonNeg | M::Pos | M::GeOne | M::GtNegOne | M::ExpMax(_) => val,
-                    };
-                    match mg {
-                        M::None => {}
-                        M::NonNeg => guard_cmp(g, cur, C::Lt, x, K::f64(0.0), true),
-                        M::Pos => guard_cmp(g, cur, C::Le, x, K::f64(0.0), true),
-                        M::GeOne => guard_cmp(g, cur, C::Lt, x, K::f64(1.0), true),
-                        M::GtNegOne => guard_cmp(g, cur, C::Le, x, K::f64(-1.0), true),
-                        M::Finite => guard_cmp(g, cur, C::Eq, x, inf, true),
-                        M::Unit => guard_cmp(g, cur, C::Gt, x, K::f64(1.0), true),
-                        M::OpenUnit => guard_cmp(g, cur, C::Ge, x, K::f64(1.0), true),
-                        M::ExpMax(b) | M::AbsExpMax(b) => {
-                            guard_if(g, &mut cur, (C::Gt, x, K::F64(b)), (C::Eq, x, inf))
+            if let Some(plan) = guard_plan(g, g.insts[iid].op) {
+                match plan {
+                    P::Cmp(p, v, k, inv) => guard_cmp(g, cur, p, v, k, inv),
+                    P::Cmp2(cs) => {
+                        for (p, v, k, inv) in cs {
+                            guard_cmp(g, cur, p, v, k, inv);
                         }
                     }
-                }
-                PrimOp::Binary { op, lhs, rhs } => match (g.value_types[lhs], op) {
-                    (T::F64, B::Div | B::FloorDiv | B::Mod) => {
-                        guard_cmp(g, cur, C::Ne, rhs, K::f64(0.0), false)
+                    P::AbsCmp(p, v, k, inv) => {
+                        let x = g.unary(cur, U::Abs, v);
+                        guard_cmp(g, cur, p, x, k, inv);
                     }
-                    (T::I64, B::FloorDiv | B::Mod) => {
+                    P::If {
+                        abs,
+                        val,
+                        take,
+                        chk,
+                    } => {
+                        let x = if abs { g.unary(cur, U::Abs, val) } else { val };
+                        guard_if(g, &mut cur, (take.0, x, take.1), (chk.0, x, chk.1));
+                    }
+                    P::IntDiv(lhs, rhs) => {
+                        let tbl = const_i64.get_or_insert_with(|| {
+                            let mut m = SecondaryMap::<ValueId, Option<i64>>::new();
+                            for blk in g.blocks.values() {
+                                for &ci in &blk.insts {
+                                    if let (PrimOp::Constant { val: K::I64(c) }, Some((v, _))) =
+                                        (g.insts[ci].op, g.insts[ci].result)
+                                    {
+                                        m[v] = Some(c);
+                                    }
+                                }
+                            }
+                            m
+                        });
                         guard_cmp(g, cur, C::Ne, rhs, K::I64(0), false);
-                        if !const_i64[rhs].is_some_and(|c| c != -1) {
+                        if !tbl[rhs].is_some_and(|c| c != -1) {
                             let (take, chk) =
                                 ((C::Eq, rhs, K::I64(-1)), (C::Ne, lhs, K::I64(i64::MIN)));
                             guard_if(g, &mut cur, take, chk);
                         }
                     }
-                    (T::I64, B::Shl) => {
-                        guard_cmp(g, cur, C::Ge, rhs, K::I64(0), false);
-                        guard_cmp(g, cur, C::Lt, rhs, K::I64(64), false);
-                    }
-                    (T::I64, B::Shr) => guard_cmp(g, cur, C::Ge, rhs, K::I64(0), false),
-                    _ => {}
-                },
-                PrimOp::Cast { to: T::I64, val } if g.value_types[val] == T::F64 => {
-                    guard_cmp(g, cur, C::Ge, val, K::F64(F64_I64_MIN_BITS), false);
-                    guard_cmp(g, cur, C::Lt, val, K::F64(F64_I64_MAX_BITS), false);
                 }
-                PrimOp::Param { .. }
-                | PrimOp::Constant { .. }
-                | PrimOp::Unary { .. }
-                | PrimOp::Compare { .. }
-                | PrimOp::Cast { .. }
-                | PrimOp::Guard { .. }
-                | PrimOp::SafepointPoll { .. } => {}
             }
             g.blocks[cur].insts.push(iid);
         }
