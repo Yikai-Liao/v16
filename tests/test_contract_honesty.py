@@ -1366,6 +1366,12 @@ class TestContractHonesty(unittest.TestCase):
                         "cutpoint_hits": post["compile_metrics"]["cutpoint_hits"] - pre_cp,
                     }
                     obs.append((pre_cp, cp_at_flip, iters, deltas))
+                    self.assertEqual(
+                        deltas["deopt_exits"],
+                        0,
+                        f"loop_while({limit}) unexpected deopt_exits: "
+                        f"pre_cp={pre_cp} cp_at_flip={cp_at_flip} iters={iters} deltas={deltas}",
+                    )
                     if _is_clean_stop_window(pre, cp_at_flip):
                         return trial
                 self.fail(
@@ -1401,6 +1407,12 @@ class TestContractHonesty(unittest.TestCase):
 
             # Negative control: an unrelated gc.collect() cutpoint before MathStop must be rejected.
             e_pre, e_cp, e_post, e_iters = _run_stop_trial(inject_gc=True)
+            self.assertEqual(
+                e_post["deopt_exits"],
+                e_pre["deopt_exits"],
+                f"injected gc.collect() triggered deopt instead of safepoint: "
+                f"pre={e_pre} cp_at_flip={e_cp} post={e_post} iters={e_iters}",
+            )
             self.assertGreater(
                 e_cp,
                 e_pre["compile_metrics"]["cutpoint_hits"],
@@ -1413,8 +1425,8 @@ class TestContractHonesty(unittest.TestCase):
                 f"post={e_post} iters={e_iters}",
             )
 
-            # Control: retry skips an early cutpoint, but stops on the first clean trial even if it
-            # deopted (never masking an intermittent deopt behind a later clean trial).
+            # Control: early safepoint retries, clean deopt (sf=0, de=1) is returned immediately,
+            # and early deopt (sf=0, de=1) aborts immediately without retrying.
             def _mk_snap(nat: int, fb: int, deopt: int, cp: int) -> dict[str, Any]:
                 return {
                     "native_ok_returns": nat,
@@ -1423,24 +1435,27 @@ class TestContractHonesty(unittest.TestCase):
                     "compile_metrics": {"cutpoint_hits": cp},
                 }
 
-            seq = iter(
-                [
-                    (_mk_snap(4, 0, 0, 0), 1, _mk_snap(4, 1, 0, 1), 123),
-                    (_mk_snap(4, 0, 0, 0), 0, _mk_snap(4, 1, 1, 1), 0),
-                    (_mk_snap(4, 0, 0, 0), 0, _mk_snap(4, 1, 0, 1), 0),
-                ]
-            )
-            picked = _pick_stop_trial(lambda: next(seq), attempts=3)
-            with self.assertRaisesRegex(AssertionError, r"deopt_exits delta 1 != expected 0"):
-                assert_counter_deltas(
-                    self,
-                    picked[0],
-                    picked[2],
-                    native_ok_returns=0,
-                    stock_fallbacks=1,
-                    deopt_exits=0,
-                    label="math_while_deopt_control",
-                )
+            early_sp = (_mk_snap(4, 0, 0, 0), 1, _mk_snap(4, 1, 0, 1), 123)
+            clean_deopt = (_mk_snap(4, 0, 0, 0), 0, _mk_snap(4, 0, 1, 1), 0)
+            early_deopt = (_mk_snap(4, 0, 0, 0), 1, _mk_snap(4, 0, 1, 1), 0)
+            clean_good = (_mk_snap(4, 0, 0, 0), 0, _mk_snap(4, 1, 0, 1), 0)
+
+            seq_ok = iter([early_sp, clean_good])
+            self.assertEqual(_pick_stop_trial(lambda: next(seq_ok), attempts=2), clean_good)
+
+            seq_clean = iter([early_sp, clean_deopt, clean_good])
+            with self.assertRaisesRegex(
+                AssertionError, r"cp_at_flip=0.*'stock_fallbacks': 0, 'deopt_exits': 1"
+            ):
+                _pick_stop_trial(lambda: next(seq_clean), attempts=3)
+            self.assertEqual(next(seq_clean), clean_good)
+
+            seq_early = iter([early_deopt, clean_good])
+            with self.assertRaisesRegex(
+                AssertionError, r"cp_at_flip=1.*'stock_fallbacks': 0, 'deopt_exits': 1"
+            ):
+                _pick_stop_trial(lambda: next(seq_early), attempts=2)
+            self.assertEqual(next(seq_early), clean_good)
 
             lw_pre, cp_at_flip, lw_post, iters = _pick_stop_trial(
                 lambda: _run_stop_trial(inject_gc=False)
