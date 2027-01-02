@@ -497,10 +497,18 @@ class TestZ3PrimIrRules(unittest.TestCase):
                 f'#[cfg(target_os = "macos")]\npub const {cname}: u64 = 0x4086_33CE_8FB9_F87D;\n'
                 f'#[cfg(not(target_os = "macos"))]\npub const {cname}: u64 = 0x4086_33CE_8FB9_F87E_u64;\n'
             )
-            with self.assertRaisesRegex(AssertionError, f"expected exactly 1 constant declaration {cname}"):
+            with self.assertRaisesRegex(
+                AssertionError,
+                f"expected exactly 1 constant declaration {cname}",
+                msg=f"cfg_pair:{cname}",
+            ):
                 _parse_u64_const(cfg_pair, cname, f"cfg_pair:{cname}")
             cfg_single = f'#[cfg(target_os = "macos")]\npub(crate) const {cname}: u64 = 0x4086_33CE_8FB9_F87D;\n'
-            with self.assertRaisesRegex(AssertionError, f"conditional attribute on constant {cname}"):
+            with self.assertRaisesRegex(
+                AssertionError,
+                f"conditional attribute on constant {cname}",
+                msg=f"cfg_single:{cname}",
+            ):
                 _parse_u64_const(cfg_single, cname, f"cfg_single:{cname}")
             pub_crate = f"pub(crate) const {cname}: u64 = 0x4086_33CE_8FB9_F87E;\n"
             self.assertEqual(
