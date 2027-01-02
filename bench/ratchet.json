@@ -3,7 +3,7 @@
   "baseline_commit": "8377da9",
   "ratchet_mode": "refactor",
   "phase": "rust-slice2-cutover",
-  "notes": "v16.ratchet.v2: per-module caps (derived Core sum = 12000; c_island locked at +0 = 1095 after PR #190 shrink, +62 transferred to v16-py/rust), fail-closed c_island whitelist, and two-stage parliamentary sloc_council Grant protocol. Legacy max_core_sloc/max_stdlib_sloc are read-only derived mirrors for v1->v2 transition compatibility.",
+  "notes": "v16.ratchet.v2: per-module caps calibrated to 6bc38b6 (derived Core sum = 12000; c_island locked at +0 = 1095 after PR #190 shrink; unused slack from codepool/macros/ir/codegen rebalanced to v16-py/rust=5485), fail-closed c_island whitelist, and two-stage parliamentary sloc_council Grant protocol. Legacy max_core_sloc/max_stdlib_sloc are read-only derived mirrors for v1->v2 transition compatibility.",
   "tiers": {
     "tier1_scalar_math": {
       "measured_geomean": 2.32,
@@ -31,11 +31,11 @@
     "total_cases": 54
   },
   "module_caps": {
-    "v16-codepool": 760,
-    "v16-macros": 210,
-    "v16-ir": 2050,
-    "v16-codegen": 2520,
-    "v16-py/rust": 5365,
+    "v16-codepool": 750,
+    "v16-macros": 195,
+    "v16-ir": 1995,
+    "v16-codegen": 2480,
+    "v16-py/rust": 5485,
     "v16-py/c_island": 1095,
     "stdlib_math": 500
   },
