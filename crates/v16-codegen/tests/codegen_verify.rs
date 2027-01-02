@@ -2657,28 +2657,31 @@ fn post_opt_sqrt_still_guarded() {
         assert_matches_ref(&g, &[Val::F64(4.0)], 16);
     }
 
-    // Direct in-place mutation of an already-optimized instruction must also break the seal.
+    // Direct in-place mutation of a sealed guarded instruction must break the seal and drop old guards.
     let mut g2 = PrimGraph::new(vec![ValType::F64]);
     let (e2, x2) = (g2.entry, g2.param(g2.entry, 0));
-    let n2 = g2.unary(e2, UnaryOp::Abs, x2);
+    let two = g2.const_f64(e2, 2.0);
+    let not_two = g2.compare(e2, CmpPred::Ne, x2, two);
+    g2.guard(e2, not_two, 7);
+    let n2 = g2.unary(e2, UnaryOp::Math(Math1::Sin), x2);
     g2.set_term(e2, Terminator::Return(n2));
     v16_ir::optimize_graph(&mut g2);
     assert!(g2.domain_guards_lowered());
-    let abs_id = g2.blocks[g2.entry]
+    let sin_id = g2
         .insts
         .iter()
-        .copied()
-        .find(|&id| {
+        .find_map(|(id, inst)| {
             matches!(
-                g2.insts[id].op,
+                inst.op,
                 PrimOp::Unary {
-                    op: UnaryOp::Abs,
+                    op: UnaryOp::Math(Math1::Sin),
                     ..
                 }
             )
+            .then_some(id)
         })
-        .expect("abs inst");
-    g2.insts[abs_id].op = PrimOp::Unary {
+        .expect("sin inst");
+    g2.insts[sin_id].op = PrimOp::Unary {
         op: UnaryOp::Math(Math1::Sqrt),
         val: x2,
     };
@@ -2687,8 +2690,23 @@ fn post_opt_sqrt_still_guarded() {
     let _ = compile_graph(&g2, TargetArch::X86_64).expect("x86 mutated sqrt");
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
+        let eb = 0usize;
+        let tbl = LibmTable::default();
+        let rt = JitRuntime {
+            eval_breaker_ptr: &eb,
+            clean_eval_breaker: 0,
+            libm_table: &tbl,
+        };
         assert_matches_ref(&g2, &[Val::F64(-1.0)], 16);
         assert_matches_ref(&g2, &[Val::F64(4.0)], 16);
+        let (st_inf, bits_inf) = run_host(&g2, &[Val::F64(f64::INFINITY)], &rt);
+        assert_eq!(
+            (st_inf, f64::from_bits(bits_inf)),
+            (STATUS_OK, f64::INFINITY),
+            "mutated sin->sqrt must drop old sin finite guard"
+        );
+        let (st_user, _) = run_host(&g2, &[Val::F64(2.0)], &rt);
+        assert_eq!(st_user, STATUS_DEOPT, "user guard on 2.0 must survive");
     }
 }
 

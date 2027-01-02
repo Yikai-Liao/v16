@@ -280,15 +280,27 @@ thread_local! {
 
 fn dom_intervals(entry: usize, idom: &[usize]) -> (Vec<u32>, Vec<u32>) {
     let n = idom.len();
-    let mut children = vec![Vec::<usize>::new(); n];
+    let mut off = vec![0usize; n + 1];
     for (b, &p) in idom.iter().enumerate() {
         if b != p {
-            children[p].push(b);
+            off[p + 1] += 1;
+        }
+    }
+    for i in 1..=n {
+        off[i] += off[i - 1];
+    }
+    let mut cur = off[..n].to_vec();
+    let mut children = vec![0usize; off[n]];
+    for (b, &p) in idom.iter().enumerate() {
+        if b != p {
+            children[cur[p]] = b;
+            cur[p] += 1;
         }
     }
     let (mut tin, mut tout) = (vec![0u32; n], vec![0u32; n]);
     let mut timer = 0u32;
-    let mut stack = vec![(entry, false)];
+    let mut stack = Vec::with_capacity(n);
+    stack.push((entry, false));
     while let Some((u, exit)) = stack.pop() {
         #[cfg(test)]
         DOM_STEPS.with(|c| c.set(c.get() + 1));
@@ -298,7 +310,7 @@ fn dom_intervals(entry: usize, idom: &[usize]) -> (Vec<u32>, Vec<u32>) {
             timer += 1;
             tin[u] = timer;
             stack.push((u, true));
-            for &c in &children[u] {
+            for &c in &children[off[u]..off[u + 1]] {
                 stack.push((c, false));
             }
         }

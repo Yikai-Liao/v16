@@ -129,6 +129,7 @@ pub struct PrimGraph {
     pub blocks: PrimaryMap<BlockId, Block>,
     pub entry: BlockId,
     domain_guards_seal: Option<u64>,
+    domain_guard_insts: Vec<InstId>,
 }
 
 impl PrimGraph {
@@ -142,6 +143,7 @@ impl PrimGraph {
             blocks,
             entry,
             domain_guards_seal: None,
+            domain_guard_insts: Vec::new(),
         }
     }
 
@@ -169,16 +171,40 @@ impl PrimGraph {
 
     /// Return `true` only if `self` is unchanged since domain guards were lowered.
     pub fn domain_guards_lowered(&self) -> bool {
-        if !crate::opt::has_domain_guard_op(self) {
+        if self.domain_guards_seal.is_none() && !crate::opt::has_domain_guard_op(self) {
             return true;
         }
         self.domain_guards_seal
             .is_some_and(|seal| seal == self.structural_digest())
     }
 
+    pub(crate) fn record_domain_guard(&mut self, iid: InstId) {
+        self.domain_guard_insts.push(iid);
+    }
+
+    pub(crate) fn has_domain_guards(&self) -> bool {
+        !self.domain_guard_insts.is_empty()
+    }
+
+    pub(crate) fn remap_domain_guards(
+        &mut self,
+        map: &cranelift_entity::SecondaryMap<InstId, Option<InstId>>,
+    ) {
+        let old = std::mem::take(&mut self.domain_guard_insts);
+        self.domain_guard_insts = old.into_iter().filter_map(|i| map[i]).collect();
+    }
+
+    pub(crate) fn take_domain_guards(&mut self) -> Vec<InstId> {
+        std::mem::take(&mut self.domain_guard_insts)
+    }
+
     pub(crate) fn seal_domain_guards(&mut self) {
-        self.domain_guards_seal =
-            crate::opt::has_domain_guard_op(self).then(|| self.structural_digest());
+        if crate::opt::has_domain_guard_op(self) {
+            self.domain_guards_seal = Some(self.structural_digest());
+        } else {
+            self.domain_guards_seal = None;
+            self.domain_guard_insts.clear();
+        }
     }
 
     #[cfg(test)]

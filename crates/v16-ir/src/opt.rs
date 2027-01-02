@@ -636,7 +636,7 @@ fn guard_cmp(
 ) {
     let c = g.push(bb, PrimOp::Constant { val: rhs });
     let cond = g.compare(bb, pred, lhs, c);
-    g.push_void(
+    let gid = g.push_void(
         bb,
         PrimOp::Guard {
             cond,
@@ -644,6 +644,7 @@ fn guard_cmp(
             reason: 1,
         },
     );
+    g.record_domain_guard(gid);
 }
 
 fn guard_if(
@@ -753,8 +754,51 @@ pub(crate) fn has_domain_guard_op(g: &PrimGraph) -> bool {
         .any(|&iid| guard_plan(g, g.insts[iid].op).is_some())
 }
 
+fn drop_domain_guards(g: &mut PrimGraph) {
+    let old = g.take_domain_guards();
+    if old.is_empty() {
+        return;
+    }
+    let mut dropped = EntitySet::<InstId>::new();
+    for iid in old {
+        if matches!(g.insts.get(iid).map(|i| i.op), Some(PrimOp::Guard { .. })) {
+            dropped.insert(iid);
+        }
+    }
+    if dropped.is_empty() {
+        return;
+    }
+    for blk in g.blocks.values_mut() {
+        blk.insts.retain(|&iid| !dropped.contains(iid));
+    }
+    prune_cfg(g);
+    let mut folded = false;
+    for blk in g.blocks.values_mut() {
+        if let Terminator::BranchIf {
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+            ..
+        } = &blk.term
+            && then_bb == else_bb
+            && then_args == else_args
+        {
+            blk.term = Terminator::Jump {
+                target: *then_bb,
+                args: then_args.clone(),
+            };
+            folded = true;
+        }
+    }
+    if folded {
+        prune_cfg(g);
+    }
+}
+
 fn lower_domain_guards_impl(g: &mut PrimGraph) {
     use {CmpPred as C, ConstVal as K, GuardPlan as P, UnaryOp as U};
+    drop_domain_guards(g);
     let mut const_i64: Option<SecondaryMap<ValueId, Option<i64>>> = None;
     let orig_blocks = g.blocks.len();
     for b_idx in 0..orig_blocks {
@@ -837,8 +881,8 @@ pub fn optimize_graph(g: &mut PrimGraph) -> OptStats {
     debug_assert_eq!(verify_graph(g), Ok(()));
     let count = |g: &PrimGraph| g.blocks.values().map(|b| b.insts.len() as u32 + 1).sum();
     let (nodes_before, mut guards_hoisted_licm) = (count(g), 0u32);
-    const_fold(g);
     if !g.domain_guards_lowered() {
+        const_fold(g);
         lower_domain_guards_impl(g);
     }
     loop {

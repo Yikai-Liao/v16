@@ -60,10 +60,23 @@ pub(crate) fn compact_cfg(g: &mut PrimGraph) -> bool {
         }
     }
     let mut bmap = SecondaryMap::<BlockId, Option<BlockId>>::new();
+    let mut imap = g
+        .has_domain_guards()
+        .then(SecondaryMap::<InstId, Option<InstId>>::new);
     let (mut nb, mut ni) = (PrimaryMap::new(), PrimaryMap::new());
     for (bb, blk) in g.blocks.iter() {
         if vis.contains(bb) {
-            let insts = blk.insts.iter().map(|&i| ni.push(g.insts[i])).collect();
+            let insts = blk
+                .insts
+                .iter()
+                .map(|&i| {
+                    let nid = ni.push(g.insts[i]);
+                    if let Some(m) = &mut imap {
+                        m[i] = Some(nid);
+                    }
+                    nid
+                })
+                .collect();
             let b = Block {
                 params: blk.params.clone(),
                 insts,
@@ -71,6 +84,9 @@ pub(crate) fn compact_cfg(g: &mut PrimGraph) -> bool {
             };
             bmap[bb] = Some(nb.push(b));
         }
+    }
+    if let Some(m) = &imap {
+        g.remap_domain_guards(m);
     }
     for blk in nb.values_mut() {
         for (to, _) in blk.term.succs_mut().into_iter().flatten() {
