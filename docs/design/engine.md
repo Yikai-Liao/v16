@@ -24,7 +24,7 @@ v16-macros -> v16-ir -> v16-codegen -> v16-py <- v16-codepool
 
 A machine-code vectorcall creates no Python frame for a PEP 523 evaluator, and a clean PEP 669 mask does not prove the default evaluator is active. Check `eval_frame` on every entry (cold, cached, wide, explicit dispatch) and yield to the original call when non-default—without overwriting, chaining, or name-matching the evaluator. Recheck after removal and before any OSR or poll continuation.
 
-Test install, post-warmup attach, removal, and reattachment on both ABIs (frame visible, zero native credit while intercepted, native recovery afterward). On Linux x86-64 CPython 3.15 with a matching CPU PyTorch wheel, verify TorchDynamo graph capture, graph breaks, results, and gradients against stock (recording Python, ABI, wheel, backend, and repro command). Test operator tracing separately.
+Test install, post-warmup attach, removal, and reattachment on both ABIs (frame visible, zero native credit while intercepted, native recovery afterward). On Linux x86-64 CPython 3.15 with a matching CPU PyTorch wheel, run TorchDynamo on the same target independently witnessed natively via `v16.inspect(fn)` without the evaluator; verify interception, zero native credit during interception, native recovery after removal, and parity of graph capture, graph breaks, results, and gradients against stock (recording Python, ABI, wheel, backend, and repro command; mark absent wheels or unsupported backends unverified). Test operator tracing separately.
 
 ## Rust idiom conventions
 
