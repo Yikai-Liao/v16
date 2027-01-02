@@ -2103,7 +2103,7 @@ class DiffFuzzerTests(unittest.TestCase):
         last_slot[0] = None
         leaked_box: list[object] = []
         # runs=3 thorough: 1=stock, 2=run0, 3=run1, 4=run2, 5=disabled, 6=resume.
-        for leak_call, expected_label in ((2, "run 0"), (3, "run 1"), (4, "run 2"), (6, "resume")):
+        for leak_call, expected_label in ((2, "run 0"), (3, "run 1"), (4, "run 2"), (5, "disabled"), (6, "resume")):
             for mode in ("ret", "exc"):
                 calls_n = [0]
 
@@ -2120,7 +2120,7 @@ class DiffFuzzerTests(unittest.TestCase):
                         pkg_v16.verify(leak_at_step, (cyc_arg,), runs=3, thorough=True)
                     leaked_box.clear()
 
-        # Equal copy in return/exception payload must NOT mask retaining the original argument.
+        # Equal copy in return/exception payload must NOT mask retaining the original arg OR swapping alias/copy.
         for mode in ("ret", "exc"):
             saved_alias: list[object] = []
 
@@ -2128,6 +2128,12 @@ class DiffFuzzerTests(unittest.TestCase):
                 if _mode == "exc":
                     raise ValueError(a)
                 return a
+
+            def copy_match(a: list[object], _mode: str = mode) -> Any:
+                c = a.copy()
+                if _mode == "exc":
+                    raise ValueError(c)
+                return c
 
             def alias_copy_leak(a: list[object], _mode: str = mode) -> Any:
                 first = not saved_alias
@@ -2137,15 +2143,70 @@ class DiffFuzzerTests(unittest.TestCase):
                     raise ValueError(payload)
                 return payload
 
+            def alias_to_copy(a: list[object], _mode: str = mode, _c: list[int] = [0]) -> Any:
+                _c[0] += 1
+                payload = a if _c[0] == 1 else a.copy()
+                if _mode == "exc":
+                    raise ValueError(payload)
+                return payload
+
+            def copy_to_alias(a: list[object], _mode: str = mode, _c: list[int] = [0]) -> Any:
+                _c[0] += 1
+                payload = a.copy() if _c[0] == 1 else a
+                if _mode == "exc":
+                    raise ValueError(payload)
+                return payload
+
             with self.subTest(alias_mode=mode):
                 rep_alias = pkg_v16.verify(alias_match, ([1],), runs=3, thorough=True)
                 self.assertTrue(rep_alias["ok"], f"matching alias ({mode}) failed: {rep_alias!r}")
+                rep_copy = pkg_v16.verify(copy_match, ([1],), runs=3, thorough=True)
+                self.assertTrue(rep_copy["ok"], f"matching copy ({mode}) failed: {rep_copy!r}")
                 with self.assertRaisesRegex(AssertionError, "Refcount leak/underflow on arg\\[0\\]"):
                     pkg_v16.verify(alias_copy_leak, ([1],), runs=3, thorough=True)
                 saved_alias.clear()
+                with self.assertRaisesRegex(AssertionError, "Argument alias divergence"):
+                    pkg_v16.verify(alias_to_copy, ([1],), runs=3, thorough=True)
+                with self.assertRaisesRegex(AssertionError, "Argument alias divergence"):
+                    pkg_v16.verify(copy_to_alias, ([1],), runs=3, thorough=True)
 
-        # Wrong mutation on an earlier/middle/last/resume call must fail even when exceptions match.
-        for bad_call, expected_label in ((2, "run 0"), (3, "run 1"), (4, "run 2"), (6, "resume")):
+        # Wrapper saved externally on return/exception must fail; temporary/single-slot wrappers pass.
+        for mode in ("ret", "exc"):
+            saved_wrap: list[object] = []
+            slot_wrap: list[object] = [None]
+
+            def wrap_temp(a: list[object], _mode: str = mode) -> Any:
+                box = [a]
+                if _mode == "exc":
+                    raise ValueError(box)
+                return box
+
+            def wrap_replace(a: list[object], _mode: str = mode) -> Any:
+                box = [a]
+                slot_wrap[0] = box
+                if _mode == "exc":
+                    raise ValueError(box)
+                return box
+
+            def wrap_leak(a: list[object], _mode: str = mode) -> Any:
+                box = [a]
+                saved_wrap.append(None if not saved_wrap else box)
+                if _mode == "exc":
+                    raise ValueError(box)
+                return box
+
+            with self.subTest(wrap_mode=mode):
+                rep_wt = pkg_v16.verify(wrap_temp, ([],), runs=3, thorough=True)
+                self.assertTrue(rep_wt["ok"], f"temp wrapper ({mode}) failed: {rep_wt!r}")
+                rep_wr = pkg_v16.verify(wrap_replace, ([],), runs=3, thorough=True)
+                self.assertTrue(rep_wr["ok"], f"replace wrapper ({mode}) failed: {rep_wr!r}")
+                slot_wrap[0] = None
+                with self.assertRaisesRegex(AssertionError, "wrapper holding arg"):
+                    pkg_v16.verify(wrap_leak, ([],), runs=3, thorough=True)
+                saved_wrap.clear()
+
+        # Wrong mutation on any regular/disabled/resume call must fail even when exceptions match.
+        for bad_call, expected_label in ((2, "run 0"), (3, "run 1"), (4, "run 2"), (5, "disabled"), (6, "resume")):
             for mode in ("ret", "exc"):
                 m_calls = [0]
 
@@ -2160,15 +2221,58 @@ class DiffFuzzerTests(unittest.TestCase):
                     with self.assertRaisesRegex(AssertionError, rf"Mutated arg\[0\].*{expected_label}"):
                         pkg_v16.verify(mut_at_step, ([1.0],), runs=3, thorough=True)
 
-        # Scalar-only and no-arg verify() keep full gc.collect() count independent of `runs`.
+        # Nested subclass mutation diagnostics preserve exact element types in list & dict.
+        class _SubI(int):
+            pass
+
+        lc = [0]
+
+        def mut_list_sub(a: list[object]) -> None:
+            lc[0] += 1
+            a[0] = _SubI(1) if lc[0] == 2 else 1
+
+        dc = [0]
+
+        def mut_dict_sub(d: dict[str, object]) -> None:
+            dc[0] += 1
+            d["k"] = _SubI(1) if dc[0] == 2 else 1
+
+        with self.assertRaisesRegex(AssertionError, r"Mutated arg\[0\].*run 0.*1<_SubI>.*1<int>"):
+            pkg_v16.verify(mut_list_sub, ([0],), runs=3, thorough=True)
+        with self.assertRaisesRegex(AssertionError, r"Mutated arg\[0\].*run 0.*1<_SubI>.*1<int>"):
+            pkg_v16.verify(mut_dict_sub, ({"k": 0},), runs=3, thorough=True)
+
+        # Scalar leak confined to resume (call 6) fails for both return and exception paths.
+        for mode in ("ret", "exc"):
+            sc_saved: list[object] = []
+
+            def scalar_leak_resume(x: float, _mode: str = mode) -> float:
+                sc_saved.append(x if len(sc_saved) == 5 else None)
+                if _mode == "exc":
+                    raise ValueError("same")
+                return 0.0
+
+            probe_f = float("1.234567")
+            self.assertLess(sys.getrefcount(probe_f), 1 << 30, repr(probe_f))
+            with self.subTest(scalar_resume_mode=mode):
+                with self.assertRaisesRegex(AssertionError, "Refcount leak/underflow on arg\\[0\\]"):
+                    pkg_v16.verify(scalar_leak_resume, (probe_f,), runs=3, thorough=True)
+                sc_saved.clear()
+
+        # Scalar-only and no-arg verify() keep full gc.collect() count independent of `runs` (incl. thorough).
         for s_args in ((), (1, 2)):
-            counts_by_runs = []
-            for n_runs in (3, 10):
-                with mock.patch.object(pkg_v16.gc, "collect", wraps=pkg_v16.gc.collect) as spy_gc:
-                    rep_sc = pkg_v16.verify(lambda *xs: sum(xs), s_args, runs=n_runs)
-                self.assertTrue(rep_sc["ok"], f"scalar verify {s_args} runs={n_runs}: {rep_sc!r}")
-                counts_by_runs.append(spy_gc.call_count)
-            self.assertEqual(counts_by_runs, [2, 2], f"gc.collect scaled with runs for {s_args}: {counts_by_runs}")
+            for is_th in (False, True):
+                counts_by_runs = []
+                for n_runs in (3, 10):
+                    with mock.patch.object(pkg_v16.gc, "collect", wraps=pkg_v16.gc.collect) as spy_gc:
+                        rep_sc = pkg_v16.verify(lambda *xs: sum(xs), s_args, runs=n_runs, thorough=is_th)
+                    self.assertTrue(rep_sc["ok"], f"scalar verify {s_args} runs={n_runs}: {rep_sc!r}")
+                    counts_by_runs.append(spy_gc.call_count)
+                self.assertEqual(
+                    counts_by_runs,
+                    [2, 2],
+                    f"gc.collect scaled with runs for {s_args} thorough={is_th}: {counts_by_runs}",
+                )
 
         extra_box: list[object] = []
         rem_calls = [0]

@@ -145,8 +145,9 @@ def verify(
     # Import lazily so `import v16` stays free of `_oracle` (math/struct) heap overhead.
     from ._oracle import (
         capture_obs as _capture_obs,
-        count_obs_refs as _count_obs_refs,
         diff_obs as _diff_obs,
+        fmt_val as _fmt_val,
+        obs_ownership_sig as _obs_ownership_sig,
         refcounts as _refcounts,
         values_equal as _verify_equal,
     )
@@ -157,9 +158,16 @@ def verify(
     container_set = set(container_idxs)
     has_containers = bool(container_idxs)
 
+    # Snapshot outer argument refcounts before `ref_args`/`exp_obs` exist and after releasing them,
+    # keeping exactly 2 full GC collections for scalar-only calls while covering `disabled`/`resume`.
+    gc.collect()
+    rc_before = _refcounts(args_tup)
+
     ref_rc0: list[int] = []
     ref_rc1: list[int] = []
     ref_alias: list[int] = []
+    ref_alias_paths: list[tuple[tuple[int | str, ...], int]] = []
+    ref_wrap_rcs: list[tuple[tuple[int | str, ...], int]] = []
     exp_net: list[int] = []
     with disabled():
         ref_args = [copy.deepcopy(a) for a in args_tup]
@@ -168,11 +176,13 @@ def verify(
             ref_rc0 = _refcounts(ref_args)
         exp_obs = _capture_obs(fn, ref_args)
         if has_containers:
-            # Measure stock deltas before JIT calls can replace a single-slot saved ref,
-            # subtracting payload aliases so an equal copy + retained arg cannot masquerade as an alias.
+            # Measure stock deltas before JIT calls can replace a single-slot saved ref.
+            # Track exact alias paths and ancestor-wrapper external refcounts symmetrically.
             gc.collect()
             ref_rc1 = _refcounts(ref_args)
-            ref_alias = _count_obs_refs(exp_obs, [ref_args[i] for i in container_idxs])
+            ref_alias, ref_alias_paths, ref_wrap_rcs = _obs_ownership_sig(
+                exp_obs, [ref_args[i] for i in container_idxs]
+            )
             exp_net = [
                 ref_rc1[idx] - ref_rc0[idx] - ref_alias[k]
                 for k, idx in enumerate(container_idxs)
@@ -195,6 +205,8 @@ def verify(
         c_rc0: list[int] = []
         c_rc1: list[int] = []
         c_alias: list[int] = []
+        c_alias_paths: list[tuple[tuple[int | str, ...], int]] = []
+        c_wrap_rcs: list[tuple[tuple[int | str, ...], int]] = []
         if has_containers:
             gc.collect()
             c_rc0 = _refcounts(call_args)
@@ -202,14 +214,16 @@ def verify(
         if has_containers:
             gc.collect()
             c_rc1 = _refcounts(call_args)
-            c_alias = _count_obs_refs(obs, [call_args[i] for i in container_idxs])
+            c_alias, c_alias_paths, c_wrap_rcs = _obs_ownership_sig(
+                obs, [call_args[i] for i in container_idxs]
+            )
         diff = _diff_obs(label, exp_obs, obs, check_exc_identity=True)
         if check_mut and mut_mismatch is None:
             for idx in container_idxs:
                 if not _verify_equal(ref_args[idx], call_args[idx]):
                     mut_mismatch = (
                         f"Mutated arg[{idx}] divergence ({label}): "
-                        f"{call_args[idx]!r} != {ref_args[idx]!r}"
+                        f"{_fmt_val(call_args[idx])} != {_fmt_val(ref_args[idx])}"
                     )
                     break
         if has_containers and container_rc_err is None:
@@ -222,33 +236,39 @@ def verify(
                         f"vs stock net={exp_net[k]} (raw {ref_rc0[idx]} -> {ref_rc1[idx]}, alias={ref_alias[k]})"
                     )
                     break
+            if container_rc_err is None and c_alias_paths != ref_alias_paths:
+                container_rc_err = (
+                    f"Argument alias divergence at {label}: "
+                    f"got={c_alias_paths!r} vs stock={ref_alias_paths!r}"
+                )
+            if container_rc_err is None and c_wrap_rcs != ref_wrap_rcs:
+                container_rc_err = (
+                    f"Refcount leak/underflow on wrapper holding arg at {label}: "
+                    f"got={c_wrap_rcs!r} vs stock={ref_wrap_rcs!r}"
+                )
         del obs, call_args
         return None if diff is None else f"({diff[0]}): {diff[1]}"
 
     try:
-        gc.collect()
-        rc_before = _refcounts(args_tup)
         total_runs = max(runs, 3)
         for run_idx in range(total_runs):
             label = f"{fn.__qualname__} run {run_idx}"
             err = _run_checked(label, check_mut=is_thorough)
             if err is not None and val_mismatch is None:
                 val_mismatch = f"Differential mismatch {err}"
-        gc.collect()
-        rc_after = _refcounts(args_tup)
 
         if is_thorough:
             with disabled():
-                toggle_args = [copy.deepcopy(a) for a in args_tup]
-                toggle_obs = _capture_obs(fn, toggle_args)
-            if (tdiff := _diff_obs(f"{fn.__qualname__} disabled", exp_obs, toggle_obs, check_exc_identity=True)) is not None:
-                toggle_mismatch = f"Disabled-toggle mismatch ({tdiff[0]}): {tdiff[1]}"
-            del toggle_obs
+                t_err = _run_checked(f"{fn.__qualname__} disabled", check_mut=True)
+            if t_err is not None:
+                toggle_mismatch = f"Disabled-toggle mismatch {t_err}"
             r_err = _run_checked(f"{fn.__qualname__} resume", check_mut=True)
             if r_err is not None:
                 resume_mismatch = f"Post-disabled resume mismatch {r_err}"
 
-        del exp_obs
+        del ref_args, exp_obs
+        gc.collect()
+        rc_after = _refcounts(args_tup)
         info = _inspect(fn)
     finally:
         _end_verify(fn, tok)

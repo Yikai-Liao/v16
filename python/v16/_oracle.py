@@ -139,6 +139,28 @@ def fmt_val(v: Any, _seen: set[int] | None = None) -> str:
             return f"({inner})" if vt is tuple else f"{tname}({inner})"
         finally:
             seen.discard(vid)
+    if _has_base(vt, list):
+        seen = set() if _seen is None else _seen
+        vid = id(v)
+        if vid in seen:
+            return f"<cycle:{tname}>"
+        seen.add(vid)
+        try:
+            inner = ", ".join(fmt_val(x, seen) for x in list.__iter__(v))
+            return f"[{inner}]<{tname}>"
+        finally:
+            seen.discard(vid)
+    if _has_base(vt, dict):
+        seen = set() if _seen is None else _seen
+        vid = id(v)
+        if vid in seen:
+            return f"<cycle:{tname}>"
+        seen.add(vid)
+        try:
+            inner = ", ".join(f"{fmt_val(k, seen)}: {fmt_val(val, seen)}" for k, val in dict.items(v))
+            return f"{{{inner}}}<{tname}>"
+        finally:
+            seen.discard(vid)
     if _has_base(vt, set) or _has_base(vt, frozenset):
         seen = set() if _seen is None else _seen
         vid = id(v)
@@ -217,40 +239,92 @@ def refcounts(objs: list[Any] | tuple[Any, ...]) -> list[int]:
     return [sys.getrefcount(o) for o in objs]
 
 
-def count_obs_refs(obs: tuple[Any, ...], targets: list[Any] | tuple[Any, ...]) -> list[int]:
-    """Count references from `obs`'s payload into each target without entering any target object."""
+def obs_ownership_sig(
+    obs: tuple[Any, ...],
+    targets: list[Any] | tuple[Any, ...],
+) -> tuple[list[int], list[tuple[tuple[int | str, ...], int]], list[tuple[tuple[int | str, ...], int]]]:
+    """Return `(alias_counts, alias_paths, wrapper_ext_rcs)` for target containers in `obs`."""
     if not targets:
-        return []
+        return [], [], []
     id_to_slot: dict[int, int] = {id(t): i for i, t in enumerate(targets)}
     counts = [0] * len(targets)
+    alias_paths: list[tuple[tuple[int | str, ...], int]] = []
     root = obs[1] if obs[0] == "val" else (obs[2] if len(obs) > 2 else ())
-    stack: list[Any] = [root]
-    visited: set[int] = set()
+    # Pass 1: traverse builtin containers outside `targets`, counting incoming in-obs edges
+    # and collecting exact target-alias paths plus parent links for ancestor wrappers.
+    objs: dict[int, Any] = {}
+    first_path: dict[int, tuple[int | str, ...]] = {}
+    in_obs_edges: dict[int, int] = {}
+    children: dict[int, list[int]] = {}
+    target_holders: set[int] = set()
+    parents: dict[int, list[int]] = {}
+
+    def _children_of(obj: Any) -> list[tuple[int | str, Any]] | None:
+        ot = type(obj)
+        if _has_base(ot, tuple):
+            return list(enumerate(tuple.__iter__(obj)))
+        if _has_base(ot, list):
+            return list(enumerate(list.__iter__(obj)))
+        if _has_base(ot, dict):
+            out: list[tuple[int | str, Any]] = []
+            for idx, (k, v) in enumerate(dict.items(obj)):
+                out.append((f"k{idx}", k))
+                out.append((f"v{idx}", v))
+            return out
+        if _has_base(ot, set):
+            return [(f"s{idx}", x) for idx, x in enumerate(set.__iter__(obj))]
+        if _has_base(ot, frozenset):
+            return [(f"f{idx}", x) for idx, x in enumerate(frozenset.__iter__(obj))]
+        return None
+
+    stack: list[tuple[tuple[int | str, ...], int | None, Any]] = [((), None, root)]
     while stack:
-        obj = stack.pop()
+        path, pid, obj = stack.pop()
         oid = id(obj)
         slot = id_to_slot.get(oid)
         if slot is not None:
             counts[slot] += 1
+            alias_paths.append((path, slot))
+            if pid is not None:
+                target_holders.add(pid)
             continue
-        if oid in visited:
+        kids = _children_of(obj)
+        if kids is None:
             continue
-        ot = type(obj)
-        if _has_base(ot, tuple):
-            visited.add(oid)
-            stack.extend(tuple.__iter__(obj))
-        elif _has_base(ot, list):
-            visited.add(oid)
-            stack.extend(list.__iter__(obj))
-        elif _has_base(ot, dict):
-            visited.add(oid)
-            for k, v in dict.items(obj):
-                stack.append(k)
-                stack.append(v)
-        elif _has_base(ot, set):
-            visited.add(oid)
-            stack.extend(set.__iter__(obj))
-        elif _has_base(ot, frozenset):
-            visited.add(oid)
-            stack.extend(frozenset.__iter__(obj))
-    return counts
+        in_obs_edges[oid] = in_obs_edges.get(oid, 0) + 1
+        if pid is not None:
+            parents.setdefault(oid, []).append(pid)
+        if oid in objs:
+            continue
+        objs[oid] = obj
+        first_path[oid] = path
+        children[oid] = []
+        for edge, child in kids:
+            cid = id(child)
+            children[oid].append(cid)
+            stack.append(((*path, edge), oid, child))
+
+    # Propagate reachability backward so only wrappers that can keep a target alive are checked.
+    ancestors = set(target_holders)
+    work = list(target_holders)
+    while work:
+        cur = work.pop()
+        for p in parents.get(cur, ()):
+            if p not in ancestors:
+                ancestors.add(p)
+                work.append(p)
+
+    # Compute external refcounts (`sys.getrefcount` minus local holders + in-obs edges).
+    # Local holders inside this loop for each `obj`: `objs` (1) + `obj` (1) + `getrefcount` arg (1) +
+    # `stack` cleared (0) + `root` (0 if root is obs[1]/obs[2], wait: root holds 1 when oid==id(root)) +
+    # `obs` tuple itself already counted by `in_obs_edges[id(root)] == 1`.
+    root_id = id(root)
+    wrapper_rcs: list[tuple[tuple[int | str, ...], int]] = []
+    for oid in ancestors:
+        obj = objs[oid]
+        local_refs = 3 + (1 if oid == root_id else 0)
+        ext_rc = sys.getrefcount(obj) - local_refs - in_obs_edges[oid]
+        wrapper_rcs.append((first_path[oid], ext_rc))
+    alias_paths.sort()
+    wrapper_rcs.sort()
+    return counts, alias_paths, wrapper_rcs
