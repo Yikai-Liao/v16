@@ -34,12 +34,43 @@ def _fp_from_bits(bits: int) -> z3.FPRef:
     return z3.fpBVToFP(z3.BitVecVal(bits, 64), F64_SORT)
 
 
+_RUST_TOK_RE = re.compile(r'//[^\n]*|/\*|\*/|r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"')
+
+
+def _strip_rust_comments(src: str) -> str:
+    out: list[str] = []
+    pos = 0
+    depth = 0
+    for m in _RUST_TOK_RE.finditer(src):
+        tok = m.group(0)
+        if not depth:
+            out.append(src[pos : m.start()])
+        if tok == "/*":
+            depth += 1
+        elif tok == "*/" and depth:
+            depth -= 1
+        elif not depth:
+            if tok.startswith("//"):
+                out.append("\n" * tok.count("\n"))
+            else:
+                out.append(tok)
+        pos = m.end()
+    if not depth:
+        out.append(src[pos:])
+    return "".join(out)
+
+
+def _parse_u64_const(src: str, name: str, label: str) -> int:
+    code = _strip_rust_comments(src)
+    matches = re.findall(rf"\bpub(?:\s*\([^)]*\))?\s+const\s+{re.escape(name)}\s*:\s*u64\s*=\s*(0x[0-9A-Fa-f_]+)\s*;", code)
+    if len(matches) != 1:
+        raise AssertionError(f"expected exactly 1 live constant {name} in {label}, found {len(matches)}: {matches!r}")
+    return int(matches[0].replace("_", ""), 16)
+
+
 def _read_u64_const(rel_path: str, name: str) -> int:
     src = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
-    m = re.search(rf"pub const {re.escape(name)}: u64 = (0x[0-9A-Fa-f_]+);", src)
-    if m is None:
-        raise AssertionError(f"missing constant {name} in {rel_path}")
-    return int(m.group(1).replace("_", ""), 16)
+    return _parse_u64_const(src, name, rel_path)
 
 
 def _x86_ucomisd_flags(a: z3.FPRef, b: z3.FPRef) -> tuple[z3.BoolRef, z3.BoolRef, z3.BoolRef]:
@@ -125,6 +156,19 @@ class TestZ3PrimIrRules(unittest.TestCase):
         opp_sign = z3.Or(z3.And(r_t < 0, b >= 0), z3.And(r_t >= 0, b < 0))
         res, detail = self._solve(z3.And(r_t != 0, xor_neg != opp_sign))
         self.assertEqual(res, z3.unsat, f"divmod xor sign check: {detail}")
+        # Verify the actual 64-bit `_isa_divmod_model` outputs (q and r) match the independent floor
+        # adjustment across both opposite-sign cases, same-sign cases, and zero remainders.
+        adj_ind = z3.And(r_t != 0, z3.Or(z3.And(r_t < 0, b > 0), z3.And(r_t > 0, b < 0)))
+        q_ind = z3.If(adj_ind, q_t - 1, q_t)
+        r_ind = z3.If(adj_ind, r_t + b, r_t)
+        res, detail = self._solve(z3.And(z3.Not(deopt), z3.Or(isa_q != q_ind, isa_r != r_ind)))
+        self.assertEqual(res, z3.unsat, f"divmod 64-bit model missing floor adjustment: {detail}")
+        # Explicit (-3, 2) -> (-2, 1) check catches dropping either quotient or remainder correction.
+        _, q_neg3, r_neg3 = self._isa_divmod_model(
+            z3.BitVecVal(-3, 64), z3.BitVecVal(2, 64), z3.BitVecVal(-1, 64), z3.BitVecVal(-1, 64)
+        )
+        res, detail = self._solve(z3.Or(q_neg3 != z3.BitVecVal(-2, 64), r_neg3 != z3.BitVecVal(1, 64)))
+        self.assertEqual(res, z3.unsat, f"divmod(-3, 2) != (-2, 1): {detail}")
         res, detail = self._solve(z3.And(z3.Not(deopt), b == -1, r_t == 0, z3.Or(isa_q != q_t, isa_r != 0)))
         self.assertEqual(res, z3.unsat, f"divmod b==-1 no adjust: {detail}")
         # 3. Exact 8-bit bit-blast verifies BVSDiv/SRem directly end-to-end.
@@ -251,35 +295,56 @@ class TestZ3PrimIrRules(unittest.TestCase):
         self.assertEqual(res, z3.sat, f"f64 -0.0 mutant escaped: {detail}")
 
     def test_cast_f64_to_i64_guards(self) -> None:
+        # Read actual backend bounds from abi.rs and compare against independent exact Real bounds [-2^63, 2^63).
+        abi_min_bits = _read_u64_const("crates/v16-codegen/src/abi.rs", "F64_I64_MIN_BITS")
+        abi_max_bits = _read_u64_const("crates/v16-codegen/src/abi.rs", "F64_I64_MAX_BITS")
         x = z3.FP("x", F64_SORT)
-        f_min = _fp_from_bits(0xC3E0_0000_0000_0000)  # -2^63
-        f_max = _fp_from_bits(0x43E0_0000_0000_0000)  # +2^63
-        spec_ok = z3.And(z3.Not(z3.fpIsNaN(x)), z3.fpGEQ(x, f_min), z3.fpLT(x, f_max))
+        f_min = _fp_from_bits(abi_min_bits)
+        f_max = _fp_from_bits(abi_max_bits)
+        ind_min = z3.fpRealToFP(RNE, z3.RealVal(-(1 << 63)), F64_SORT)
+        ind_max = z3.fpRealToFP(RNE, z3.RealVal(1 << 63), F64_SORT)
+        spec_ok = z3.And(z3.Not(z3.fpIsNaN(x)), z3.fpGEQ(x, ind_min), z3.fpLT(x, ind_max))
 
-        # x86.rs:653-659: ucomisd min -> jp|jb deopt; ucomisd max -> jnb deopt
-        _, pf1, cf1 = _x86_ucomisd_flags(x, f_min)
-        _, _, cf2 = _x86_ucomisd_flags(x, f_max)
-        x86_ok = z3.And(z3.Not(z3.Or(pf1, cf1)), cf2)
+        def _x86_ok(val: z3.FPRef, lo: z3.FPRef, hi: z3.FPRef) -> z3.BoolRef:
+            # x86.rs:653-659: ucomisd min -> jp|jb deopt; ucomisd max -> jnb deopt
+            _, pf1, cf1 = _x86_ucomisd_flags(val, lo)
+            _, _, cf2 = _x86_ucomisd_flags(val, hi)
+            return z3.And(z3.Not(z3.Or(pf1, cf1)), cf2)
 
-        # a64.rs:629-630: fcmp min -> LT (N!=V) deopt; fcmp max -> GE (N==V) deopt
-        n1, _, _, v1 = _a64_fcmp_flags(x, f_min)
-        n2, _, _, v2 = _a64_fcmp_flags(x, f_max)
-        a64_ok = z3.And(z3.Not(n1 != v1), z3.Not(n2 == v2))
+        def _a64_ok(val: z3.FPRef, lo: z3.FPRef, hi: z3.FPRef) -> z3.BoolRef:
+            # a64.rs:629-630: fcmp min -> LT (N!=V) deopt; fcmp max -> GE (N==V) deopt
+            n1, _, _, v1 = _a64_fcmp_flags(val, lo)
+            n2, _, _, v2 = _a64_fcmp_flags(val, hi)
+            return z3.And(z3.Not(n1 != v1), z3.Not(n2 == v2))
 
+        x86_ok = _x86_ok(x, f_min, f_max)
+        a64_ok = _a64_ok(x, f_min, f_max)
         res, detail = self._solve(x86_ok != spec_ok)
         self.assertEqual(res, z3.unsat, f"x86 f64->i64 cast guard: {detail}")
         res, detail = self._solve(a64_ok != spec_ok)
         self.assertEqual(res, z3.unsat, f"a64 f64->i64 cast guard: {detail}")
-        # Planted bugs: a64 MI (N) lets NaN slip past min; x86 JA (!CF && !ZF) accepts +2^63.
-        a64_mi_bug = z3.And(z3.Not(n1), z3.Not(n2 == v2))
-        res, detail = self._solve(a64_mi_bug != spec_ok)
+        # Explicit boundary acceptance/rejection: 2^63 - 1024 accepted; 2^63 and NaN rejected.
+        largest = _fp_from_bits(0x43DF_FFFF_FFFF_FFFF)
+        for label, probe, expected_ok in (
+            ("2^63-1024", largest, True),
+            ("2^63", ind_max, False),
+            ("NaN", z3.fpNaN(F64_SORT), False),
+        ):
+            for isa, ok_expr in (("x86", _x86_ok(probe, f_min, f_max)), ("a64", _a64_ok(probe, f_min, f_max))):
+                res, detail = self._solve(ok_expr != z3.BoolVal(expected_ok))
+                self.assertEqual(res, z3.unsat, f"{isa} cast bound {label} expected {expected_ok}: {detail}")
+        # Planted bugs: one-step-inward upper bound rejects 2^63 - 1024; a64 MI lets NaN slip; x86 JA accepts +2^63.
+        res, detail = self._solve(_x86_ok(x, f_min, largest) != spec_ok)
+        self.assertEqual(res, z3.sat, f"one-step inward F64_I64_MAX_BITS mutant escaped: {detail}")
+        n1, _, _, v1 = _a64_fcmp_flags(x, f_min)
+        n2, _, _, v2 = _a64_fcmp_flags(x, f_max)
+        res, detail = self._solve(z3.And(z3.Not(n1), z3.Not(n2 == v2)) != spec_ok)
         self.assertEqual(res, z3.sat, f"a64 MI instead of LT mutant escaped: {detail}")
+        _, pf1, cf1 = _x86_ucomisd_flags(x, f_min)
         zf2, _, cf2_b = _x86_ucomisd_flags(x, f_max)
-        x86_ja_bug = z3.And(z3.Not(z3.Or(pf1, cf1)), z3.Or(cf2_b, zf2))
-        res, detail = self._solve(x86_ja_bug != spec_ok)
+        res, detail = self._solve(z3.And(z3.Not(z3.Or(pf1, cf1)), z3.Or(cf2_b, zf2)) != spec_ok)
         self.assertEqual(res, z3.sat, f"x86 JA instead of JNB mutant escaped: {detail}")
         # Largest f64 < 2^63 (2^63 - 1024) fits cleanly under RTZ truncation.
-        largest = _fp_from_bits(0x43DF_FFFF_FFFF_FFFF)
         res, detail = self._solve(
             z3.fpToSBV(RTZ, largest, z3.BitVecSort(64)) != z3.BitVecVal(9_223_372_036_854_774_784, 64)
         )
@@ -328,22 +393,44 @@ class TestZ3PrimIrRules(unittest.TestCase):
         # Planted bug: dropping `x == +inf` rejects math.exp(+inf).
         res, detail = self._solve(z3.And(exp_allows, z3.Not(z3.Or(z3.fpIsNaN(x), z3.fpLEQ(x, exp_max)))))
         self.assertEqual(res, z3.sat, f"ExpMax missing +inf mutant escaped: {detail}")
-        # Verify the three boundary constants against live host CPython libm.
+        # Comment-skipping parser must ignore commented-out stale declarations and reject duplicates.
+        commented = (
+            "// pub const F64_SINH_MAX_BITS: u64 = 0x4086_33CE_8FB9_F87D;\n"
+            "/* pub const F64_SINH_MAX_BITS: u64 = 0x4086_33CE_8FB9_F87D; */\n"
+            "pub const F64_SINH_MAX_BITS: u64 = 0x4086_33CE_8FB9_F87E;\n"
+        )
+        self.assertEqual(_parse_u64_const(commented, "F64_SINH_MAX_BITS", "commented"), 0x4086_33CE_8FB9_F87E)
+        dup_src = "pub const X: u64 = 0x1;\npub const X: u64 = 0x2;\n"
+        with self.assertRaisesRegex(AssertionError, "expected exactly 1 live constant X"):
+            _parse_u64_const(dup_src, "X", "dup")
+        # Verify the three boundary constants against live host CPython libm with full diagnostics.
         for label, bits, fn in (
             ("exp", exp_max_bits, math.exp),
             ("exp2", exp2_max_bits, math.exp2),
             ("sinh", sinh_max_bits, math.sinh),
         ):
             val = struct.unpack("!d", struct.pack("!Q", bits))[0]
-            self.assertTrue(math.isfinite(fn(val)), f"{label}({val!r}) not finite")
+            try:
+                got_val = fn(val)
+            except BaseException as exc:
+                self.fail(f"{label}({val!r} / {val.hex()}): expected finite, got {exc!r}")
+            self.assertTrue(
+                math.isfinite(got_val),
+                f"{label}({val!r} / {val.hex()}): expected finite, got {got_val!r}",
+            )
             nxt = math.nextafter(val, math.inf)
-            with self.assertRaises(OverflowError, msg=f"{label}({nxt!r}) did not overflow"):
-                fn(nxt)
+            try:
+                got_nxt = fn(nxt)
+            except OverflowError:
+                pass
+            except BaseException as exc:
+                self.fail(f"{label}({nxt!r} / {nxt.hex()}): expected OverflowError, got {exc!r}")
+            else:
+                self.fail(f"{label}({nxt!r} / {nxt.hex()}): expected OverflowError, got {got_nxt!r}")
 
     def test_mixed_i64_f64_cmp_boundary(self) -> None:
         i = z3.BitVec("i", 64)
         f = z3.FP("f", F64_SORT)
-        # Lossy `cvtsi2sd(i) > f` disagrees with exact Python integer-vs-float ordering.
         i_as_f = z3.fpSignedToFP(RNE, i, F64_SORT)
         f_min = _fp_from_bits(0xC3E0_0000_0000_0000)  # -2^63
         f_max = _fp_from_bits(0x43E0_0000_0000_0000)  # +2^63
@@ -363,8 +450,21 @@ class TestZ3PrimIrRules(unittest.TestCase):
                 ),
             ),
         )
-        res, detail = self._solve(z3.fpGT(i_as_f, f) != exact_gt)
-        self.assertEqual(res, z3.sat, f"lossy i64-to-f64 compare mutant escaped: {detail}")
+        # Positive proof: lifter.rs:488-501 guard `[-2^53, 2^53]` makes `cvtsi2sd(i) > f` exact.
+        lim = 1 << 53
+        in_exact = z3.And(i >= z3.BitVecVal(-lim, 64), i <= z3.BitVecVal(lim, 64))
+        res, detail = self._solve(z3.And(in_exact, z3.fpGT(i_as_f, f) != exact_gt))
+        self.assertEqual(res, z3.unsat, f"mixed compare unsound inside [-2^53, 2^53]: {detail}")
+        # Verify fractional tie (0 > -0.5 is True) matches Python directly.
+        res, detail = self._solve(
+            z3.And(i == z3.BitVecVal(0, 64), f == _fp_from_bits(0xBFE0_0000_0000_0000), z3.Not(exact_gt))
+        )
+        self.assertEqual(res, z3.unsat, f"exact_gt failed 0 > -0.5: {detail}")
+        # Negative control: widening guard by 1 to `[-2^53 - 1, 2^53 + 1]` admits (2^53 + 1) vs float(2^53).
+        wide = z3.And(i >= z3.BitVecVal(-lim - 1, 64), i <= z3.BitVecVal(lim + 1, 64))
+        res, detail = self._solve(z3.And(wide, z3.fpGT(i_as_f, f) != exact_gt))
+        self.assertEqual(res, z3.sat, f"widened [-2^53-1, 2^53+1] mutant escaped: {detail}")
+        self.assertTrue((lim + 1) > float(lim) and not (float(lim + 1) > float(lim)))
 
 
 if __name__ == "__main__":
