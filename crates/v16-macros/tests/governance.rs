@@ -1844,6 +1844,7 @@ fn strip_c_comments_and_literals(src: &str) -> String {
             i = (j + 2).min(b.len());
         } else if matches!(b[i], b'"' | b'\'') {
             let q = b[i];
+            let lit_start = i;
             out.push(q);
             i += 1;
             while i < b.len() && b[i] != q {
@@ -1858,6 +1859,19 @@ fn strip_c_comments_and_literals(src: &str) -> String {
                     }
                     i += 1;
                 }
+            }
+            // Preserve exact `"C"` solely right after `extern ` so `extern "C"` passes while `"C++"` fails.
+            let is_extern_c_lit = q == b'"'
+                && b.get(lit_start..i.saturating_add(1).min(b.len())) == Some(b"\"C\"")
+                && out[..out.len() - 1]
+                    .trim_ascii_end()
+                    .strip_suffix(b"extern")
+                    .is_some_and(|pre| {
+                        pre.last()
+                            .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+                    });
+            if is_extern_c_lit {
+                out.push(b'C');
             }
             if i < b.len() {
                 out.push(q);
@@ -1899,7 +1913,7 @@ fn audit_header_no_fn_bodies(rel: &str, raw: &str, errors: &mut Vec<String>) {
             && (body.contains(';')
                 || body
                     .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .any(|w| w == "return"));
+                    .any(|w| matches!(w, "return" | "if" | "while" | "for" | "switch" | "do")));
         if has_stmt_expr || has_code_stmt {
             errors.push(format!(
                 "c-island[header-body]: {rel}:{}: macro code body forbidden in header",
@@ -1913,8 +1927,17 @@ fn audit_header_no_fn_bodies(rel: &str, raw: &str, errors: &mut Vec<String>) {
             match ch {
                 '{' if depth == 0 => {
                     let d = cur.trim();
-                    if d != "extern \"\"" {
-                        if d.contains('(') {
+                    if d.is_empty() {
+                        errors.push(format!(
+                            "c-island[header-body]: {rel}: K&R or bare function body forbidden in header"
+                        ));
+                        depth = 1;
+                    } else if d != "extern \"C\"" {
+                        if d.starts_with("extern ") {
+                            errors.push(format!(
+                                "c-island[header-body]: {rel}: only extern \"C\" linkage block allowed: {d}"
+                            ));
+                        } else if d.contains('(') {
                             errors.push(format!(
                                 "c-island[header-body]: {rel}: function body forbidden in header: {d}"
                             ));
@@ -1934,9 +1957,39 @@ fn audit_header_no_fn_bodies(rel: &str, raw: &str, errors: &mut Vec<String>) {
     }
 }
 
+fn has_py_internal_use(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"_Py"
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + 3;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let mut k = j;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < bytes.len() && matches!(bytes[k], b'(' | b'[' | b'*') {
+                return true;
+            }
+            let pre = body[..i].trim_end();
+            if pre
+                .strip_suffix('(')
+                .is_some_and(|p| p.trim_end().ends_with("sizeof"))
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn audit_public_c_helpers(rel: &str, raw: &str, errors: &mut Vec<String>) {
     let internal_markers = [
-        "_Py",
         "->ob_",
         "->ma_",
         "->co_",
@@ -1981,7 +2034,11 @@ fn audit_public_c_helpers(rel: &str, raw: &str, errors: &mut Vec<String>) {
                         }
                         j += 1;
                     }
-                    if let Some((before, _)) = header.split_once('(')
+                    if header.is_empty() {
+                        errors.push(format!(
+                            "c-island[public-api-in-c]: {rel}: K&R or bare function body forbidden"
+                        ));
+                    } else if let Some((before, _)) = header.split_once('(')
                         && !before.contains('=')
                         && !header.trim_start().starts_with("typedef")
                         && let Some(name) = before
@@ -1989,7 +2046,8 @@ fn audit_public_c_helpers(rel: &str, raw: &str, errors: &mut Vec<String>) {
                             .rfind(|w| !w.is_empty())
                     {
                         let body = &clean[body_start..j.saturating_sub(1)];
-                        let uses_internal = internal_markers.iter().any(|m| body.contains(m));
+                        let uses_internal = has_py_internal_use(body)
+                            || internal_markers.iter().any(|m| body.contains(m));
                         if !uses_internal && !GRANDFATHERED_PUBLIC_C_HELPERS.contains(&name) {
                             errors.push(format!(
                                 "c-island[public-api-in-c]: {rel}: `{name}` uses only public API; implement in Rust via pyo3-ffi"
@@ -2282,11 +2340,17 @@ fn ratchet_v2_and_c_island_rules() {
             "stmt_expr_mac",
             "#define V16_MAC(x) ({ int y = (x); y + 1; })\n",
         ),
+        ("extern_cpp_fn", "extern \"C++\" {\nint v16_ok(int x);\n}\n"),
+        (
+            "kr_hdr_body",
+            "int v16_kr(void *x);\nint v16_kr(x) void *x; { return 0; }\n",
+        ),
+        ("fn_mac_if", "#define V16_BAD(x) if (x) abort()\n"),
         ("fn_mac_ret", "#define V16_MAC(x) return (x);\\\n"),
     ] {
         let mut e = Vec::new();
         audit_header_no_fn_bodies("v16_py_island.h", bad_hdr, &mut e);
-        assert_eq!(e.len(), 1, "expected header-body error [{label}]: {e:?}");
+        assert!(!e.is_empty(), "expected header-body error [{label}]: {e:?}");
     }
     let mut pub_errs = Vec::new();
     audit_public_c_helpers(
@@ -2296,11 +2360,20 @@ fn ratchet_v2_and_c_island_rules() {
          int v16_pure_new(void *x) { return PyList_Size(x); }\n\
          static int sneaky_pub(void *x) { return PyList_Size(x); }\n\
          int v16_spoof(void *x) { (void)\"_Py\"; return PyList_Size(x); }\n\
+         int v16_var_spoof(void *x) { int _Py = 0; (void)_Py; return PyList_Size(x); }\n\
+         int v16_kr(x) void *x; { return PyList_Size(x); }\n\
          int v16_desync(void) { char c = '{'; (void)c; return _Py_X(); }\n\
          int v16_after(void *x) { return PyList_Size(x); }\n",
         &mut pub_errs,
     );
-    for want in ["v16_pure_new", "sneaky_pub", "v16_spoof", "v16_after"] {
+    for want in [
+        "v16_pure_new",
+        "sneaky_pub",
+        "v16_spoof",
+        "v16_var_spoof",
+        "K&R",
+        "v16_after",
+    ] {
         assert!(
             pub_errs.iter().any(|m| m.contains(want)),
             "missing public-api-in-c hit [{want}]: {pub_errs:?}"

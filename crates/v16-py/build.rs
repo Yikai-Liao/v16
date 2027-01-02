@@ -10,6 +10,7 @@ const C11_FLAGS: &[&str] = &[
     "-Wextra",
     "-Wmissing-prototypes",
     "-Wstrict-prototypes",
+    "-Wold-style-definition",
     "-Wshadow",
     "-Werror",
 ];
@@ -77,13 +78,41 @@ fn audit_header_macros(path: &Path, raw: &str) {
             && (body.contains(';')
                 || body
                     .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .any(|w| w == "return"));
+                    .any(|w| matches!(w, "return" | "if" | "while" | "for" | "switch" | "do")));
         assert!(
             !has_stmt_expr && !has_code_stmt,
             "{}:{}: macro code body forbidden in header",
             path.display(),
             idx + 1
         );
+    }
+}
+
+fn audit_no_kr_defs(path: &Path, clean: &str) {
+    let p = path.display();
+    let (mut cur, mut depth) = (String::new(), 0usize);
+    for line in clean.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        for ch in line.chars().chain(['\n']) {
+            match ch {
+                '{' if depth == 0 => {
+                    let d = cur.trim();
+                    assert!(
+                        !d.is_empty(),
+                        "{p}: K&R or bare function body forbidden in c_island/"
+                    );
+                    if d != "extern \"C\"" {
+                        depth = 1;
+                    }
+                    cur.clear();
+                }
+                '{' => depth += 1,
+                '}' if depth > 0 => depth -= 1,
+                '}' => cur.clear(),
+                ';' if depth == 0 => cur.clear(),
+                _ if depth == 0 => cur.push(ch),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -108,7 +137,15 @@ fn audit_header_prototypes(path: &Path, clean: &str) {
             match ch {
                 '{' if depth == 0 => {
                     let d = cur.trim();
+                    assert!(
+                        !d.is_empty(),
+                        "{p}: K&R or bare function body forbidden in header"
+                    );
                     if d != "extern \"C\"" {
+                        assert!(
+                            !d.starts_with("extern "),
+                            "{p}: only extern \"C\" linkage block allowed: {d}"
+                        );
                         assert!(
                             !d.contains('('),
                             "{p}: function body forbidden in header: {d}"
@@ -191,6 +228,8 @@ fn audit_c_island(dir: &Path, allowed_c_name: &str) {
         if is_hdr {
             audit_header_macros(&path, &raw);
             audit_header_prototypes(&path, &clean);
+        } else {
+            audit_no_kr_defs(&path, &clean);
         }
     }
 }

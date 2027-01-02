@@ -698,6 +698,31 @@ def _check_static_mutations(tmp: Path) -> int:
             "c-island[public-api-in-c]",
             {"crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n", "crates/v16-py/c_island/py315.c": "int v16_d(void) { char c = '{'; (void)c; return _Py_X(); }\nint v16_y(void *x) { return PyList_Size(x); }\n"},
         ),
+        (
+            "c-island-kr-header-body",
+            "c-island[header-body]",
+            {"crates/v16-py/c_island/v16_py_island.h": "int v16_kr(void *x);\nint v16_kr(x) void *x; { return 0; }\n", "crates/v16-py/c_island/py315.c": "int v16_y(void) { return _Py_X(); }\n"},
+        ),
+        (
+            "c-island-kr-public-api",
+            "c-island[public-api-in-c]",
+            {"crates/v16-py/c_island/v16_py_island.h": "int v16_kr(void *x);\n", "crates/v16-py/c_island/py315.c": "int v16_kr(x) void *x; { return PyList_Size(x); }\n"},
+        ),
+        (
+            "c-island-extern-cpp-hdr",
+            "c-island[header-body]",
+            {"crates/v16-py/c_island/v16_py_island.h": 'extern "C++" {\nint v16_y(void);\n}\n', "crates/v16-py/c_island/py315.c": "int v16_y(void) { return _Py_X(); }\n"},
+        ),
+        (
+            "c-island-macro-if-hdr",
+            "c-island[header-body]",
+            {"crates/v16-py/c_island/v16_py_island.h": "#define V16_BAD(x) if (x) abort()\n", "crates/v16-py/c_island/py315.c": "int v16_y(void) { return _Py_X(); }\n"},
+        ),
+        (
+            "c-island-py-var-spoof",
+            "c-island[public-api-in-c]",
+            {"crates/v16-py/c_island/v16_py_island.h": "int v16_y(void);\n", "crates/v16-py/c_island/py315.c": "int v16_y(void *x) { int _Py = 0; (void)_Py; return PyList_Size(x); }\n"},
+        ),
     ]
     for name, expected, overrides in static_cases:
         d = tmp / f"static_{name}"
@@ -1664,10 +1689,24 @@ def _check_approvals(tmp: Path) -> int:
         (0, None, "invalid JSON"),
     ):
         payload = json.dumps(response) if response is not None else "not JSON"
+        all_zero = json.dumps(
+            {
+                m: 0
+                for m in (
+                    "v16-codepool",
+                    "v16-macros",
+                    "v16-ir",
+                    "v16-codegen",
+                    "v16-py/rust",
+                    "v16-py/c_island",
+                    "stdlib_math",
+                )
+            }
+        )
         stub_src = (
             "import sys\n"
             "if '--measure-git-sloc' in sys.argv:\n"
-            "    print('{}')\n"
+            f"    print({all_zero!r})\n"
             "    raise SystemExit(0)\n"
             f"print({payload!r})\n"
             f"raise SystemExit({rc})\n"
@@ -2400,14 +2439,25 @@ def _check_sloc_council(tmp: Path) -> int:
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "test: consumer PR diff")
     consumer_head = _git(repo, "rev-parse", "HEAD")
+    base_sloc = {
+        "v16-codepool": 0,
+        "v16-macros": 0,
+        "v16-ir": 0,
+        "v16-codegen": 0,
+        "v16-py/rust": 0,
+        "v16-py/c_island": 0,
+        "stdlib_math": 0,
+    }
     sloc_over_file = tmp / "sloc_over.json"
-    sloc_over_file.write_text(json.dumps({"v16-py/rust": 410}), encoding="utf-8")
+    sloc_over_file.write_text(json.dumps(dict(base_sloc, **{"v16-py/rust": 410})), encoding="utf-8")
     sloc_cap_file = tmp / "sloc_cap.json"
-    sloc_cap_file.write_text(json.dumps({"v16-py/rust": 460}), encoding="utf-8")
+    sloc_cap_file.write_text(json.dumps(dict(base_sloc, **{"v16-py/rust": 460})), encoding="utf-8")
     sloc_unauth_file = tmp / "sloc_unauth.json"
-    sloc_unauth_file.write_text(json.dumps({"v16-ir": 210}), encoding="utf-8")
+    sloc_unauth_file.write_text(json.dumps(dict(base_sloc, **{"v16-ir": 210})), encoding="utf-8")
     sloc_ok_file = tmp / "sloc_ok.json"
-    sloc_ok_file.write_text(json.dumps({"v16-py/rust": 340}), encoding="utf-8")
+    sloc_ok_file.write_text(json.dumps(dict(base_sloc, **{"v16-py/rust": 340})), encoding="utf-8")
+    sloc_partial_file = tmp / "sloc_partial.json"
+    sloc_partial_file.write_text(json.dumps({"v16-py/rust": 340}), encoding="utf-8")
 
     def run_s2(pr_n: int, outcome: str, sloc_p: Path) -> tuple[int, dict]:
         proc = subprocess.run(
@@ -2426,6 +2476,7 @@ def _check_sloc_council(tmp: Path) -> int:
         ("stage2-wrong-pr-rejected", 99, "approved", sloc_over_file, "[sloc-grant]"),
         ("stage2-over-grant-to-rejected", 42, "approved", sloc_cap_file, "[sloc-grant]"),
         ("stage2-unauth-module-rejected", 42, "approved", sloc_unauth_file, "[sloc-grant]"),
+        ("stage2-partial-sloc-json-rejected", 42, "approved", sloc_partial_file, "[ratchet]"),
         ("stage2-valid-approved-ok", 42, "approved", sloc_over_file, None),
         ("stage2-under-perm-no-label-ok", 99, "unapproved", sloc_ok_file, None),
     ):
@@ -2487,6 +2538,76 @@ def _check_sloc_council(tmp: Path) -> int:
     if rc != 0:
         raise AssertionError(f"synchronize with {OUTCOME_LABEL} failed unexpectedly: {rc} {out}")
     print("PASS [stage2-synchronize-revokes-outcome-label] -> revoked")
+    passed += 1
+
+    # P1-A / P2-2 / P2-3e regressions on --measure-git-sloc and strict JSON parsing.
+    ir_grant = ratchet({"sloc_council": {
+        "stage": 1, "consumer_pr": 42, "base_sha": base[:12],
+        "changes": {"v16-ir": {"from": 200, "to": 450}},
+        "buy_before_build_check": "reused crates",
+        "expected_outcomes": [{"metric": "tier2_geomean", "target": ">=1.20x", "witness": "bench"}],
+        "rationale": "ir grant", "evidence": "bench",
+        "reviewers": [
+            {"family": "openai", "model": "gpt-6.3-astra", "verdict": "approved"},
+            {"family": "anthropic", "model": "claude-opus-5", "verdict": "approved"},
+        ],
+    }})
+    _git(repo, "checkout", "-q", "-B", "ir-grant-base", base)
+    _write_tree(repo, ir_grant)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: seed IR Grant")
+    ir_grant_base = _git(repo, "rev-parse", "HEAD")
+    hidden_body = "".join(f"pub fn h{i}() -> u32 {{ {i} }}\n" for i in range(210))
+    for p1a_name, ir_src, want_err in (
+        ("macro-strip-cfg-test", f"emit_prod!(#[cfg(test)] mod hidden_prod {{\n{hidden_body}}});\n", "[sloc-grant]"),
+        ("fn-body-cfg-test", f"pub fn live() -> u32 {{\n#[cfg(test)]\nmod inner_h {{\n{hidden_body}}}\n0\n}}\n", "[sloc-grant]"),
+        ("cfg-test-unclosed-brace", "#[cfg(test)]\nmod bad {\npub fn x() -> u32 { 1 }\n", "anti-magic[sloc-parse]"),
+    ):
+        _git(repo, "checkout", "-q", "-B", p1a_name, ir_grant_base)
+        _write_tree(repo, {"crates/v16-ir/src/lib.rs": "// SPDX-License-Identifier: MIT\n" + ir_src})
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", f"test: {p1a_name}")
+        p1a_head = _git(repo, "rev-parse", "HEAD")
+        rc_p1a, rep_p1a = _run_guard_diff(repo, ir_grant_base, p1a_head, approval="unapproved")
+        if rc_p1a == 0 or not any(want_err in str(x) for x in rep_p1a.get("violations", [])):
+            raise AssertionError(f"MISS [{p1a_name}]: want={want_err} rc={rc_p1a} rep={rep_p1a}")
+        print(f"PASS [{p1a_name}] -> {want_err}")
+        passed += 1
+
+    # C quote-parity check inside --measure-git-sloc (`char q = '"';` must not eat trailing lines).
+    _git(repo, "checkout", "-q", "-B", "c-quote-parity", base)
+    _write_tree(repo, {
+        "crates/v16-py/c_island/v16_py_island.h": "int v16_q(void);\n",
+        "crates/v16-py/c_island/py315.c": (
+            'int v16_q(void) {\nchar q = \'"\';\n(void)q;\n'
+            'const char *s = "/*";\nreturn _Py_X(s);\n}\n'
+        ),
+    })
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: c quote parity")
+    cq_head = _git(repo, "rev-parse", "HEAD")
+    cq_proc = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT), "--git-dir", str(repo), "--measure-git-sloc", "--head", cq_head],
+        capture_output=True, text=True, check=False,
+    )
+    cq_mods = json.loads(cq_proc.stdout) if cq_proc.returncode == 0 else {}
+    if cq_proc.returncode != 0 or cq_mods.get("v16-py/c_island") != 7:
+        raise AssertionError(f"MISS [c-quote-parity]: rc={cq_proc.returncode} out={cq_proc.stdout!r} err={cq_proc.stderr!r}")
+    print("PASS [c-quote-parity] -> v16-py/c_island=7")
+    passed += 1
+
+    # Duplicate JSON key in bench/ratchet.json rejected by _json_loads_strict.
+    _git(repo, "checkout", "-q", "-B", "ratchet-dup-key-rejected", base)
+    raw_ok = ratchet({})["bench/ratchet.json"]
+    dup_json = raw_ok.replace('"max_core_sloc":', '"max_core_sloc": 99999, "max_core_sloc":', 1)
+    _write_tree(repo, {"bench/ratchet.json": dup_json})
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: dup key ratchet")
+    dup_head = _git(repo, "rev-parse", "HEAD")
+    rc_dup, rep_dup = _run_guard_diff(repo, base, dup_head, approval="approved")
+    if rc_dup == 0 or not any("duplicate JSON key" in str(x) for x in rep_dup.get("violations", [])):
+        raise AssertionError(f"MISS [ratchet-dup-key-rejected]: rc={rc_dup} rep={rep_dup}")
+    print("PASS [ratchet-dup-key-rejected] -> [ratchet] duplicate JSON key")
     passed += 1
 
     # Settlement tests (Grant -> null, verifying actual_sloc against git-measured merged_sha).

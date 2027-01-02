@@ -142,7 +142,6 @@ GRANDFATHERED_PUBLIC_C_HELPERS = frozenset({
     "vectorcall_trampoline",
 })
 _C_INTERNAL_MARKERS = (
-    "_Py",
     "->ob_",
     "->ma_",
     "->co_",
@@ -154,6 +153,12 @@ _C_INTERNAL_MARKERS = (
     "->m_ml",
     "DK_",
     "PY_GIL_DISABLED",
+)
+_PY_INTERNAL_USE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])_Py[A-Za-z0-9_]*\s*[\(\[\*]|sizeof\s*\(\s*_Py[A-Za-z0-9_]*\s*\)"
+)
+_RUST_MOD_HDR_RE = re.compile(
+    r"^(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*$"
 )
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _OUTCOME_KEYS = frozenset({"metric", "target", "witness"})
@@ -305,6 +310,48 @@ def _nonempty_str_or_list(val: object) -> bool:
     )
 
 
+def _json_loads_strict(text: str):
+    import json
+
+    def _no_dups(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, val in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = val
+        return out
+
+    return json.loads(text, object_pairs_hook=_no_dups)
+
+
+def _strip_c_comments_only(src: str) -> str:
+    """Strip C // and /* */ comments while respecting both \"...\" and '...' literals."""
+    out: list[str] = []
+    i, n = 0, len(src)
+    while i < n:
+        c = src[i]
+        if src[i : i + 2] == "//":
+            j = src.find("\n", i)
+            i = n if j < 0 else j
+        elif src[i : i + 2] == "/*":
+            j = src.find("*/", i + 2)
+            seg = src[i:] if j < 0 else src[i:j]
+            out.append(" " + "\n" * seg.count("\n"))
+            i = n if j < 0 else j + 2
+        elif c in ('"', "'"):
+            q = c
+            start = i
+            i += 1
+            while i < n and src[i] != q:
+                i += 2 if src[i] == "\\" and i + 1 < n else 1
+            i = min(n, i + 1)
+            out.append(src[start:i])
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def _strip_c_comments_and_literals(src: str) -> str:
     out: list[str] = []
     i, n = 0, len(src)
@@ -320,6 +367,7 @@ def _strip_c_comments_and_literals(src: str) -> str:
             i = n if j < 0 else j + 2
         elif c in ('"', "'"):
             q = c
+            lit_start = i
             out.append(q)
             i += 1
             while i < n and src[i] != q:
@@ -331,6 +379,13 @@ def _strip_c_comments_and_literals(src: str) -> str:
                     if src[i] == "\n":
                         out.append("\n")
                     i += 1
+            # Preserve exact "C" only right after `extern ` so extern "C" passes while "C++" fails.
+            if q == '"' and src[lit_start : min(n, i + 1)] == '"C"':
+                pre = "".join(out[:-1]).rstrip()
+                if pre.endswith("extern") and (
+                    len(pre) == 6 or not (pre[-7].isalnum() or pre[-7] == "_")
+                ):
+                    out.append("C")
             if i < n:
                 out.append(q)
                 i += 1
@@ -355,7 +410,7 @@ def _audit_c_island_header_bodies(src: str, rel: str) -> list[str]:
         is_fn_like = "(" in body and not any(ch.isspace() for ch in body.split("(", 1)[0])
         has_stmt_expr = "({" in body or "{" in body
         has_code_stmt = is_fn_like and (
-            ";" in body or bool(re.search(r"\breturn\b", body))
+            ";" in body or bool(re.search(r"\b(?:return|if|while|for|switch|do)\b", body))
         )
         if has_stmt_expr or has_code_stmt:
             errs.append(f"c-island[header-body]: {rel}:{idx}: macro code body forbidden in header")
@@ -368,8 +423,17 @@ def _audit_c_island_header_bodies(src: str, rel: str) -> list[str]:
             if ch == "{":
                 if depth == 0:
                     decl = "".join(cur).strip()
-                    if decl != 'extern ""':
-                        if "(" in decl:
+                    if not decl:
+                        errs.append(
+                            f"c-island[header-body]: {rel}: K&R or bare function body forbidden in header"
+                        )
+                        depth = 1
+                    elif decl != 'extern "C"':
+                        if decl.startswith("extern "):
+                            errs.append(
+                                f'c-island[header-body]: {rel}: only extern "C" linkage block allowed: {decl}'
+                            )
+                        elif "(" in decl:
                             errs.append(
                                 f"c-island[header-body]: {rel}: function body forbidden in header: {decl}"
                             )
@@ -406,12 +470,19 @@ def _audit_public_c_helpers(src: str, rel: str) -> list[str]:
                     elif clean[j] == "}":
                         bd -= 1
                     j += 1
-                if "(" in hdr and "=" not in hdr.split("(", 1)[0] and not hdr.lstrip().startswith("typedef"):
+                if not hdr:
+                    errs.append(
+                        f"c-island[public-api-in-c]: {rel}: K&R or bare function body forbidden"
+                    )
+                elif "(" in hdr and "=" not in hdr.split("(", 1)[0] and not hdr.lstrip().startswith("typedef"):
                     toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", hdr.split("(", 1)[0])
                     if toks:
                         name = toks[-1]
                         body = clean[i + 1 : max(i + 1, j - 1)]
-                        if not any(m in body for m in _C_INTERNAL_MARKERS) and name not in GRANDFATHERED_PUBLIC_C_HELPERS:
+                        uses_internal = bool(_PY_INTERNAL_USE_RE.search(body)) or any(
+                            m in body for m in _C_INTERNAL_MARKERS
+                        )
+                        if not uses_internal and name not in GRANDFATHERED_PUBLIC_C_HELPERS:
                             errs.append(
                                 f"c-island[public-api-in-c]: {rel}: `{name}` uses only public API; implement in Rust via pyo3-ffi"
                             )
@@ -507,7 +578,7 @@ def _audit_c_island_tree(git_dir: str, rev: str) -> tuple[list[str], int | None]
             continue
         seen.add(fname)
         src = _git_show(git_dir, rev, rel)
-        c_lines += sum(1 for ln in _strip_comments(src).splitlines() if ln.strip())
+        c_lines += sum(1 for ln in _strip_c_comments_only(src).splitlines() if ln.strip())
         if fname == "v16_py_island.h":
             errs.extend(_audit_c_island_header_bodies(src, rel))
         else:
@@ -537,43 +608,83 @@ def _rust_prod_code_lines(src: str, rel: str) -> tuple[int, str | None]:
     lines = nocmt.splitlines()
     excl_lines: set[int] = set()
     attrs = list(_iter_rust_attrs(clean, inner=False))
-    for idx_a, (start, end, _bs, _be, body) in enumerate(attrs):
-        if body.replace(" ", "").replace("\t", "").replace("\n", "") != "cfg(test)":
+    attr_by_start = {a[0]: i for i, a in enumerate(attrs)}
+    paren_d, bracket_d = 0, 0
+    brace_stack: list[bool] = []
+    hdr_buf: list[str] = []
+    i, n = 0, len(clean)
+    # Build contiguous outer attribute groups and exclude only #[cfg(test)] mod items at module scope.
+    group_end_at: dict[int, tuple[int, int, bool]] = {}
+    idx_a = 0
+    while idx_a < len(attrs):
+        g_start = attrs[idx_a][0]
+        g_end = attrs[idx_a][1]
+        bodies = [attrs[idx_a][4].strip()]
+        idx_b = idx_a + 1
+        while idx_b < len(attrs) and not clean[g_end : attrs[idx_b][0]].strip():
+            g_end = attrs[idx_b][1]
+            bodies.append(attrs[idx_b][4].strip())
+            idx_b += 1
+        has_cfg_test = any(b.replace(" ", "").replace("\t", "").replace("\n", "") == "cfg(test)" for b in bodies)
+        all_inert = all(
+            b.replace(" ", "").replace("\t", "").replace("\n", "") == "cfg(test)"
+            or b.startswith(("doc", "allow("))
+            for b in bodies
+        )
+        group_end_at[g_start] = (g_end, idx_b, has_cfg_test and all_inert)
+        idx_a = idx_b
+    pending_cfg_test_start: int | None = None
+    while i < n:
+        if i in attr_by_start:
+            g_end, _next_idx, is_cfg_test = group_end_at.get(i, (attrs[attr_by_start[i]][1], 0, False))
+            if paren_d == 0 and bracket_d == 0 and all(brace_stack) and is_cfg_test:
+                pending_cfg_test_start = i
+            i = g_end
             continue
-        # Only exclude when every contiguous sibling outer attr is inert (doc/allow/cfg(test)).
-        pos = end
-        group_start = start
-        ok_inert = True
-        j = idx_a - 1
-        while j >= 0 and not clean[attrs[j][1] : start if j == idx_a - 1 else attrs[j + 1][0]].strip():
-            sib = attrs[j][4].strip()
-            if not (sib == "cfg(test)" or sib.startswith(("doc", "allow("))):
-                ok_inert = False
-                break
-            group_start = attrs[j][0]
-            j -= 1
-        k = idx_a + 1
-        while k < len(attrs) and not clean[pos : attrs[k][0]].strip():
-            sib = attrs[k][4].strip()
-            if not (sib == "cfg(test)" or sib.startswith(("doc", "allow("))):
-                ok_inert = False
-                break
-            pos = attrs[k][1]
-            k += 1
-        if not ok_inert:
-            continue
-        while pos < len(clean) and clean[pos].isspace():
-            pos += 1
-        kw = clean[pos : pos + 64]
-        if kw.startswith(("mod ", "pub mod ", "pub(crate) mod ", "pub(super) mod ")):
-            bopen = clean.find("{", pos)
-            semi = clean.find(";", pos)
-            if bopen != -1 and (semi == -1 or bopen < semi):
-                bclose = _rust_brace_close(clean, bopen)
-                if bclose != -1:
-                    ln_s = clean.count("\n", 0, group_start) + 1
+        ch = clean[i]
+        if ch == "(":
+            paren_d += 1
+        elif ch == ")":
+            paren_d = max(0, paren_d - 1)
+        elif ch == "[":
+            bracket_d += 1
+        elif ch == "]":
+            bracket_d = max(0, bracket_d - 1)
+        elif ch == ";":
+            if paren_d == 0 and bracket_d == 0:
+                hdr_buf.clear()
+                pending_cfg_test_start = None
+        elif ch == "{":
+            if paren_d == 0 and bracket_d == 0 and all(brace_stack):
+                hdr = "".join(hdr_buf).strip()
+                is_mod = bool(_RUST_MOD_HDR_RE.match(hdr))
+                if is_mod and pending_cfg_test_start is not None:
+                    bclose = _rust_brace_close(clean, i)
+                    if bclose >= n:
+                        return 0, f"anti-magic[sloc-parse] {rel}: unclosed brace in #[cfg(test)] mod"
+                    ln_s = clean.count("\n", 0, pending_cfg_test_start) + 1
                     ln_e = clean.count("\n", 0, bclose) + 1
                     excl_lines.update(range(ln_s, ln_e + 1))
+                    hdr_buf.clear()
+                    pending_cfg_test_start = None
+                    i = bclose + 1
+                    continue
+                brace_stack.append(is_mod)
+            else:
+                brace_stack.append(False)
+            hdr_buf.clear()
+            pending_cfg_test_start = None
+        elif ch == "}":
+            if brace_stack:
+                brace_stack.pop()
+            if paren_d == 0 and bracket_d == 0:
+                hdr_buf.clear()
+                pending_cfg_test_start = None
+        elif paren_d == 0 and bracket_d == 0 and all(brace_stack):
+            hdr_buf.append(ch)
+        i += 1
+    if brace_stack:
+        return 0, f"anti-magic[sloc-parse] {rel}: unclosed brace at EOF"
     return sum(1 for ln_no, ln in enumerate(lines, 1) if ln_no not in excl_lines and ln.strip()), None
 
 
@@ -603,7 +714,8 @@ def _measure_module_sloc_from_git(git_dir: str, rev: str) -> tuple[dict[str, int
             if err is not None:
                 errs.append(err)
                 continue
-            if rel.endswith("/stdlib_math.rs") or "/src/stdlib/" in rel:
+            fname = parts[-1]
+            if (fname.startswith("stdlib_") and fname.endswith(".rs")) or "/src/stdlib/" in rel:
                 mods["stdlib_math"] += count
             else:
                 key = "v16-py/rust" if cname == "v16-py" else cname
@@ -611,7 +723,7 @@ def _measure_module_sloc_from_git(git_dir: str, rev: str) -> tuple[dict[str, int
                     mods[key] += count
         elif cname == "v16-py" and parts[2] == "c_island" and len(parts) == 4 and parts[3] in ALLOWED_C_ISLAND_FILES:
             src = _git_show(git_dir, rev, rel)
-            mods["v16-py/c_island"] += sum(1 for ln in _strip_comments(src).splitlines() if ln.strip())
+            mods["v16-py/c_island"] += sum(1 for ln in _strip_c_comments_only(src).splitlines() if ln.strip())
     return mods, errs
 
 
@@ -763,12 +875,16 @@ def _validate_grant_settlement(
     if not isinstance(msha, str) or not _HEX_SHA_RE.fullmatch(msha):
         return f"settlement merged_sha {msha!r} must be lowercase hex SHA"
     measured: dict[str, int] | None = None
+    mb_measured: dict[str, int] | None = None
     if git_dir is not None and mb is not None:
         if not _is_git_ancestor(git_dir, msha, mb):
             return f"settlement merged_sha {msha!r} is not an ancestor of merge-base {mb[:12]}"
         measured, m_errs = _measure_module_sloc_from_git(git_dir, msha)
         if m_errs:
             return f"settlement could not measure merged_sha {msha!r}: {m_errs[0]}"
+        mb_measured, mb_errs = _measure_module_sloc_from_git(git_dir, mb)
+        if mb_errs:
+            return f"settlement could not measure merge-base {mb[:12]}: {mb_errs[0]}"
     changes = grant.get("changes", {})
     actual = st.get("actual_sloc")
     if not isinstance(actual, dict) or set(actual.keys()) != set(changes.keys()):
@@ -781,7 +897,12 @@ def _validate_grant_settlement(
             return (
                 f"settlement actual_sloc[{mod}] {act} != git-measured {measured[mod]} at {msha[:12]}"
             )
-        want_cap = max(ch["from"], measured[mod] if measured is not None else act)
+        eff_actual = (
+            min(measured[mod], mb_measured[mod])
+            if measured is not None and mb_measured is not None
+            else (measured[mod] if measured is not None else act)
+        )
+        want_cap = max(ch["from"], eff_actual)
         if nj_caps[mod] != want_cap:
             return f"settlement module_caps[{mod}] {nj_caps[mod]} != max(from, actual) {want_cap} (unused slack not burned)"
     for mod in ALL_MODULES:
@@ -810,8 +931,13 @@ def _check_module_sloc_against_caps(
     council_outcome_approved: bool,
 ) -> list[str]:
     errs: list[str] = []
+    if set(head_module_sloc.keys()) != set(ALL_MODULES):
+        missing = sorted(set(ALL_MODULES) - set(head_module_sloc.keys()))
+        extra = sorted(set(head_module_sloc.keys()) - set(ALL_MODULES))
+        return [f"[ratchet] head_module_sloc keys mismatch (missing={missing}, extra={extra})"]
     for mod, used in sorted(head_module_sloc.items()):
-        if mod not in base_caps or not _is_exact_int(used):
+        if not _is_exact_int(used) or used < 0:
+            errs.append(f"[ratchet] invalid head_module_sloc[{mod}]: {used!r}")
             continue
         cap = base_caps[mod]
         if used <= cap:
@@ -2505,8 +2631,8 @@ def check_diff(
             v.extend(_audit_charter_diff(np, show(mb, op), show(head, np)))
         if "bench/ratchet.json" in (op, np) and is_mod:
             try:
-                oj, nj = json.loads(show(mb, op)), json.loads(show(head, np))
-            except json.JSONDecodeError as exc:
+                oj, nj = _json_loads_strict(show(mb, op)), _json_loads_strict(show(head, np))
+            except (json.JSONDecodeError, ValueError) as exc:
                 v.append(f"[ratchet] invalid JSON in bench/ratchet.json: {exc}")
             else:
                 if oj.get("schema") == "v16.ratchet.v2" or nj.get("schema") == "v16.ratchet.v2":
@@ -2631,7 +2757,7 @@ def check_diff(
                         elif not is_refactor and nv < os_[fk]:
                             v.append(f"[ratchet] lowered/invalid {sec}.{fk} without refactor+phase")
 
-    c_errs, git_c_lines = _audit_c_island_tree(git_dir, head)
+    c_errs, _ = _audit_c_island_tree(git_dir, head)
     v.extend(c_errs)
     try:
         base_ratchet = json.loads(show(mb, "bench/ratchet.json"))
@@ -2646,12 +2772,11 @@ def check_diff(
         if b_err is None and b_caps is not None:
             if head_module_sloc is not None:
                 measured = dict(head_module_sloc)
+                m_errs: list[str] = []
             else:
                 measured, m_errs = _measure_module_sloc_from_git(git_dir, head)
                 v.extend(m_errs)
-            if git_c_lines is not None and "v16-py/c_island" not in measured:
-                measured["v16-py/c_island"] = git_c_lines
-            if measured:
+            if not m_errs or head_module_sloc is not None:
                 v.extend(
                     _check_module_sloc_against_caps(
                         measured,
