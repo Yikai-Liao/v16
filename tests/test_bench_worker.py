@@ -238,6 +238,200 @@ class TestBenchWorker(unittest.TestCase):
         self.assertIs(res_ok["ok"], True, f"one clean witness rejected: {res_ok}")
         self.assertEqual(res_ok["compiled_kernels"], ["k_clean"])
 
+    def test_schema_extension_reports_honest_pct(self) -> None:
+        """Schema extensions import cleanly, report unmapped names, and reject stale maps."""
+        op_rs = (REPO_ROOT / "crates/v16-ir/src/op.rs").read_text(encoding="utf-8")
+        rep_rs = (REPO_ROOT / "crates/v16-ir/src/rep.rs").read_text(encoding="utf-8")
+        idx_op = op_rs.index("define_ops!")
+        end_op = op_rs.index("\n}", idx_op)
+        extra_op = op_rs[:end_op] + "\n    ExtraOp { x: u32 }, category: Pure," + op_rs[end_op:]
+        idx_rep = rep_rs.index("pub enum ValType")
+        end_rep = rep_rs.index("}", idx_rep)
+        extra_rep = rep_rs[:end_rep] + "    Obj,\n" + rep_rs[end_rep:]
+        stale_op = op_rs.replace("    Cast {", "    RemovedCast {", 1)
+        stale_rep = rep_rs.replace("    Bool,", "    RemovedBool,", 1)
+
+        def run_schema_probe(new_op: str, new_rep: str) -> subprocess.CompletedProcess[str]:
+            script = textwrap.dedent(f"""\
+                import json, pathlib, sys
+                orig_read = pathlib.Path.read_text
+                op_path = pathlib.Path({str(REPO_ROOT / 'crates/v16-ir/src/op.rs')!r}).resolve()
+                rep_path = pathlib.Path({str(REPO_ROOT / 'crates/v16-ir/src/rep.rs')!r}).resolve()
+                overrides = {{op_path: {new_op!r}, rep_path: {new_rep!r}}}
+                def patched_read(self, *args, **kwargs):
+                    res = self.resolve()
+                    if res in overrides:
+                        return overrides[res]
+                    return orig_read(self, *args, **kwargs)
+                pathlib.Path.read_text = patched_read
+                sys.path.insert(0, {str(BENCH_PY_DIR)!r})
+                sys.path.insert(0, {str(REPO_ROOT / 'bench/tools')!r})
+                import audit_conformance
+                print(json.dumps(audit_conformance.coverage()))
+            """)
+            return subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=str(REPO_ROOT),
+                env=_clean_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        proc_op = run_schema_probe(extra_op, rep_rs)
+        self.assertEqual(proc_op.returncode, 0, proc_op.stderr)
+        cov_op = json.loads(proc_op.stdout)
+        self.assertEqual((cov_op["prim_ops"], cov_op["val_reps"]), (8, 3))
+        self.assertEqual(cov_op["unmapped_ops"], ["ExtraOp"])
+        self.assertEqual(cov_op["unmapped_reps"], [])
+        self.assertEqual(cov_op["coverage_percent"], 90.9)
+
+        proc_rep = run_schema_probe(op_rs, extra_rep)
+        self.assertEqual(proc_rep.returncode, 0, proc_rep.stderr)
+        cov_rep = json.loads(proc_rep.stdout)
+        self.assertEqual((cov_rep["prim_ops"], cov_rep["val_reps"]), (7, 4))
+        self.assertEqual(cov_rep["unmapped_ops"], [])
+        self.assertEqual(cov_rep["unmapped_reps"], ["obj"])
+        self.assertEqual(cov_rep["coverage_percent"], 90.9)
+
+        proc_stale_op = run_schema_probe(stale_op, rep_rs)
+        self.assertNotEqual(proc_stale_op.returncode, 0)
+        self.assertIn("Unknown PrimOp(s)", proc_stale_op.stderr)
+        self.assertIn("Cast", proc_stale_op.stderr)
+
+        proc_stale_rep = run_schema_probe(op_rs, stale_rep)
+        self.assertNotEqual(proc_stale_rep.returncode, 0)
+        self.assertIn("Unknown ValType(s)", proc_stale_rep.stderr)
+        self.assertIn("bool", proc_stale_rep.stderr)
+
+    def test_obligation_and_box_diagnostics(self) -> None:
+        """Broken obligation maps and loop Box rows name exact keys, IDs, and rows."""
+        sys.path.insert(0, str(REPO_ROOT / "bench/tools"))
+        try:
+            import audit_conformance
+        finally:
+            sys.path.pop(0)
+
+        empty_map = dict(_registry.PRIM_OBLIGATION_MAP)
+        empty_map[("Param", "i64")] = ()
+        with mock.patch.object(audit_conformance, "PRIM_OBLIGATION_MAP", empty_map):
+            with self.assertRaisesRegex(AssertionError, r"\('Param', 'i64'\).*empty"):
+                audit_conformance.coverage()
+
+        typo_map = dict(_registry.PRIM_OBLIGATION_MAP)
+        typo_map[("Cast", "f64")] = ("scalar_algebra/typo_case",)
+        with mock.patch.object(audit_conformance, "PRIM_OBLIGATION_MAP", typo_map):
+            with self.assertRaisesRegex(AssertionError, r"\('Cast', 'f64'\).*scalar_algebra/typo_case"):
+                audit_conformance.coverage()
+
+        reg_src = (REPO_ROOT / "bench/python/suites/_registry.py").read_text(encoding="utf-8")
+        reg_typo = reg_src.replace(
+            "('Cast', 'f64'): ('scalar_algebra/libm_frame_pure/pr_core@serial',),",
+            "('Cast', 'f64'): ('scalar_algebra/typo_case',),",
+            1,
+        )
+        reg_empty = reg_src.replace(
+            "('Param', 'i64'): ('scalar_algebra/int64_multiword_mix/pr_core@serial',),",
+            "('Param', 'i64'): (),",
+            1,
+        )
+        for patched, needle in ((reg_typo, "scalar_algebra/typo_case"), (reg_empty, "empty")):
+            script = (
+                f"import sys; sys.path.insert(0, {str(BENCH_PY_DIR)!r})\n"
+                "ns = {'__file__': " + repr(str(REPO_ROOT / "bench/python/suites/_registry.py")) + ", '__name__': 'suites._registry'}\n"
+                f"exec({patched!r}, ns)\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=str(REPO_ROOT),
+                env=_clean_env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(needle, proc.stderr)
+
+        row = {"id": 7, "op": "Box", "args": [1]}
+        with self.assertRaisesRegex(AssertionError, r"test_loop.*'Box'.*'id': 7"):
+            audit_conformance.assert_no_loop_box_unbox([row], "test_loop")
+
+    def test_safepoint_rejects_entry_observer(self) -> None:
+        """Entry-time monitoring observer must fail both while and for safepoint checks."""
+        import v16
+        from v16 import debug
+
+        sys.path.insert(0, str(REPO_ROOT / "bench/tools"))
+        try:
+            import audit_conformance
+        finally:
+            sys.path.pop(0)
+
+        v16.enable(warmup=2)
+        try:
+            # Define targets after importing/enabling v16 so FUNC_EV_CREATE attaches the hook.
+            def spin_while(n: int) -> int:
+                i = 0
+                acc = 1
+                while i < n:
+                    acc = (acc + i) ^ 3
+                    i += 1
+                return acc
+
+            def spin_for(n: int) -> int:
+                acc = 1
+                for i in range(n):
+                    acc = (acc + i) ^ 3
+                return acc
+
+            for fn, label in ((spin_while, "spin_while"), (spin_for, "spin_for")):
+                # Compile natively first, then reserve a tool ID before worker entry
+                # so py315.c diverts the worker call into stock Python.
+                for _ in range(4):
+                    fn(32)
+                sys.monitoring.use_tool_id(sys.monitoring.OPTIMIZER_ID, "entry-observer-probe")
+                try:
+                    with self.assertRaisesRegex(AssertionError, "cutpoint_hits delta=0"):
+                        audit_conformance._check_async_monitoring_interrupt(v16, debug, fn, label)
+                finally:
+                    sys.monitoring.free_tool_id(sys.monitoring.OPTIMIZER_ID)
+            audit_conformance.verify_live_safepoint_poll(v16, debug)
+        finally:
+            v16.disable()
+
+    def test_live_coverage_rejects_dry_run_only(self) -> None:
+        """Dry-run IR containing Cast must not satisfy live PrimIR coverage checks."""
+        import v16
+        from v16 import debug
+
+        sys.path.insert(0, str(REPO_ROOT / "bench/tools"))
+        try:
+            import audit_conformance
+        finally:
+            sys.path.pop(0)
+
+        caps = _registry.BuildCapabilityContext.detect(v16)
+        six_ops = ["Param", "Constant", "Unary", "Binary", "Compare", "SafepointPoll"]
+        seven_ops = six_ops + ["Cast"]
+        before = {"compiled": True, "native_ok_returns": 1, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": six_ops}
+        after_no_cast = {"compiled": True, "native_ok_returns": 2, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": six_ops}
+        after_with_cast = {"compiled": True, "native_ok_returns": 2, "stock_fallbacks": 0, "deopt_exits": 0, "prim_ir": seven_ops}
+        fake_dr = {"ok": True, "flat_ssa": [{"id": i, "op": op} for i, op in enumerate(seven_ops)]}
+
+        with (
+            mock.patch.object(v16, "inspect", return_value=after_no_cast),
+            mock.patch.object(debug, "dry_run", return_value=fake_dr),
+        ):
+            with self.assertRaisesRegex(AssertionError, r"missing=\['Cast'\].*dry_run_only=\['Cast'\]"):
+                audit_conformance.verify_live_primitive_coverage(
+                    v16, debug, "py315", [], caps, live_windows=[(before, after_no_cast)]
+                )
+
+        emitted = audit_conformance.verify_live_primitive_coverage(
+            v16, debug, "py315", [], caps, live_windows=[(before, after_with_cast)]
+        )
+        self.assertIn("Cast", emitted)
+
     def test_fuzz_seed_gate_validates(self) -> None:
         wf_path = REPO_ROOT / ".github" / "workflows" / "nightly-fuzz.yml"
         wf_text = wf_path.read_text(encoding="utf-8")

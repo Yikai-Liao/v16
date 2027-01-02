@@ -762,6 +762,67 @@ class TestAntiCheatGates(unittest.TestCase):
         self.assertEqual(data["native_count"], 5)
         self.assertFalse(data["tiers"][1]["results"][0]["truly_native"], data["tiers"][1]["results"][0])
 
+    def test_ratchet_rejects_bad_numerics(self) -> None:
+        """Reject bool, NaN, Inf, non-int counts, and negative floors in both modes."""
+        tier = honest_leaderboard.TIERS[1][0]
+        base_tier = {
+            "tier": tier,
+            "legacy_participation_count": 2,
+            "geomean_speedup": 1.25,
+        }
+        base_report = {
+            "schema": "v16.honest_leaderboard.v2",
+            "tiers": [base_tier],
+            "legacy_participation_count": 9,
+            "overall_geomean_speedup": 1.25,
+        }
+        base_spec = {"min_native_count": 2, "min_geomean_speedup": 1.0}
+        base_ratchet = {
+            "phase": "diet",
+            "tiers": {tier: dict(base_spec)},
+            "overall": {"min_native_count": 9, "min_geomean_speedup": 1.0},
+        }
+        bad_speed_obs = (float("nan"), float("inf"), float("-inf"), True, False, 0, -1.0, "1.5", None)
+        bad_speed_floor = (float("nan"), float("inf"), float("-inf"), True, False, -0.1, "1.0", None)
+        bad_counts = (True, False, 2.0, 2.5, -1, "2", None)
+        for mode in ("strict", "refactor"):
+            for scope in ("tier", "overall"):
+                for val in bad_speed_obs:
+                    rep = json.loads(json.dumps(base_report))
+                    if scope == "tier":
+                        rep["tiers"][0]["geomean_speedup"] = val
+                    else:
+                        rep["overall_geomean_speedup"] = val
+                    fails, warns, _ = honest_leaderboard.check_ratchet(rep, base_ratchet, mode_override=mode)
+                    with self.subTest(kind="speed_obs", mode=mode, scope=scope, val=repr(val)):
+                        self.assertEqual((len(fails), len(warns)), (1, 0), (fails, warns))
+                for val in bad_speed_floor:
+                    rat = json.loads(json.dumps(base_ratchet))
+                    target = rat["tiers"][tier] if scope == "tier" else rat["overall"]
+                    target["min_geomean_speedup"] = val
+                    fails, warns, _ = honest_leaderboard.check_ratchet(base_report, rat, mode_override=mode)
+                    with self.subTest(kind="speed_floor", mode=mode, scope=scope, val=repr(val)):
+                        self.assertEqual((len(fails), len(warns)), (1, 0), (fails, warns))
+                for field, target_kind in (("legacy_participation_count", "obs"), ("min_native_count", "floor")):
+                    for val in bad_counts:
+                        rep = json.loads(json.dumps(base_report))
+                        rat = json.loads(json.dumps(base_ratchet))
+                        if target_kind == "obs":
+                            if scope == "tier":
+                                rep["tiers"][0][field] = val
+                            else:
+                                rep[field] = val
+                        else:
+                            (rat["tiers"][tier] if scope == "tier" else rat["overall"])[field] = val
+                        fails, warns, _ = honest_leaderboard.check_ratchet(rep, rat, mode_override=mode)
+                        with self.subTest(kind=f"{target_kind}_{field}", mode=mode, scope=scope, val=repr(val)):
+                            self.assertEqual((len(fails), len(warns)), (1, 0), (fails, warns))
+            # Finite slowdown warns only in refactor mode, failing in strict mode.
+            slow = json.loads(json.dumps(base_report))
+            slow["overall_geomean_speedup"] = 0.99
+            fails, warns, _ = honest_leaderboard.check_ratchet(slow, base_ratchet, mode_override=mode)
+            self.assertEqual((len(fails), len(warns)), (1, 0) if mode == "strict" else (0, 1))
+
     def test_gate5_antitoy_metamorphic_and_wx_traps(self) -> None:
         # 1. honest_leaderboard must reject partial-fallback and deopt-exiting targets as truly_native.
         self.assertFalse(

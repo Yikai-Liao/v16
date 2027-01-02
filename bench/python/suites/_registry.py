@@ -463,9 +463,14 @@ assert {rep for op, rep in PRIM_OBLIGATION_MAP} <= set(VAL_REPS), (
     f"Unknown ValType(s) in PRIM_OBLIGATION_MAP: "
     f"{sorted({rep for _, rep in PRIM_OBLIGATION_MAP} - set(VAL_REPS))}"
 )
-assert all(cases and set(cases) <= _CASE_IDS for cases in PRIM_OBLIGATION_MAP.values()), (
-    "PRIM_OBLIGATION_MAP contains empty or unknown case IDs"
-)
+for _pair, _cases in PRIM_OBLIGATION_MAP.items():
+    if not _cases:
+        raise AssertionError(f"PRIM_OBLIGATION_MAP[{_pair!r}] must not be empty")
+    _unknown = sorted(set(_cases) - _CASE_IDS)
+    if _unknown:
+        raise AssertionError(
+            f"PRIM_OBLIGATION_MAP[{_pair!r}] references unknown case ID(s): {_unknown}"
+        )
 
 
 def cases_for_lane(lane, pr=False):
