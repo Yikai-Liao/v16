@@ -276,15 +276,18 @@ class TestZ3PrimIrRules(unittest.TestCase):
         got = self._hw_ashr64(a, clamped)
         res, detail = self._solve(z3.And(s >= 0, z3.Not(z3.ULT(clamped, z3.BitVecVal(64, 64)))))
         self.assertEqual(res, z3.unsat, f"shr clamp out of [0, 63]: {detail}")
-        # For any s >= 64, exact floor(a / 2^s) is 0 for a >= 0 and -1 for a < 0.
-        exact = z3.If(s >= 64, z3.If(a < 0, z3.BitVecVal(-1, 64), z3.BitVecVal(0, 64)), self._hw_ashr64(a, s))
+        # Independent mathematical reference: never call `_hw_ashr64` on the RHS so helper bugs fail.
+        exact = z3.If(s >= 64, z3.If(a < 0, z3.BitVecVal(-1, 64), z3.BitVecVal(0, 64)), a >> s)
         res, detail = self._solve(z3.And(s >= 0, got != exact))
         self.assertEqual(res, z3.unsat, f"shr clamp exact: {detail}")
-        for lbl, a_val, s_val, exp_val in (("1>>64", 1, 64, 0), ("-2>>64", -2, 64, -1)):
+        for lbl, a_val, s_val, exp_val in (("2>>1", 2, 1, 1), ("1>>64", 1, 64, 0), ("-2>>64", -2, 64, -1)):
             cond = z3.And(a == z3.BitVecVal(a_val, 64), s == z3.BitVecVal(s_val, 64))
             res, detail = self._solve(z3.And(cond, got != z3.BitVecVal(exp_val, 64)))
             self.assertEqual(res, z3.unsat, f"shr boundary {lbl} != {exp_val}: {detail}")
-        # Planted bugs: clamp <= 64 (wraps to 0 on hardware), unclamped shift, or logical shift.
+        # Planted bugs: off-by-one helper shift (2>>1 -> 0), <=64 clamp wrap, unclamped shift, or logical shift.
+        off1_got = a >> ((clamped & z3.BitVecVal(63, 64)) + z3.BitVecVal(1, 64))
+        res, detail = self._solve(z3.And(a == z3.BitVecVal(2, 64), s == z3.BitVecVal(1, 64), off1_got != exact))
+        self.assertEqual(res, z3.sat, f"shr off-by-one helper mutant escaped: {detail}")
         bad_clamp = z3.If(s <= 64, s, z3.BitVecVal(63, 64))
         res, detail = self._solve(z3.And(s >= 0, self._hw_ashr64(a, bad_clamp) != exact))
         self.assertEqual(res, z3.sat, f"shr <=64 clamp mutant escaped: {detail}")
