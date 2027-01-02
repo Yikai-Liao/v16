@@ -523,6 +523,10 @@ def check_ratchet(
                         incomplete_tier = True
                         continue
                     case_rows.extend(t_results)
+                if "total_cases" in report and (
+                    not _is_exact_int(report["total_cases"]) or report["total_cases"] != len(case_rows)
+                ):
+                    incomplete_tier = True
             if incomplete_tier:
                 failures.append("ratchet[tail]: incomplete tier results data")
             else:

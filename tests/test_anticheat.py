@@ -961,26 +961,43 @@ class TestAntiCheatGates(unittest.TestCase):
         self.assertEqual((len(fails), len(warns)), (1, 0), (fails, warns))
         self.assertIn("missing case-level speedup data", fails[0])
 
-        # Partially missing tier results must fail instead of validating only the surviving tier,
+        # Complete two-tier report passes before dropping/truncating results or removing a whole tier,
         # while summary-only reports (no tier results anywhere) still enforce worst_5_slowdowns.
-        t0_row = dict(ok_rows[0], id="suite/t0_fast/pr_core@serial", speedup=1.20)
-        t1_row = dict(ok_rows[1], id="suite/t1_slow/pr_core@serial", speedup=0.50)
+        t0_ok = dict(ok_rows[0], id="suite/t0_fast/pr_core@serial", speedup=1.20)
+        t1_ok = dict(ok_rows[1], id="suite/t1_ok/pr_core@serial", speedup=1.05)
+        t1_slow = dict(ok_rows[1], id="suite/t1_slow/pr_core@serial", speedup=0.50)
         tail_rat = {"phase": "diet", "overall": {"min_native_count": 1, "min_geomean_speedup": 1.0}, "min_tail_speedup": 0.75}
         for mode in ("strict", "refactor"):
+            complete_rep = dict(
+                ok_rep,
+                total_cases=2,
+                tiers=[{"tier": "t0", "cases": 1, "results": [t0_ok]}, {"tier": "t1", "cases": 1, "results": [t1_ok]}],
+                worst_5_slowdowns=[t1_ok, t0_ok],
+            )
+            self.assertEqual(honest_leaderboard.check_ratchet(complete_rep, tail_rat, mode_override=mode), ([], [], mode))
             for drop_tier in (0, 1):
                 tiers_partial = [
-                    {"tier": "t0", "cases": 1, **({} if drop_tier == 0 else {"results": [t0_row]})},
-                    {"tier": "t1", "cases": 1, **({} if drop_tier == 1 else {"results": [t1_row]})},
+                    {"tier": "t0", "cases": 1, **({} if drop_tier == 0 else {"results": [t0_ok]})},
+                    {"tier": "t1", "cases": 1, **({} if drop_tier == 1 else {"results": [t1_slow]})},
                 ]
-                partial_rep = dict(ok_rep, tiers=tiers_partial, worst_5_slowdowns=[t1_row])
+                partial_rep = dict(complete_rep, tiers=tiers_partial, worst_5_slowdowns=[t1_slow])
                 fails, warns, _ = honest_leaderboard.check_ratchet(partial_rep, tail_rat, mode_override=mode)
                 self.assertEqual((len(fails), len(warns)), (1, 0), (mode, drop_tier, fails, warns))
                 self.assertIn("incomplete tier results", fails[0])
-            short_rep = dict(ok_rep, tiers=[{"tier": "t0", "cases": 2, "results": [t0_row]}], worst_5_slowdowns=[t1_row])
+            for keep_tier in (0, 1):
+                dropped_rep = dict(
+                    complete_rep,
+                    tiers=[complete_rep["tiers"][keep_tier]],
+                    worst_5_slowdowns=[t1_slow],
+                )
+                fails, warns, _ = honest_leaderboard.check_ratchet(dropped_rep, tail_rat, mode_override=mode)
+                self.assertEqual((len(fails), len(warns)), (1, 0), (mode, keep_tier, fails, warns))
+                self.assertIn("incomplete tier results", fails[0])
+            short_rep = dict(complete_rep, total_cases=2, tiers=[{"tier": "t0", "cases": 2, "results": [t0_ok]}], worst_5_slowdowns=[t1_slow])
             fails, warns, _ = honest_leaderboard.check_ratchet(short_rep, tail_rat, mode_override=mode)
             self.assertEqual((len(fails), len(warns)), (1, 0), (mode, fails, warns))
             self.assertIn("incomplete tier results", fails[0])
-            summary_only_rep = dict(ok_rep, tiers=[{"tier": "t0", "cases": 1}, {"tier": "t1", "cases": 1}], worst_5_slowdowns=[t1_row])
+            summary_only_rep = dict(complete_rep, tiers=[{"tier": "t0", "cases": 1}, {"tier": "t1", "cases": 1}], worst_5_slowdowns=[t1_slow])
             fails, warns, _ = honest_leaderboard.check_ratchet(summary_only_rep, tail_rat, mode_override=mode)
             self.assertEqual((len(fails), len(warns)), (1, 0), (mode, fails, warns))
             self.assertIn("t1_slow", fails[0])
