@@ -29,7 +29,7 @@ use crate::ffi_guard;
 use crate::island::{self, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked};
 use crate::lifter::{
     CanonicalBuiltins, LiftErr, LiftedFn, RetKind, WatchFn, WatchedEpoch, is_scalar_candidate,
-    lift_function,
+    lift_function, ret_escapes_f64_param,
 };
 
 const PY_VECTORCALL_ARGUMENTS_OFFSET: usize = 1usize << (usize::BITS - 1);
@@ -1010,7 +1010,7 @@ fn compile_to_artifact(
         return Err(LiftErr::Structural("subinterpreters unsupported".into()));
     }
     let fi = island::fn_info(py, func)
-        .filter(|i| i.is_plain || i.has_pos_defaults)
+        .filter(|i| i.is_plain || i.defaults.is_some())
         .ok_or_else(|| LiftErr::Structural("non-plain function".into()))?;
     let meta = fi
         .code
@@ -1019,6 +1019,9 @@ fn compile_to_artifact(
         .ok_or_else(|| LiftErr::Structural("code_meta failed".into()))?;
     let arg_types = resolve_types(meta.argcount(), &fi)?;
     let mut lifted = lift_function(py, &fi, &meta, &arg_types, ensure_canon(py), watch)?;
+    if fi.defaults.is_some() && ret_escapes_f64_param(&lifted.graph) {
+        return Err(LiftErr::UnsupportedArgTypes("escaping float param".into()));
+    }
     let opt = optimize_graph(&mut lifted.graph);
     lifted.guards_in_loop = guards_in_loops(&lifted.graph) as u64;
     let art = compile_graph(&lifted.graph, arch).map_err(|e| LiftErr::Structural(e.to_string()))?;
@@ -1027,7 +1030,7 @@ fn compile_to_artifact(
         SigKey::from_types(&arg_types),
         art,
         opt,
-        fi.has_pos_defaults,
+        fi.defaults.is_some(),
     ))
 }
 
@@ -1048,7 +1051,7 @@ fn infer_sample_arg_types(
     let Some(tup) = sample_args else {
         return Ok(vec![ValType::I64; argcount]);
     };
-    if tup.is_empty() && !fi.has_pos_defaults {
+    if tup.is_empty() && fi.defaults.is_none() {
         return Ok(vec![ValType::I64; argcount]);
     }
     let supplied = tup.len();
@@ -1060,7 +1063,6 @@ fn infer_sample_arg_types(
             .collect();
     }
     if supplied < argcount
-        && fi.has_pos_defaults
         && let Some(defs) = fi.defaults.as_ref().and_then(|d| d.cast::<PyTuple>().ok())
     {
         let ndef = defs.len();
@@ -1202,10 +1204,18 @@ impl CallFrame {
         assert_unlocked();
         if let Some(f) = vc.or_else(island::fn_stock_vectorcall) {
             // SAFETY: Passes borrowed args/nargsf/kwnames untouched with no extra INCREF.
-            unsafe { f(self.func, self.args, self.nargsf, self.kwnames) }
-        } else {
-            ptr::null_mut()
+            return unsafe { f(self.func, self.args, self.nargsf, self.kwnames) };
         }
+        let cur = island::fn_get_vectorcall(self.func);
+        if let Some(f) = cur.filter(|_| !is_hook_vc(cur)) {
+            // SAFETY: Unhooked `func->vectorcall` holds CPython's stock trampoline on 3.15+.
+            return unsafe { f(self.func, self.args, self.nargsf, self.kwnames) };
+        }
+        // SAFETY: Always set an exception before returning NULL.
+        unsafe {
+            ffi::PyErr_SetString(ffi::PyExc_SystemError, c"missing stock vectorcall".as_ptr());
+        }
+        ptr::null_mut()
     }
 }
 
@@ -1329,7 +1339,11 @@ fn build_compiled(
         .map_err(|ep| BuildFail::Budget(BudgetBlock::Fuel(ep)))?;
     let arch =
         TargetArch::host().map_err(|e| BuildFail::Lift(LiftErr::Structural(e.to_string())))?;
-    let _ = ensure_watchers();
+    if ensure_watchers().is_none() {
+        return Err(BuildFail::Lift(LiftErr::Structural(
+            "watchers unavailable".into(),
+        )));
+    }
     let (lifted, sig, art, opt, has_pos_defaults) = compile_to_artifact(
         py,
         f,
@@ -1883,7 +1897,7 @@ fn get_or_insert_record<R>(
 
 fn is_candidate_func(py: Python<'_>, func: *mut PyObj) -> bool {
     island::fn_info(py, func).is_some_and(|fi| {
-        (fi.is_plain || fi.has_pos_defaults)
+        (fi.is_plain || fi.defaults.is_some())
             && fi.has_exception_table == 0
             && fi
                 .code
@@ -2015,7 +2029,9 @@ pub(crate) fn enable(
         return;
     }
     ensure_canon(py);
-    let _ = ensure_watchers();
+    if ensure_watchers().is_none() {
+        return;
+    }
     let eng = engine();
     eng.warmup.store(warmup.max(1), Ordering::Release);
     eng.type_hints.store(type_hints, Ordering::Release);
@@ -2089,7 +2105,9 @@ pub(crate) fn _begin_verify(py: Python<'_>, func: &Bound<'_, PyAny>) -> PyResult
         return Ok(0);
     }
     ensure_canon(py);
-    let _ = ensure_watchers();
+    if ensure_watchers().is_none() {
+        return Ok(0);
+    }
     let (key, prev_vc, is_cand) = (
         fptr as usize,
         island::fn_get_vectorcall(fptr),
@@ -2162,7 +2180,7 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
 }
 
 fn default_i64_sig(py: Python<'_>, func: *mut PyObj) -> Option<SigKey> {
-    let fi = island::fn_info(py, func).filter(|i| i.is_plain || i.has_pos_defaults)?;
+    let fi = island::fn_info(py, func).filter(|i| i.is_plain || i.defaults.is_some())?;
     let meta = fi
         .code
         .as_ref()
@@ -2171,10 +2189,9 @@ fn default_i64_sig(py: Python<'_>, func: *mut PyObj) -> Option<SigKey> {
 }
 
 fn compile_raw(py: Python<'_>, func: *mut PyObj) -> bool {
-    if !island::is_main_interpreter() {
+    if !island::is_main_interpreter() || ensure_watchers().is_none() {
         return false;
     }
-    let _ = ensure_watchers();
     let budget = &engine().budget;
     let orig = non_hook_vc(island::fn_get_vectorcall(func));
     let (start_epoch, ready, blocked, has_size_blocks) =

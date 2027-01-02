@@ -170,7 +170,6 @@ abi_struct! {
         defaults: *mut PyObj,
         is_plain: i32,
         has_exception_table: u8,
-        has_pos_defaults: u8,
     }
 }
 
@@ -906,7 +905,6 @@ pub struct FnInfo<'py> {
     pub defaults: Option<Bound<'py, PyAny>>,
     pub is_plain: bool,
     pub has_exception_table: u8,
-    pub has_pos_defaults: bool,
 }
 
 #[inline]
@@ -927,7 +925,6 @@ pub fn fn_info<'py>(py: Python<'py>, func: *mut PyObj) -> Option<FnInfo<'py>> {
             defaults: Bound::from_owned_ptr_or_opt(py, r.defaults),
             is_plain: r.is_plain != 0,
             has_exception_table: r.has_exception_table,
-            has_pos_defaults: r.has_pos_defaults != 0,
         })
     }
 }

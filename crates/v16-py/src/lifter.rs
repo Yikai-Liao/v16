@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1363,6 +1363,39 @@ pub fn lift_function<'py>(
         epoch_checks: ctx.watched_epochs,
         guards_in_loop,
         has_safepoint,
+    })
+}
+
+/// Reject direct or tuple returns that can alias an incoming `F64` parameter (preserves NaN `is`).
+pub fn ret_escapes_f64_param(graph: &PrimGraph) -> bool {
+    let mut tainted: BTreeSet<ValueId> = graph
+        .insts
+        .values()
+        .filter_map(|inst| match (inst.op, inst.result) {
+            (PrimOp::Param { .. }, Some((v, ValType::F64))) => Some(v),
+            _ => None,
+        })
+        .collect();
+    if tainted.is_empty() {
+        return false;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for blk in graph.blocks.values() {
+            for (tgt, args) in blk.term.succs().into_iter().flatten() {
+                for (&(pv, ty), &arg) in graph.blocks[tgt].params.iter().zip(args) {
+                    if ty == ValType::F64 && tainted.contains(&arg) {
+                        changed |= tainted.insert(pv);
+                    }
+                }
+            }
+        }
+    }
+    graph.blocks.values().any(|blk| match &blk.term {
+        Terminator::Return(v) => tainted.contains(v),
+        Terminator::ReturnTuple(vs) => vs.iter().any(|v| tainted.contains(v)),
+        Terminator::Jump { .. } | Terminator::BranchIf { .. } | Terminator::Deopt { .. } => false,
     })
 }
 

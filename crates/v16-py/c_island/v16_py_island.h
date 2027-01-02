@@ -82,7 +82,6 @@ typedef struct V16FnInfo {
     PyObject *code, *globals, *builtins, *defaults;
     int32_t   is_plain;
     uint8_t   has_exception_table;
-    uint8_t   has_pos_defaults;
 } V16FnInfo;
 
 
