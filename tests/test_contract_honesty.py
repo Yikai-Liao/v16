@@ -1261,18 +1261,37 @@ non_fn_cm = classmethod(99)
             import ast
             import inspect
 
-            test_tree = ast.parse("class _:\n" + inspect.getsource(self.test_post_import_class_methods_enrolled))
-            bare_bool = [
-                f"{n.func.attr}@L{n.lineno}"
-                for n in ast.walk(test_tree)
-                if isinstance(n, ast.Call)
-                and isinstance(n.func, ast.Attribute)
-                and (
-                    (n.func.attr in ("assertTrue", "assertFalse") and len(n.args) < 2 and not any(k.arg == "msg" for k in n.keywords))
-                    or (n.func.attr == "assertIs" and len(n.args) < 3 and not any(k.arg == "msg" for k in n.keywords))
-                )
-            ]
+            def _bare_bool_asserts(src_text: str) -> list[str]:
+                parsed = ast.parse(src_text)
+                return [
+                    f"{n.func.attr}@L{n.lineno}"
+                    for n in ast.walk(parsed)
+                    if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute)
+                    and (
+                        (
+                            n.func.attr in ("assertTrue", "assertFalse")
+                            and len(n.args) < 2
+                            and not any(k.arg == "msg" for k in n.keywords)
+                        )
+                        or (
+                            n.func.attr == "assertIs"
+                            and len(n.args) < 3
+                            and not any(k.arg == "msg" for k in n.keywords)
+                        )
+                    )
+                ]
+
+            bare_bool = _bare_bool_asserts("class _:\n" + inspect.getsource(self.test_post_import_class_methods_enrolled))
             self.assertEqual(bare_bool, [], f"bare boolean/identity assertions without diagnostic: {bare_bool}")
+            for bad_label, bad_src in (
+                ("renamed-assertIs", "self.assertIs(x_info['vectorcall_bound'], flag)\n"),
+                ("renamed-assertTrue", "self.assertTrue(is_bound)\n"),
+            ):
+                hits = _bare_bool_asserts(bad_src)
+                self.assertEqual(len(hits), 1, f"{bad_label} not caught: hits={hits!r} src={bad_src!r}")
+            good_src = "self.assertIs(x_info['vectorcall_bound'], flag, f'{fn_obj}: state={x_info}')\n"
+            self.assertEqual(_bare_bool_asserts(good_src), [], f"annotated assertIs rejected: {good_src!r}")
 
             for fn, args, expected in (
                 (mod.Mandelbrot._mandelbrot, (10,), sum(i * i for i in range(10))),
@@ -1328,6 +1347,122 @@ non_fn_cm = classmethod(99)
         finally:
             sys.modules.pop(mod_name, None)
             _V16.enable(warmup=1)
+
+    def test_inherited_factory_base_enrolled(self) -> None:
+        """enable() enrolls staticmethods inherited from unexported factory bases via MRO."""
+        import importlib.util
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        src = """
+def _make_base():
+    class HiddenBase:
+        @staticmethod
+        def base_sm(x):
+            return x + 11
+
+        @classmethod
+        def base_cm(cls, x):
+            return x + 13
+
+        def base_inst(self, x):
+            return x + 17
+
+    return HiddenBase
+
+class ExportedSub(_make_base()):
+    pass
+"""
+        mod_name = "_v16_factory_base_mod"
+        _V16.disable()
+        try:
+            with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as td:
+                mod_path = Path(td) / f"{mod_name}.py"
+                mod_path.write_text(src, encoding="utf-8")
+                spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+                assert spec is not None and spec.loader is not None
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+
+            _V16.enable(warmup=1)
+            for fn, args, want in (
+                (mod.ExportedSub.base_sm, (5,), 16),
+                (mod.ExportedSub.base_cm.__func__, (1, 5), 18),
+            ):
+                for idx in range(3):
+                    got = fn(*args)
+                    self.assertEqual(got, want, f"{fn.__qualname__}{args} call#{idx}: got={got!r} want={want!r}")
+                assert_native_witness(self, _V16.inspect(fn), min_calls=2, label=fn.__qualname__)
+            self.assertEqual(mod.ExportedSub.base_inst(1, 5), 22, "ExportedSub.base_inst(1, 5) mismatch")
+            inst_info = _V16.inspect(mod.ExportedSub.base_inst)
+            self.assertIs(
+                inst_info["compiled"],
+                False,
+                f"inherited instance method unexpectedly compiled: {inst_info}",
+            )
+        finally:
+            sys.modules.pop(mod_name, None)
+            _V16.enable(warmup=1)
+
+    def test_wrapper_reinit_enable_race(self) -> None:
+        """enable() must not race with concurrent staticmethod/classmethod __init__ updates."""
+        import threading
+
+        def sm_a(x: int) -> int:
+            return x + 1
+
+        def sm_b(x: int) -> int:
+            return x + 2
+
+        def cm_a(_cls: Any, x: int) -> int:
+            return x + 3
+
+        def cm_b(_cls: Any, x: int) -> int:
+            return x + 4
+
+        class Box:
+            sm = staticmethod(sm_a)
+            cm = classmethod(cm_a)
+
+            @staticmethod
+            def steady(x: int) -> int:
+                return x * 3 + 1
+
+        sm_wrap = Box.__dict__["sm"]
+        cm_wrap = Box.__dict__["cm"]
+        stop = threading.Event()
+        errs: list[BaseException] = []
+
+        def mutator() -> None:
+            try:
+                i = 0
+                while not stop.is_set():
+                    sm_wrap.__init__(sm_b if (i & 1) else sm_a)
+                    cm_wrap.__init__(cm_b if (i & 1) else cm_a)
+                    i += 1
+            except BaseException as exc:  # noqa: BLE001 - capture worker race failure
+                errs.append(exc)
+
+        _V16.disable()
+        t = threading.Thread(target=mutator)
+        t.start()
+        try:
+            for _ in range(40):
+                _V16.enable(warmup=1)
+                _V16.disable()
+        finally:
+            stop.set()
+            t.join(timeout=10)
+        self.assertIs(t.is_alive(), False, "wrapper mutator thread timed out during enable/disable storm")
+        self.assertEqual(errs, [], f"wrapper mutator raised: {errs!r}")
+        _V16.enable(warmup=1)
+        for i in range(3):
+            got = Box.steady(i)
+            self.assertEqual(got, i * 3 + 1, f"Box.steady({i}): got={got!r} want={i * 3 + 1!r}")
+        assert_native_witness(self, _V16.inspect(Box.steady), min_calls=2, label="Box.steady")
 
 
 if __name__ == "__main__":

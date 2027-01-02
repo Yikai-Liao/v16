@@ -23,6 +23,9 @@
 #include <internal/pycore_opcode_metadata.h>
 #include <internal/pycore_opcode_utils.h>
 #include <internal/pycore_runtime_structs.h>
+#ifdef Py_GIL_DISABLED
+#include <internal/pycore_pystate.h>
+#endif
 #pragma GCC diagnostic pop
 
 _Static_assert(sizeof(void *) == 8, "V16 requires 64-bit pointers");
@@ -894,7 +897,7 @@ static int ptr_set_insert(PtrSet *s, uintptr_t k) {
     if (s->len * 10u >= s->cap * 7u) {
         size_t ncap = s->cap == 0u ? 64u : s->cap * 2u;
         uintptr_t *nkeys = calloc(ncap, sizeof(*nkeys));
-        if (nkeys == NULL) return 0;
+        if (nkeys == NULL) return -1;
         for (size_t i = 0; i < s->cap; ++i) {
             if (s->keys[i] == 0u) continue;
             size_t slot = ((s->keys[i] >> 4) * 11400714819323198485ull) & (ncap - 1u);
@@ -915,8 +918,26 @@ static int ptr_set_insert(PtrSet *s, uintptr_t k) {
     return 1;
 }
 
+#ifdef Py_GIL_DISABLED
+static Py_ssize_t member_func_offset(const PyTypeObject *tp) {
+    for (const PyMemberDef *m = tp->tp_members; m != NULL && m->name != NULL; ++m) {
+        if (strcmp(m->name, "__func__") == 0 &&
+            (m->type == _Py_T_OBJECT || m->type == Py_T_OBJECT_EX) &&
+            m->offset >= (Py_ssize_t)sizeof(PyObject)) {
+            return m->offset;
+        }
+    }
+    return -1;
+}
+#endif
+
 static int append_dict_entries(
-    PyObject *dict, PyObject *fns, PyObject *wrappers, PyObject *types, int is_type_dict
+    PyObject *dict,
+    PyObject *fns,
+    PyObject *wrappers,
+    PyObject *types,
+    int is_type_dict,
+    int collect_types
 ) {
     if (dict == NULL || !PyDict_Check(dict)) return 1;
     Py_ssize_t pos = 0;
@@ -930,7 +951,7 @@ static int append_dict_entries(
             if (PyList_Append(fns, v) < 0) ok = 0;
         } else if (Py_IS_TYPE(v, &PyStaticMethod_Type) || Py_IS_TYPE(v, &PyClassMethod_Type)) {
             if (PyList_Append(wrappers, v) < 0) ok = 0;
-        } else if (PyType_Check(v)) {
+        } else if (collect_types && PyType_Check(v)) {
             const unsigned long req = Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_READY;
             if ((PyType_GetFlags((PyTypeObject *)v) & req) == req && PyList_Append(types, v) < 0)
                 ok = 0;
@@ -951,10 +972,16 @@ PyObject *v16_collect_live_functions(PyObject *caller_globals) {
     PyObject *mods = PyList_New(0);
     PyObject *wrappers = PyList_New(0);
     PyObject *types = PyList_New(0);
+#ifndef Py_GIL_DISABLED
     PyObject *func_key = PyUnicode_InternFromString("__func__");
+#endif
     PtrSet seen = {NULL, 0u, 0u};
     if (out == NULL || work == NULL || type_work == NULL || mods == NULL || wrappers == NULL ||
-        types == NULL || func_key == NULL) {
+        types == NULL
+#ifndef Py_GIL_DISABLED
+        || func_key == NULL
+#endif
+    ) {
         PyErr_Clear();
         Py_XDECREF(out);
         out = NULL;
@@ -974,47 +1001,108 @@ PyObject *v16_collect_live_functions(PyObject *caller_globals) {
             }
         }
     }
-    // Iterative worklist walk over module dicts and ready heap-type tp_dict namespaces;
+    // Iterative worklist walk over module dicts and ready heap-type MRO/tp_dict namespaces;
     // never invokes metaclasses, descriptors, or subclassed staticmethod/classmethod hooks.
-    Py_ssize_t wi = 0, twi = 0, ti = 0, wri = 0;
-    while (wi < PyList_GET_SIZE(work) || twi < PyList_GET_SIZE(type_work)) {
+    Py_ssize_t wi = 0, twi = 0, ti = 0;
+    int seen_oom = 0;
+    while (wi < PyList_GET_SIZE(work) || (!seen_oom && twi < PyList_GET_SIZE(type_work))) {
         const int is_type_dict = (wi >= PyList_GET_SIZE(work));
         PyObject *d = Py_NewRef(
             is_type_dict ? PyList_GET_ITEM(type_work, twi++) : PyList_GET_ITEM(work, wi++)
         );
-        if (!ptr_set_insert(&seen, (uintptr_t)d)) {
+        if (!seen_oom) {
+            const int ins = ptr_set_insert(&seen, (uintptr_t)d);
+            if (ins == 0) {
+                Py_DECREF(d);
+                continue;
+            }
+            if (ins < 0) {
+                // On visited-set OOM, stop expanding type dicts so termination stays guaranteed,
+                // while still finishing the bounded module-dict scan for plain functions.
+                seen_oom = 1;
+                if (is_type_dict) {
+                    Py_DECREF(d);
+                    continue;
+                }
+            }
+        } else if (is_type_dict) {
             Py_DECREF(d);
             continue;
         }
-        int ok = append_dict_entries(d, out, wrappers, types, is_type_dict);
+        int ok = append_dict_entries(d, out, wrappers, types, is_type_dict, !seen_oom);
         Py_DECREF(d);
         if (!ok) break;
-        while (ti < PyList_GET_SIZE(types)) {
+        while (!seen_oom && ti < PyList_GET_SIZE(types)) {
             PyObject *t = Py_NewRef(PyList_GET_ITEM(types, ti++));
-            PyObject *td = PyType_GetDict((PyTypeObject *)t);
+            PyObject *mro = NULL;
+            Py_BEGIN_CRITICAL_SECTION(t);
+            mro = Py_XNewRef(((PyTypeObject *)t)->tp_mro);
+            Py_END_CRITICAL_SECTION();
+            if (mro != NULL && PyTuple_Check(mro)) {
+                const unsigned long req = Py_TPFLAGS_HEAPTYPE | Py_TPFLAGS_READY;
+                for (Py_ssize_t mi = 0; mi < PyTuple_GET_SIZE(mro); ++mi) {
+                    PyObject *b = PyTuple_GET_ITEM(mro, mi);
+                    if (!PyType_Check(b) || (PyType_GetFlags((PyTypeObject *)b) & req) != req)
+                        continue;
+                    PyObject *td = PyType_GetDict((PyTypeObject *)b);
+                    if (td == NULL) {
+                        if (PyErr_Occurred()) PyErr_Clear();
+                        continue;
+                    }
+                    if (PyDict_Check(td) && PyList_Append(type_work, td) < 0) PyErr_Clear();
+                    Py_DECREF(td);
+                }
+            }
+            Py_XDECREF(mro);
             Py_DECREF(t);
-            if (td == NULL) {
-                if (PyErr_Occurred()) PyErr_Clear();
-                continue;
-            }
-            if (PyDict_Check(td) && PyList_Append(type_work, td) < 0) PyErr_Clear();
-            Py_DECREF(td);
-        }
-        while (wri < PyList_GET_SIZE(wrappers)) {
-            PyObject *w = Py_NewRef(PyList_GET_ITEM(wrappers, wri++));
-            PyObject *fn = PyObject_GetAttr(w, func_key);
-            Py_DECREF(w);
-            if (fn == NULL) {
-                if (PyErr_Occurred()) PyErr_Clear();
-                continue;
-            }
-            if (PyFunction_Check(fn) && PyList_Append(out, fn) < 0) PyErr_Clear();
-            Py_DECREF(fn);
         }
     }
+#ifdef Py_GIL_DISABLED
+    // On 3.15t, staticmethod/classmethod __init__ mutates sm_callable/cm_callable without
+    // locking the wrapper; snapshot the raw slots once under stop-the-world (zero allocations,
+    // zero locks, zero Python calls while paused) to avoid racing with concurrent reinit.
+    const Py_ssize_t n_w = PyList_GET_SIZE(wrappers);
+    if (n_w > 0) {
+        const Py_ssize_t sm_off = member_func_offset(&PyStaticMethod_Type);
+        const Py_ssize_t cm_off = member_func_offset(&PyClassMethod_Type);
+        PyObject **snap = calloc((size_t)n_w, sizeof(*snap));
+        PyThreadState *ts = current_tstate();
+        Py_ssize_t n_snap = 0;
+        if (snap != NULL && ts != NULL && ts->interp != NULL) {
+            _PyEval_StopTheWorld(ts->interp);
+            for (Py_ssize_t i = 0; i < n_w; ++i) {
+                PyObject *w = PyList_GET_ITEM(wrappers, i);
+                const Py_ssize_t off = Py_IS_TYPE(w, &PyStaticMethod_Type) ? sm_off : cm_off;
+                if (off < (Py_ssize_t)sizeof(PyObject)) continue;
+                PyObject *fn = *(PyObject *const *)((const char *)w + off);
+                if (fn != NULL && PyFunction_Check(fn)) snap[n_snap++] = Py_NewRef(fn);
+            }
+            _PyEval_StartTheWorld(ts->interp);
+            for (Py_ssize_t i = 0; i < n_snap; ++i) {
+                if (PyList_Append(out, snap[i]) < 0) PyErr_Clear();
+                Py_DECREF(snap[i]);
+            }
+        }
+        free(snap);
+    }
+#else
+    for (Py_ssize_t wri = 0; wri < PyList_GET_SIZE(wrappers); ++wri) {
+        PyObject *w = Py_NewRef(PyList_GET_ITEM(wrappers, wri));
+        PyObject *fn = PyObject_GetAttr(w, func_key);
+        Py_DECREF(w);
+        if (fn == NULL) {
+            if (PyErr_Occurred()) PyErr_Clear();
+            continue;
+        }
+        if (PyFunction_Check(fn) && PyList_Append(out, fn) < 0) PyErr_Clear();
+        Py_DECREF(fn);
+    }
+#endif
 done:
     free(seen.keys);
+#ifndef Py_GIL_DISABLED
     Py_XDECREF(func_key);
+#endif
     Py_XDECREF(types);
     Py_XDECREF(wrappers);
     Py_XDECREF(mods);
