@@ -29,7 +29,6 @@ jobs:
       contents: read
     outputs:
       run_rust: ${{ steps.classify.outputs.run_rust }}
-      run_py: ${{ steps.classify.outputs.run_py }}
       run_bench: ${{ steps.classify.outputs.run_bench }}
       run_docs_only: ${{ steps.classify.outputs.run_docs_only }}
     steps:
@@ -47,19 +46,17 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "run_rust=true" >> "$GITHUB_OUTPUT"
-            echo "run_py=true" >> "$GITHUB_OUTPUT"
             echo "run_bench=true" >> "$GITHUB_OUTPUT"
             echo "run_docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git show "${BASE_SHA}:tools/repo_guard.py" \
             | python3 -I - --classify-diff --git-dir . --base "$BASE_SHA" --head "$HEAD_SHA" \
-            | python3 -I -c 'import json, sys; d = json.load(sys.stdin); print("\n".join(f"{k}={str(bool(d[k])).lower()}" for k in ("run_rust", "run_py", "run_bench", "run_docs_only")))' \
+            | python3 -I -c 'import json, sys; d = json.load(sys.stdin); print("\n".join(f"{k}={str(bool(d[k])).lower()}" for k in ("run_rust", "run_bench", "run_docs_only")))' \
             >> "$GITHUB_OUTPUT"
 
+  # Both Python matrices run even when the base classifier marks a diff docs-only.
   test:
-    needs: [scope]
-    if: needs.scope.outputs.run_py == 'true'
     permissions:
       contents: read
     strategy:
@@ -88,8 +85,6 @@ jobs:
           uv run --no-sync python tools/gate.py --lane wheel
 
   test-315t:
-    needs: [scope]
-    if: needs.scope.outputs.run_py == 'true'
     permissions:
       contents: read
     strategy:
@@ -125,7 +120,6 @@ jobs:
 
   rust-safety-gates:
     needs: [scope]
-    if: needs.scope.outputs.run_rust == 'true' || needs.scope.outputs.run_py == 'true'
     permissions:
       contents: read
     name: Static Governance, Clippy, Mutation & Cross-Compile (Linux x86_64)
@@ -179,7 +173,6 @@ jobs:
           GOV_RESULT: ${{ needs.governance.result }}
           SCOPE_RESULT: ${{ needs.scope.result }}
           RUN_RUST: ${{ needs.scope.outputs.run_rust }}
-          RUN_PY: ${{ needs.scope.outputs.run_py }}
           RUN_BENCH: ${{ needs.scope.outputs.run_bench }}
           TEST_RESULT: ${{ needs.test.result }}
           TEST_315T_RESULT: ${{ needs.test-315t.result }}
@@ -189,21 +182,12 @@ jobs:
           BENCH_315T: ${{ needs.pr-benchmarks-py315t.result }}
         run: |
           set -euo pipefail
-          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_rust=$RUN_RUST run_py=$RUN_PY run_bench=$RUN_BENCH test=$TEST_RESULT test315t=$TEST_315T_RESULT rust_safety=$RUST_SAFETY_RESULT rust_miri=$RUST_MIRI_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T"
+          echo "governance=$GOV_RESULT scope=$SCOPE_RESULT run_rust=$RUN_RUST run_bench=$RUN_BENCH test=$TEST_RESULT test315t=$TEST_315T_RESULT rust_safety=$RUST_SAFETY_RESULT rust_miri=$RUST_MIRI_RESULT bench315=$BENCH_315 bench315t=$BENCH_315T"
           test "$GOV_RESULT" = "success"
           test "$SCOPE_RESULT" = "success"
-          if [ "$RUN_PY" = "true" ]; then
-            test "$TEST_RESULT" = "success"
-            test "$TEST_315T_RESULT" = "success"
-          else
-            test "$TEST_RESULT" = "skipped"
-            test "$TEST_315T_RESULT" = "skipped"
-          fi
-          if [ "$RUN_RUST" = "true" ] || [ "$RUN_PY" = "true" ]; then
-            test "$RUST_SAFETY_RESULT" = "success"
-          else
-            test "$RUST_SAFETY_RESULT" = "skipped"
-          fi
+          test "$TEST_RESULT" = "success"
+          test "$TEST_315T_RESULT" = "success"
+          test "$RUST_SAFETY_RESULT" = "success"
           if [ "$RUN_RUST" = "true" ]; then
             test "$RUST_MIRI_RESULT" = "success"
           else

@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from itertools import product
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -231,7 +232,7 @@ def classify_diff():
         "merge_base": mb,
         "paths": entries,
         "run_rust": not docs,
-        "run_py": not docs,
+        "run_py": True,
         "run_bench": not docs,
         "run_docs_only": docs,
     }
@@ -673,17 +674,20 @@ def _check_diff_mutations(tmp: Path) -> int:
         *,
         expect_ok: bool,
         expect_tag: str = "",
+        approval: str | None = None,
     ) -> None:
         nonlocal passed
         _git(repo, "checkout", "-q", "-B", name, "main")
         _write_tree(repo, edits)
         _git(repo, "add", "-A")
+        if not _git(repo, "diff", "--cached", "--name-only"):
+            raise AssertionError(f"no staged changes in diff fixture [{name}]")
         _git(repo, "commit", "-q", "-m", f"test: {name}")
-        rc, rep = _run_guard_diff(repo, "main", name)
+        rc, rep = _run_guard_diff(repo, "main", name, approval=approval)
         if expect_ok:
             if rc != 0 or not rep.get("ok"):
                 raise AssertionError(f"FALSE POSITIVE [{name}]: {rep}")
-            print(f"PASS [{name}] -> allowed without label")
+            print(f"PASS [{name}] -> allowed {'with approval' if approval == 'approved' else 'without label'}")
         else:
             viols = rep.get("violations", [])
             if rc == 0 or not any(expect_tag in str(v) for v in viols):
@@ -1180,7 +1184,7 @@ def _check_diff_mutations(tmp: Path) -> int:
                 '        "merge_base": mb,\n'
                 '        "paths": entries,\n'
                 '        "run_rust": not docs,\n'
-                '        "run_py": not docs,\n'
+                '        "run_py": True,\n'
                 '        "run_bench": not docs,\n'
                 '        "run_docs_only": docs,\n'
                 '    }',
@@ -1195,11 +1199,11 @@ def _check_diff_mutations(tmp: Path) -> int:
         {
             "tools/repo_guard.py": CLEAN_GUARD_STUB.replace(
                 '        "run_rust": not docs,\n'
-                '        "run_py": not docs,\n'
+                '        "run_py": True,\n'
                 '        "run_bench": not docs,\n'
                 '        "run_docs_only": docs,',
                 '        "run_rust": False,\n'
-                '        "run_py": False,\n'
+                '        "run_py": True,\n'
                 '        "run_bench": False,\n'
                 '        "run_docs_only": True,',
             )
@@ -1207,6 +1211,18 @@ def _check_diff_mutations(tmp: Path) -> int:
         expect_ok=False,
         expect_tag="[governance]",
     )
+    for name, run_py_field, expect_ok in (
+        ("classify-diff-python-valid", '"run_py": True,  # Always run Python', True),
+        ("classify-diff-python-conditional", '"run_py": not docs,', False),
+        ("classify-diff-python-overridden", '"run_py": True, "run_py": not docs,', False),
+    ):
+        run_branch(
+            name,
+            {"tools/repo_guard.py": CLEAN_GUARD_STUB.replace('"run_py": True,', run_py_field)},
+            expect_ok=expect_ok,
+            expect_tag="[governance]",
+            approval="approved",
+        )
     bad_ratchet = dict(CLEAN_RATCHET, max_core_sloc=9000)
     run_branch("raise-ratchet-sloc", {"bench/ratchet.json": json.dumps(bad_ratchet, indent=2) + "\n"}, expect_ok=False, expect_tag="[ratchet]")
     run_branch(
@@ -1462,9 +1478,9 @@ def _check_diff_mutations(tmp: Path) -> int:
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-s", "-m", "docs: update guide")
     rc, cls = _run_guard_diff(repo, "main", "docs-only-pr", mode="--classify-diff")
-    if rc != 0 or not cls["run_docs_only"] or cls["run_rust"] or cls["run_py"] or cls["run_bench"]:
+    if rc != 0 or not cls["run_docs_only"] or cls["run_rust"] or not cls["run_py"] or cls["run_bench"]:
         raise AssertionError(f"classify-diff docs-only wrong: {cls}")
-    print("PASS [classify-diff-docs-only] -> run_docs_only=True, rust/py/bench=False")
+    print("PASS [classify-diff-docs-only] -> run_docs_only=True, py=True, rust/bench=False")
     passed += 1
     _git(repo, "checkout", "-q", "-B", "engine-pr", "main")
     _write_tree(repo, {"crates/v16-py/src/lib.rs": CLEAN_FILES["crates/v16-py/src/lib.rs"] + "pub fn cls_eng() -> u32 { 9 }\n"})
@@ -2001,12 +2017,12 @@ def _check_ci_scope_step(tmp: Path) -> int:
                 "json.py": poison_py,
                 "tools/repo_guard.py": fake_guard,
             },
-            {"run_rust": "true", "run_py": "true", "run_bench": "true", "run_docs_only": "false"},
+            {"run_rust": "true", "run_bench": "true", "run_docs_only": "false"},
         ),
         (
             "docs",
             {"docs/guide.md": "# guide\n"},
-            {"run_rust": "false", "run_py": "false", "run_bench": "false", "run_docs_only": "true"},
+            {"run_rust": "false", "run_bench": "false", "run_docs_only": "true"},
         ),
     ):
         _git(repo, "checkout", "-q", "-B", branch, base)
@@ -2067,6 +2083,90 @@ def _check_ci_scope_step(tmp: Path) -> int:
     return 4
 
 
+def _check_ci_python_cells() -> int:
+    import yaml
+
+    workflow = yaml.load((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    for event in ("pull_request", "push"):
+        if {"paths", "paths-ignore"} & workflow["on"][event].keys():
+            raise AssertionError(f"CI filters paths on {event}")
+    jobs = workflow["jobs"]
+    required = jobs["ci-ok"]
+    matrices = {
+        "test": {"macos-latest", "ubuntu-latest", "ubuntu-24.04-arm"},
+        "test-315t": {"ubuntu-latest", "ubuntu-24.04-arm"},
+    }
+    for name, runners in matrices.items():
+        job = jobs[name]
+        cells = job["strategy"]["matrix"]["include"]
+        if len(cells) != len(runners) or {cell["os"] for cell in cells} != runners:
+            raise AssertionError(f"CI has the wrong matrix cells for {name}: {cells}")
+        if {"if", "needs", "continue-on-error"} & job.keys() or name not in required["needs"]:
+            raise AssertionError(f"CI must run and require {name} regardless of diff scope")
+    if required["if"] != "always()":
+        raise AssertionError("ci-ok must evaluate even when a required lane fails or is skipped")
+
+    step, = required["steps"]
+    script = step["run"]
+    results = ("success", "skipped", "failure", "cancelled")
+    doc_scopes = ("true", "false")
+    cases = list(product(doc_scopes, results, results))
+
+    def matrix_mismatches(script: str) -> dict[tuple[str, str, str], str]:
+        mismatches = {}
+        for docs_only, test_res, ft_res in cases:
+            run_scoped = "false" if docs_only == "true" else "true"
+            scoped_result = "skipped" if docs_only == "true" else "success"
+            env = dict(
+                os.environ,
+                EVENT_NAME="pull_request",
+                GOV_RESULT="success",
+                SCOPE_RESULT="success",
+                RUN_DOCS_ONLY=docs_only,
+                RUN_RUST=run_scoped,
+                RUN_PY=run_scoped,  # A pre-M0 base classifier could report false for docs-only PRs.
+                RUN_BENCH=run_scoped,
+                TEST_RESULT=test_res,
+                TEST_315T_RESULT=ft_res,
+                RUST_SAFETY_RESULT="success",
+                RUST_MIRI_RESULT=scoped_result,
+                BENCH_315=scoped_result,
+                BENCH_315T=scoped_result,
+            )
+            proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=False)
+            expect_ok = test_res == ft_res == "success"
+            if (proc.returncode == 0) != expect_ok:
+                mismatches[docs_only, test_res, ft_res] = (
+                    f"docs_only={docs_only}, test={test_res}, test-315t={ft_res}: "
+                    f"expected success={expect_ok}, got rc={proc.returncode}\n{proc.stdout}{proc.stderr}"
+                )
+        return mismatches
+
+    mismatches = matrix_mismatches(script)
+    if mismatches:
+        raise AssertionError("ci-ok status mismatches:\n" + "\n".join(mismatches.values()))
+
+    bad_results = ("failure", "cancelled")
+    for result_env, expected_misses in (
+        ("TEST_RESULT", set(product(doc_scopes, bad_results, ("success",)))),
+        ("TEST_315T_RESULT", set(product(doc_scopes, ("success",), bad_results))),
+    ):
+        success_check = f'test "${result_env}" = "success"'
+        if script.count(success_check) != 1:
+            raise AssertionError(f"ci-ok: cannot locate the success check to mutate for {result_env}")
+        # Express the same guard as an early exit, then weaken it to reject only skipped.
+        failure_guard = f'if [ "${result_env}" != "success" ]; then exit 1; fi'
+        mutant = script.replace(success_check, failure_guard.replace('!= "success"', '== "skipped"'))
+        mismatches = matrix_mismatches(mutant)
+        if mismatches.keys() != expected_misses:
+            raise AssertionError(
+                f"MISS [ci-python-cells/{result_env}]: expected mismatches for {sorted(expected_misses)}, "
+                f"got {mismatches}"
+            )
+    print("PASS [ci-python-cells] -> all five run without scope; all 32 status cases pass and both mutants are rejected")
+    return 1 + len(cases) + len(matrices)
+
+
 def main() -> int:
     from land_queue import _scratch_root
 
@@ -2078,6 +2178,7 @@ def main() -> int:
         total += _check_approval_diagnostics()
         total += _check_approvals(tmp)
         total += _check_ci_scope_step(tmp)
+        total += _check_ci_python_cells()
         total += _check_gate_malloc_env()
         total += _check_rust_governance_tests()
         total += _check_sloc_authority_cfg_test(tmp)
