@@ -52,24 +52,31 @@ def _parse_u64_const(src: str, name: str, label: str) -> int:
     code, _, unclosed = _REPO_GUARD._lex_rust_checked(src)
     if unclosed is not None:
         raise AssertionError(f"failed to lex Rust source {label}: {unclosed}")
-    matches = re.findall(rf"\bpub(?:\s*\([^)]*\))?\s+const\s+{re.escape(name)}\s*:\s*u64\s*=\s*(0x[0-9A-Fa-f_]+)\s*;", code)
+    any_decls = re.findall(rf"\bconst\s+{re.escape(name)}\s*:", code)
+    if len(any_decls) != 1:
+        raise AssertionError(f"expected exactly 1 constant declaration {name} in {label}, found {len(any_decls)}")
+    decl_pat = re.compile(
+        rf"((?:#!?\[[^\]]*\]\s*)*)\b(?:pub(?:\s*\([^)]*\))?\s+)?const\s+{re.escape(name)}\s*:\s*u64\s*=\s*([^;]+);"
+    )
+    matches = list(decl_pat.finditer(code))
     if len(matches) != 1:
-        raise AssertionError(f"expected exactly 1 live constant {name} in {label}, found {len(matches)}: {matches!r}")
-    return int(matches[0].replace("_", ""), 16)
+        raise AssertionError(f"expected exactly 1 u64 declaration {name} in {label}, found {len(matches)}")
+    attrs, rhs = matches[0].group(1), matches[0].group(2).strip()
+    if re.search(r"\bcfg(?:_attr)?\b", attrs):
+        raise AssertionError(f"conditional attribute on constant {name} in {label}: {attrs.strip()!r}")
+    if not re.fullmatch(r"0x[0-9A-Fa-f_]+", rhs):
+        raise AssertionError(f"ambiguous or suffixed initializer for constant {name} in {label}: {rhs!r}")
+    return int(rhs.replace("_", ""), 16)
 
 
 def _opaque_compound_asserts(src: str, label: str) -> list[str]:
     tree = ast.parse(src, filename=label)
     hits: list[str] = []
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in ("assertTrue", "assertFalse")
-            and node.args
-            and isinstance(node.args[0], ast.BoolOp)
-        ):
-            hits.append(f"{label}:{node.lineno}: {node.func.attr}({ast.unparse(node.args[0])})")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("assertTrue", "assertFalse"):
+            expr_node = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "expr"), None)
+            if isinstance(expr_node, ast.BoolOp):
+                hits.append(f"{label}:{node.lineno}: {node.func.attr}({ast.unparse(expr_node)})")
     return hits
 
 
@@ -217,23 +224,46 @@ class TestZ3PrimIrRules(unittest.TestCase):
         res, detail = self._solve(z3.And(in_i64, not_deopt_i, trunc_i, rti != ri))
         self.assertEqual(res, z3.sat, f"divmod raw trunc rem mutant escaped: {detail}")
 
+    def _shl_guard_model(self, a: z3.BitVecRef, s: z3.BitVecRef, count_limit: int) -> tuple[z3.BoolRef, z3.BitVecRef]:
+        in_range = z3.ULT(s, z3.BitVecVal(count_limit, 64))
+        shifted = a << s
+        return z3.And(in_range, (shifted >> s) == a), shifted
+
     def test_shl_i64_guard_exact(self) -> None:
         a, s = z3.BitVecs("a s", 64)
-        in_range = z3.ULT(s, z3.BitVecVal(64, 64))
-        shifted = a << s
-        guard_ok = z3.And(in_range, (shifted >> s) == a)
-        # Exact mathematical check in 128-bit signed arithmetic: a * 2^s fits in signed i64.
+        guard_ok, shifted = self._shl_guard_model(a, s, 64)
+        # Expected domain is defined independently of the modeled ISA guard limit.
+        valid_count = z3.ULT(s, z3.BitVecVal(64, 64))
         ae = z3.SignExt(64, a)
         se = z3.ZeroExt(64, s)
         exact = ae << se
         min_i64, max_i64 = z3.BitVecVal(-(1 << 63), 128), z3.BitVecVal((1 << 63) - 1, 128)
-        fits = z3.And(in_range, exact >= min_i64, exact <= max_i64)
+        fits = z3.And(valid_count, exact >= min_i64, exact <= max_i64)
         res, detail = self._solve(guard_ok != fits)
         self.assertEqual(res, z3.unsat, f"shl guard iff exact fits i64: {detail}")
         res, detail = self._solve(z3.And(guard_ok, z3.SignExt(64, shifted) != exact))
         self.assertEqual(res, z3.unsat, f"shl value exact: {detail}")
-        # Planted bug: missing round-trip overflow check accepts 1 << 63 wrapping to INT64_MIN.
-        res, detail = self._solve(z3.And(in_range, z3.Not(fits)))
+        # Explicit boundary witnesses: -1 << 63 accepted as i64::MIN; 1 << 63 and 0 << 64 exit.
+        for lbl, a_val, s_val, exp_ok, exp_val in (
+            ("-1<<63", -1, 63, True, -(1 << 63)),
+            ("1<<63", 1, 63, False, None),
+            ("0<<64", 0, 64, False, None),
+        ):
+            cond = z3.And(a == z3.BitVecVal(a_val, 64), s == z3.BitVecVal(s_val, 64))
+            want_ok = z3.BoolVal(exp_ok)
+            res, detail = self._solve(z3.And(cond, guard_ok != want_ok))
+            self.assertEqual(res, z3.unsat, f"shl boundary {lbl} guard_ok != {exp_ok}: {detail}")
+            if exp_val is not None:
+                res, detail = self._solve(z3.And(cond, shifted != z3.BitVecVal(exp_val, 64)))
+                self.assertEqual(res, z3.unsat, f"shl boundary {lbl} value != {exp_val}: {detail}")
+        # Planted bugs: excluding shift count 63 or admitting 64, or dropping overflow check.
+        narrow_ok, _ = self._shl_guard_model(a, s, 63)
+        res, detail = self._solve(narrow_ok != fits)
+        self.assertEqual(res, z3.sat, f"shl <63 mutant escaped: {detail}")
+        wide_ok, _ = self._shl_guard_model(a, s, 65)
+        res, detail = self._solve(wide_ok != fits)
+        self.assertEqual(res, z3.sat, f"shl <65 mutant escaped: {detail}")
+        res, detail = self._solve(z3.And(valid_count, z3.Not(fits)))
         self.assertEqual(res, z3.sat, f"shl missing overflow check mutant escaped: {detail}")
 
     def test_shr_i64_clamp_exact(self) -> None:
@@ -439,11 +469,27 @@ class TestZ3PrimIrRules(unittest.TestCase):
             '#[doc = "Previous declaration: pub const F64_SINH_MAX_BITS: u64 = 0x4086_33CE_8FB9_F87D;"]\n'
             "pub const F64_SINH_MAX_BITS: u64 = 0x4086_33CE_8FB9_F87E_u64;\n"
         )
-        with self.assertRaisesRegex(AssertionError, "expected exactly 1 live constant F64_SINH_MAX_BITS"):
+        with self.assertRaisesRegex(AssertionError, "ambiguous or suffixed initializer for constant F64_SINH_MAX_BITS"):
             _parse_u64_const(doc_only_suffix, "F64_SINH_MAX_BITS", "doc_suffix")
         dup_src = "pub const X: u64 = 0x1;\npub const X: u64 = 0x2;\n"
-        with self.assertRaisesRegex(AssertionError, "expected exactly 1 live constant X"):
+        with self.assertRaisesRegex(AssertionError, "expected exactly 1 constant declaration X"):
             _parse_u64_const(dup_src, "X", "dup")
+        for cname in ("F64_EXP_MAX_BITS", "F64_SINH_MAX_BITS"):
+            cfg_pair = (
+                f'#[cfg(target_os = "macos")]\npub const {cname}: u64 = 0x4086_33CE_8FB9_F87D;\n'
+                f'#[cfg(not(target_os = "macos"))]\npub const {cname}: u64 = 0x4086_33CE_8FB9_F87E_u64;\n'
+            )
+            with self.assertRaisesRegex(AssertionError, f"expected exactly 1 constant declaration {cname}"):
+                _parse_u64_const(cfg_pair, cname, f"cfg_pair:{cname}")
+            cfg_single = f'#[cfg(target_os = "macos")]\npub(crate) const {cname}: u64 = 0x4086_33CE_8FB9_F87D;\n'
+            with self.assertRaisesRegex(AssertionError, f"conditional attribute on constant {cname}"):
+                _parse_u64_const(cfg_single, cname, f"cfg_single:{cname}")
+            pub_crate = f"pub(crate) const {cname}: u64 = 0x4086_33CE_8FB9_F87E;\n"
+            self.assertEqual(
+                _parse_u64_const(pub_crate, cname, f"pub_crate:{cname}"),
+                0x4086_33CE_8FB9_F87E,
+                f"pub(crate) const {cname} parse mismatch",
+            )
         # Verify the three boundary constants against live host CPython libm with full diagnostics.
         for label, bits, fn in (
             ("exp", exp_max_bits, math.exp),
@@ -549,6 +595,8 @@ class TestZ3PrimIrRules(unittest.TestCase):
             "    t.assertTrue(u and v, msg=None)\n"
             "    t.assertTrue((lim + 1) > float(lim) and not (float(lim + 1) > float(lim)))\n"
             '    t.assertFalse(a or b, msg="placeholder")\n'
+            "    t.assertTrue(expr=exact_cmp and not rounded_cmp)\n"
+            "    t.assertFalse(expr=p or q, msg=None)\n"
         )
         expected_hits = [
             "bad.py:2: assertTrue(a and b)",
@@ -556,6 +604,8 @@ class TestZ3PrimIrRules(unittest.TestCase):
             "bad.py:4: assertTrue(u and v)",
             "bad.py:5: assertTrue(lim + 1 > float(lim) and (not float(lim + 1) > float(lim)))",
             "bad.py:6: assertFalse(a or b)",
+            "bad.py:7: assertTrue(exact_cmp and (not rounded_cmp))",
+            "bad.py:8: assertFalse(p or q)",
         ]
         got_hits = _opaque_compound_asserts(bad_src, "bad.py")
         self.assertEqual(got_hits, expected_hits, f"detector mismatch: got={got_hits!r} expected={expected_hits!r}")
