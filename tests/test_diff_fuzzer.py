@@ -10,11 +10,20 @@ deterministic, crash-isolated parallel campaigns.
 from __future__ import annotations
 
 import argparse, ast, concurrent.futures, contextlib, copy, dis, functools, gc, hashlib, importlib, json, math, multiprocessing
-import os, random, shlex, signal, struct, sys, time, types, unittest, warnings
+import os, random, shlex, signal, sys, time, types, unittest, warnings
 from typing import Any, Callable
 
 from _fuzz_feedback import Case, Corpus, Edge, mutate, trace_edges
 from _fuzz_profiles import generate_container_case, generate_dynamic_case
+from v16._oracle import (
+    _float_bits,
+    capture_obs as _capture_obs,
+    diff_obs as _diff_obs,
+    fmt_obs as _fmt_obs,
+    fmt_val as _fmt_val,
+    refcounts as _refcounts,
+    values_equal as _values_equal,
+)
 
 
 def _load_v16() -> Any:
@@ -119,35 +128,6 @@ def _case_seed(base_seed: int, case_idx: int) -> int:
     return _splitmix64(_splitmix64(base_seed & _MASK64) ^ _splitmix64((case_idx + 1) & _MASK64))
 
 
-def _float_bits(x: float) -> str:
-    return "nan" if math.isnan(x) else struct.pack("!d", x).hex()
-
-
-def _values_equal(exp: Any, got: Any) -> bool:
-    if type(exp) is not type(got):
-        return False
-    if isinstance(exp, float):
-        return (math.isnan(exp) and math.isnan(got)) or struct.pack("!d", exp) == struct.pack("!d", got)
-    if isinstance(exp, (tuple, list)):
-        return len(exp) == len(got) and all(_values_equal(a, b) for a, b in zip(exp, got))
-    if isinstance(exp, dict):
-        ei = tuple(dict.items(exp))
-        gi = tuple(dict.items(got))
-        return len(ei) == len(gi) and all(
-            _values_equal(ek, gk) and _values_equal(ev, gv)
-            for (ek, ev), (gk, gv) in zip(ei, gi)
-        )
-    return exp == got
-
-
-def _fmt_val(v: Any) -> str:
-    if isinstance(v, float):
-        return f"{v!r}<float:{_float_bits(v)}>"
-    if isinstance(v, tuple):
-        return "(" + ", ".join(_fmt_val(x) for x in v) + ("," if len(v) == 1 else "") + ")"
-    return f"{v!r}<{type(v).__name__}>"
-
-
 def _make_shadow(name: str) -> Any:
     if name == "range":
         return lambda *a: [i + 1 for i in range(min(len(range(*a)), 4))]
@@ -157,10 +137,6 @@ def _make_shadow(name: str) -> Any:
     shadow_map.update({name: (lambda x, y, _i=i: 4.0 + _i * 0.25) for i, name in enumerate(ALL_MATH_F64_BINARY)})
     shadow_map.update({"floor": lambda x: 1, "ceil": lambda x: 2, "trunc": lambda x: 3})
     return types.SimpleNamespace(**shadow_map)
-
-
-def _refcounts(objs: tuple[Any, ...]) -> list[int]:
-    return [sys.getrefcount(o) for o in objs]
 
 
 def _inspect_hot(fn: Any, ns: dict[str, Any]) -> dict[str, Any]:
@@ -179,48 +155,20 @@ def _run_seq(fn: Any, ns: dict[str, Any], calls: list[tuple[str, tuple[Any, ...]
             mutated = True
         arg_rc0, fn_rc0 = _refcounts(args), sys.getrefcount(fn)
         for i in range(4 if phase == "primary" else 2):
-            try:
-                res = fn(*args)
-            except BaseException as exc:
-                outcomes.append((phase, ("exc", type(exc), exc.args)))
-            else:
-                outcomes.append((phase, ("val", res)))
-                del res
+            obs = _capture_obs(fn, args)
+            outcomes.append((phase, obs))
+            del obs
             if i == 0 and phase == "primary":
                 fn_rc0 = sys.getrefcount(fn)
         if phase == "primary" and info is None and v16.is_enabled():
             info = _inspect_hot(fn, ns)
-        for idx, (r0, r1) in enumerate(zip(arg_rc0, _refcounts(args))):
-            if r0 != r1:
-                leaks.append((f"{phase}.arg[{idx}]", r0, r1))
+        arg_rc1 = _refcounts(args)
+        for idx in range(len(args)):
+            if arg_rc0[idx] != arg_rc1[idx]:
+                leaks.append((f"{phase}.arg[{idx}]", arg_rc0[idx], arg_rc1[idx]))
         if (fn_rc1 := sys.getrefcount(fn)) != fn_rc0:
             leaks.append((f"{phase}.fn", fn_rc0, fn_rc1))
     return outcomes, leaks, info
-
-
-def _fmt_obs(entry: tuple[Any, ...]) -> str:
-    if entry[0] == "val":
-        return _fmt_val(entry[1])
-    args = entry[2] if len(entry) > 2 else ()
-    exc = entry[1]
-    return f"EXC({exc.__module__}.{exc.__qualname__}{_fmt_val(args)})"
-
-
-def _diff_obs(label: str, e_obs: tuple[Any, ...], g_obs: tuple[Any, ...]) -> tuple[str, str] | None:
-    ek, ev = e_obs[0], e_obs[1]
-    gk, gv = g_obs[0], g_obs[1]
-    if ek != gk:
-        return ("kind", f"{label} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
-    if ek == "val" and not _values_equal(ev, gv):
-        return ("val", f"{label} expected={_fmt_val(ev)} got={_fmt_val(gv)}")
-    if ek == "exc":
-        if (ev.__module__, ev.__qualname__) != (gv.__module__, gv.__qualname__):
-            return ("exc", f"{label} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
-        ea = e_obs[2] if len(e_obs) > 2 else ()
-        ga = g_obs[2] if len(g_obs) > 2 else ()
-        if not _values_equal(ea, ga):
-            return ("args", f"{label} expected={_fmt_obs(e_obs)} got={_fmt_obs(g_obs)}")
-    return None
 
 
 def _compare_runs(exp_out: list[tuple[str, Any]], got_out: list[tuple[str, Any]], got_leaks: list[tuple[str, int, int]], exp_leaks: list[tuple[str, int, int]]) -> tuple[str, str] | None:
@@ -273,7 +221,10 @@ def _eval_case(fn_node: ast.FunctionDef, calls: list[tuple[str, tuple[Any, ...]]
 
 class _AstGen:
     def __init__(self, seed: int) -> None:
-        self.rng, self._math_rng, self.seq = random.Random(seed), random.Random(seed ^ 0x9E3779B97F4A7C15), 0
+        self.rng = random.Random(seed)
+        self._math_rng = random.Random(seed ^ 0x9E3779B97F4A7C15)
+        self._shape_rng = random.Random(seed ^ 0xA5A55A5A3C3CC3C3)
+        self.seq = 0
 
     def _id(self, p: str) -> str:
         self.seq += 1
@@ -393,6 +344,52 @@ class _AstGen:
             )
         return tuple(self.rng.choice(INT_BOUNDARY + FLOAT_BOUNDARY + BOOL_BOUNDARY) if nasty else self.rng.choice((-3, 2, 5, -1.5, 2.5, True, False)) for _ in range(n))
 
+    def _is_none_guard(self, arg: str, profile: str) -> ast.If:
+        fallback = ast.Constant(value=0.0 if profile == "float" else -1)
+        if self._shape_rng.random() < 0.5:
+            return ast.If(
+                test=ast.Compare(left=self._name(arg), ops=[ast.Is()], comparators=[ast.Constant(value=None)]),
+                body=[ast.Return(value=fallback)],
+                orelse=[],
+            )
+        pass_val = ast.UnaryOp(op=ast.USub(), operand=self._name(arg)) if profile != "mixed" else self._name(arg)
+        return ast.If(
+            test=ast.Compare(left=self._name(arg), ops=[ast.IsNot()], comparators=[ast.Constant(value=None)]),
+            body=[ast.Return(value=pass_val)],
+            orelse=[ast.Return(value=fallback)],
+        )
+
+    def _early_ret_shape(self, arg: str, profile: str) -> ast.If:
+        zero = ast.Constant(value=0.0 if profile == "float" else 0)
+        # Alternate between my_abs (`return -x`) and relu (`return 0`).
+        neg_body = ast.UnaryOp(op=ast.USub(), operand=self._name(arg)) if self._shape_rng.random() < 0.5 else zero
+        return ast.If(
+            test=ast.Compare(left=self._name(arg), ops=[ast.Lt()], comparators=[ast.Constant(value=0.0 if profile == "float" else 0)]),
+            body=[ast.Return(value=neg_body)],
+            orelse=[],
+        )
+
+    def _multiway_if_stmt(self, var: str, target: str, profile: str, early_ret: bool) -> ast.If:
+        thresholds = (-2.5, 0.0, 1.0, 3.5, 7.0) if profile == "float" else (-3, 0, 2, 7, 15)
+        arms: list[ast.stmt] = []
+        for idx, val in enumerate(thresholds):
+            expr = ast.BinOp(left=self._name(var), op=ast.Add(), right=ast.Constant(value=float(idx) if profile == "float" else idx))
+            arms.append(ast.Return(value=expr) if early_ret else ast.Assign(targets=[self._name(target, False)], value=expr))
+        tail_expr = ast.BinOp(left=self._name(var), op=ast.Sub(), right=ast.Constant(value=1.0 if profile == "float" else 1))
+        orelse: list[ast.stmt] = [ast.Return(value=tail_expr) if early_ret else ast.Assign(targets=[self._name(target, False)], value=tail_expr)]
+        for thresh, arm in reversed(list(zip(thresholds, arms))):
+            op: ast.cmpop = ast.Eq() if thresh == 0 else ast.Lt()
+            orelse = [
+                ast.If(
+                    test=ast.Compare(left=self._name(var), ops=[op], comparators=[ast.Constant(value=thresh)]),
+                    body=[arm],
+                    orelse=orelse,
+                )
+            ]
+        node = orelse[0]
+        assert isinstance(node, ast.If)
+        return node
+
     def generate(self) -> tuple[ast.FunctionDef, list[tuple[str, tuple[Any, ...]]], str | None, str]:
         p = self.rng.random()
         profile = "int" if p < 0.45 else ("float" if p < 0.90 else "mixed")
@@ -402,9 +399,32 @@ class _AstGen:
         body.extend(self._stmts(all_vars, all_vars, profile, depth=1 if self.rng.random() < 0.55 else 2, in_loop=False, count=self.rng.randint(1, 3)))
         ret: ast.expr = ast.Tuple(elts=[self._name(x) for x in self.rng.sample(all_vars, 2)], ctx=ast.Load()) if (self.rng.random() < 0.25 and len(all_vars) >= 2) else self._name(self.rng.choice(all_vars))
         body.append(ast.Return(value=ret))
-        fn = ast.FunctionDef(name=fn_name, args=ast.arguments(posonlyargs=[], args=[ast.arg(arg=a) for a in arg_names], kwonlyargs=[], kw_defaults=[], defaults=[]), body=body, decorator_list=[], returns=None, type_comment=None)
         primary, nasty = self._make_args(len(arg_names), profile, False), self._make_args(len(arg_names), profile, True)
         calls = [("primary", primary), ("nasty", nasty)]
+        shape_roll = self._shape_rng.random()
+        if shape_roll < 0.10:
+            body.insert(0, self._is_none_guard(arg_names[0], profile))
+            none_args = (None,) + primary[1:]
+            calls.append(("nasty", none_args))
+            if profile == "mixed":
+                calls.append(("primary", none_args))
+        elif shape_roll < 0.20:
+            early = self._early_ret_shape(arg_names[0], profile)
+            if profile == "mixed":
+                body.insert(0, self._is_none_guard(arg_names[0], profile))
+                calls.append(("nasty", (None,) + primary[1:]))
+            body.insert(1 if profile == "mixed" else 0, early)
+        elif shape_roll < 0.30:
+            early_ret = self._shape_rng.random() < 0.5
+            chain = self._multiway_if_stmt(arg_names[0], locals_pool[0], profile, early_ret=early_ret)
+            # Keep `is None` guard ahead of comparisons when `None` is injected.
+            if profile == "mixed":
+                body.insert(0, self._is_none_guard(arg_names[0], profile))
+                calls.append(("nasty", (None,) + primary[1:]))
+                body.insert(1, chain)
+            else:
+                body.insert(len(locals_pool), chain)
+        fn = ast.FunctionDef(name=fn_name, args=ast.arguments(posonlyargs=[], args=[ast.arg(arg=a) for a in arg_names], kwonlyargs=[], kw_defaults=[], defaults=[]), body=body, decorator_list=[], returns=None, type_comment=None)
         used = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} & {"range", "math", "abs"}
         shadow = self.rng.choice(sorted(used)) if (used and self.rng.random() < 0.22) else None
         if shadow:
@@ -484,12 +504,8 @@ def _run_stateful_sequence(case_seed: int, opcode_counts: dict[str, int] | None 
                     sys.modules.pop("math", None)
                     gc.collect()
                     ns["math"] = importlib.import_module("math")
-                try:
-                    use_call = under_jit and op == "call" and callable(explicit_call)
-                    res = explicit_call(fn, *args) if use_call else fn(*args)
-                    out.append(("val", res))
-                except BaseException as exc:
-                    out.append(("exc", type(exc), exc.args))
+                use_call = under_jit and op == "call" and callable(explicit_call)
+                out.append(_capture_obs(explicit_call, (fn, *args)) if use_call else _capture_obs(fn, args))
                 if under_jit and v16.is_enabled():
                     last_info = v16.inspect(fn)
                     err = _check_inspect_invariants(last_info, prev_cnt)
@@ -1683,6 +1699,113 @@ class DiffFuzzerTests(unittest.TestCase):
         ]
         mismatch, _ = _eval_case(alias_node, alias_calls, None)
         self.assertIsNone(mismatch, f"aliased list mutation mismatch: {mismatch}")
+
+    def test_hostile_subclass_fuzz(self) -> None:
+        """Seeded hostile subclasses and boundary scalars match stock CPython exactly."""
+        class _SubDict(dict):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+            def items(self):
+                return []
+
+        class _SubBytes(bytes):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+        class _SubByteArray(bytearray):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+        class _SubStr(str):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+        class _SubInt(int):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+        class _SubFloat(float):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+        self.assertFalse(_values_equal(_SubInt(1), _SubInt(2)))
+        self.assertFalse(_values_equal(_SubFloat(0.0), _SubFloat(-0.0)))
+        self.assertFalse(_values_equal(_SubStr("a"), _SubStr("b")))
+        self.assertFalse(_values_equal(_SubBytes(b"a"), _SubBytes(b"b")))
+        self.assertFalse(_values_equal(_SubByteArray(b"a"), _SubByteArray(b"b")))
+        self.assertFalse(_values_equal(_SubDict({"a": 1}), _SubDict({"b": 2})))
+        self.assertFalse(_values_equal(_SubInt(1), 1))
+
+        def make_hostile_pool(rng: random.Random) -> list[Any]:
+            return [
+                None,
+                True,
+                False,
+                0,
+                -0.0,
+                0.0,
+                float("nan"),
+                float("inf"),
+                -float("inf"),
+                1 << 63,
+                -(1 << 63),
+                (1 << 53) + 1,
+                _SubInt(rng.choice((-3, 0, 7, 1 << 63))),
+                _SubFloat(rng.choice((-0.0, 0.0, 1.5, float("nan")))),
+                _SubStr(rng.choice(("", "alpha", "z"))),
+                _SubBytes(rng.choice((b"", b"ab", b"\x00\xff"))),
+                _SubByteArray(rng.choice((b"", b"xy", b"\x01\x02"))),
+                _SubDict({rng.choice(("k", 1)): rng.choice((1, 2.5, None))}),
+            ]
+
+        probes = (
+            "def f_h(x, y):\n    if x is None:\n        return -1\n    return x\n",
+            "def f_h(x, y):\n    if x is not None:\n        return (x, y)\n    return None\n",
+            "def f_h(x, y):\n    if x == y:\n        return 1\n    return 0\n",
+            "def f_h(x, y):\n    return x + y\n",
+            "def f_h(x, y):\n    return len(x)\n",
+            "def f_h(x, y):\n    return x[0]\n",
+            "def f_h(x, y):\n    if type(x) is int:\n        return x + 1\n    return (bool(x), x is None)\n",
+            "def f_h(x, y):\n    if x is None:\n        return 0\n    if x == 0:\n        return 1\n    if x == 1:\n        return 2\n    if x == 2:\n        return 3\n    if x == 3:\n        return 4\n    return x\n",
+        )
+        v16.enable(warmup=1)
+        rng = random.Random(DEFAULT_SEED ^ 0xBEEFCAFE)
+        for idx in range(64):
+            fn_node = ast.parse(probes[idx % len(probes)]).body[0]
+            assert isinstance(fn_node, ast.FunctionDef)
+            pool = make_hostile_pool(rng)
+            calls = [
+                ("primary", (rng.choice((1, 2, 1.5, "ab", b"ab", None)), rng.choice((1, 0, -0.0, 2.5)))),
+                ("nasty", (rng.choice(pool), rng.choice(pool))),
+                ("nasty", (rng.choice(pool), rng.choice(pool))),
+            ]
+            mismatch, _ = _eval_case(fn_node, calls, None)
+            self.assertIsNone(mismatch, f"hostile case #{idx} diverged: {mismatch}")
+
+    def test_gen_is_none_and_multiway_if(self) -> None:
+        """_AstGen emits is/is not None, None args, early branch returns, and >=5-way if/elif."""
+        saw_is = saw_is_not = saw_none_arg = saw_early_ret = saw_5way = False
+        for idx in range(128):
+            fn, calls, _, _ = _generate_case(DEFAULT_SEED, idx)
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Compare) and any(isinstance(c, ast.Constant) and c.value is None for c in node.comparators):
+                    saw_is |= any(isinstance(op, ast.Is) for op in node.ops)
+                    saw_is_not |= any(isinstance(op, ast.IsNot) for op in node.ops)
+                if isinstance(node, ast.If):
+                    if any(isinstance(st, ast.Return) for st in node.body):
+                        saw_early_ret = True
+                    arms, cur = 1, node
+                    while len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If):
+                        arms += 1
+                        cur = cur.orelse[0]
+                    if arms >= 5:
+                        saw_5way = True
+            if any(any(a is None for a in args) for _, args in calls):
+                saw_none_arg = True
+        self.assertTrue(all((saw_is, saw_is_not, saw_none_arg, saw_early_ret, saw_5way)), (
+            saw_is, saw_is_not, saw_none_arg, saw_early_ret, saw_5way,
+        ))
 
     def test_differential_fuzz_campaign(self) -> None:
         global _LAST_RESULT

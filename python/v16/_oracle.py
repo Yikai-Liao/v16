@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: MIT
+"""Canonical differential-oracle comparison helpers shared by `v16.verify` and fuzzers.
+
+Interface contract:
+  - Enforces exact runtime type (`bool` vs `int` vs `float`, subclass vs builtin), IEEE-754
+    sign/NaN semantics (`-0.0 != 0.0`, `NaN == NaN`), dict insertion order and exact key/value
+    types, exception `(module, qualname, args, tb_lineno)` parity (optionally requiring class
+    identity), and non-retaining traceback extraction so caller refcounts remain exact.
+  - Pure Python stdlib; safe to import without initializing the native JIT engine.
+"""
+
+from __future__ import annotations
+
+import math
+import struct
+import sys
+from typing import Any, Callable
+
+
+def _float_bits(x: float) -> str:
+    return "nan" if math.isnan(x) else struct.pack("!d", x).hex()
+
+
+def values_equal(exp: Any, got: Any) -> bool:
+    """Compare two Python values strictly by exact type, float bits, and container structure."""
+    if type(exp) is not type(got):
+        return False
+    if isinstance(exp, float):
+        return (math.isnan(exp) and math.isnan(got)) or (
+            struct.pack("!d", exp) == struct.pack("!d", got)
+        )
+    if isinstance(exp, complex):
+        return values_equal(exp.real, got.real) and values_equal(exp.imag, got.imag)
+    if isinstance(exp, int):
+        return int.__eq__(exp, got) is True
+    if isinstance(exp, str):
+        return str.__eq__(exp, got) is True
+    if isinstance(exp, bytes):
+        return bytes.__eq__(exp, got) is True
+    if isinstance(exp, bytearray):
+        return bytearray.__eq__(exp, got) is True
+    if isinstance(exp, (tuple, list)):
+        seq_len = tuple.__len__ if isinstance(exp, tuple) else list.__len__
+        seq_iter = tuple.__iter__ if isinstance(exp, tuple) else list.__iter__
+        if seq_len(exp) != seq_len(got):
+            return False
+        return all(values_equal(a, b) for a, b in zip(seq_iter(exp), seq_iter(got)))
+    if isinstance(exp, dict):
+        ei = tuple(dict.items(exp))
+        gi = tuple(dict.items(got))
+        return len(ei) == len(gi) and all(
+            values_equal(ek, gk) and values_equal(ev, gv)
+            for (ek, ev), (gk, gv) in zip(ei, gi)
+        )
+    if isinstance(exp, (set, frozenset)):
+        s_len = set.__len__ if isinstance(exp, set) else frozenset.__len__
+        s_iter = set.__iter__ if isinstance(exp, set) else frozenset.__iter__
+        if s_len(exp) != s_len(got):
+            return False
+        unmatched = list(s_iter(got))
+        for item in s_iter(exp):
+            hit = next((i for i, cand in enumerate(unmatched) if values_equal(item, cand)), None)
+            if hit is None:
+                return False
+            unmatched.pop(hit)
+        return True
+    return bool(exp == got)
+
+
+def fmt_val(v: Any) -> str:
+    """Format a value with its exact type (and IEEE-754 hex bits for floats)."""
+    if isinstance(v, float):
+        return f"{v!r}<float:{_float_bits(v)}>"
+    if isinstance(v, tuple):
+        return "(" + ", ".join(fmt_val(x) for x in tuple.__iter__(v)) + ("," if tuple.__len__(v) == 1 else "") + ")"
+    return f"{v!r}<{type(v).__name__}>"
+
+
+def capture_obs(fn: Callable[..., Any], args: list[Any] | tuple[Any, ...]) -> tuple[str, Any]:
+    """Invoke `fn(*args)` and return `('val', res)` or `('exc', cls, args, tb_lineno)`."""
+    try:
+        return ("val", fn(*args))
+    except BaseException as exc:
+        tb = exc.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        tb_line = tb.tb_lineno if tb is not None else None
+        return ("exc", type(exc), exc.args, tb_line)
+
+
+def fmt_obs(entry: tuple[Any, ...]) -> str:
+    """Format a captured call observation for mismatch diagnostics."""
+    if entry[0] == "val":
+        return fmt_val(entry[1])
+    cls = entry[1]
+    args = entry[2] if len(entry) > 2 else ()
+    line = entry[3] if len(entry) > 3 else None
+    suffix = f"@L{line}" if line is not None else ""
+    return f"EXC({cls.__module__}.{cls.__qualname__}{fmt_val(args)}{suffix})"
+
+
+def diff_obs(
+    label: str,
+    e_obs: tuple[Any, ...],
+    g_obs: tuple[Any, ...],
+    *,
+    check_exc_identity: bool = False,
+) -> tuple[str, str] | None:
+    """Return `(mismatch_kind, detail)` if two observations differ, else `None`."""
+    ek, ev = e_obs[0], e_obs[1]
+    gk, gv = g_obs[0], g_obs[1]
+    if ek != gk:
+        return ("kind", f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
+    if ek == "val" and not values_equal(ev, gv):
+        return ("val", f"{label} expected={fmt_val(ev)} got={fmt_val(gv)}")
+    if ek == "exc":
+        if (check_exc_identity and ev is not gv) or (
+            ev.__module__,
+            ev.__qualname__,
+        ) != (gv.__module__, gv.__qualname__):
+            return ("exc", f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
+        ea = e_obs[2] if len(e_obs) > 2 else ()
+        ga = g_obs[2] if len(g_obs) > 2 else ()
+        if not values_equal(ea, ga):
+            return ("args", f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
+        el = e_obs[3] if len(e_obs) > 3 else None
+        gl = g_obs[3] if len(g_obs) > 3 else None
+        if el is not None and gl is not None and el != gl:
+            return ("line", f"{label} expected={fmt_obs(e_obs)} got={fmt_obs(g_obs)}")
+    return None
+
+
+def refcounts(objs: list[Any] | tuple[Any, ...]) -> list[int]:
+    """Snapshot `sys.getrefcount` for every object in `objs`."""
+    return [sys.getrefcount(o) for o in objs]

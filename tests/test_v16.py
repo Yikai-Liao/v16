@@ -1457,7 +1457,7 @@ class TestV16Conformance(unittest.TestCase):
 
         rep_thorough = v16.verify(scalar_verify_sum, [16], runs=4, thorough=True)
         self.assertTrue(rep_thorough["ok"] and rep_thorough["compiled"] and rep_thorough["thorough"])
-        self.assertIn("dry_run_no_hints", rep_thorough)
+        self.assertNotIn("dry_run_no_hints", rep_thorough)
         self.assertFalse(v16.is_enabled())
 
         custom_obj = CustomBox(2.5)
@@ -1508,6 +1508,115 @@ class TestV16Conformance(unittest.TestCase):
         self.assertEqual(post_reset["native_calls"], 0)
         self.assertEqual(post_reset["bailouts"], 0)
         self.assertEqual(post_reset["watcher_invalidations"], 0)
+
+    def test_verify_exact_and_heap_rc(self):
+        """verify() checks NaN/-0.0/type/exception parity and heap-scalar refcounts."""
+        from unittest import mock
+
+        def make_toggle_fn(seq):
+            idx = 0
+
+            def f(x):
+                nonlocal idx
+                val = seq[min(idx, len(seq) - 1)]
+                idx += 1
+                if isinstance(val, BaseException):
+                    raise val
+                return val
+
+            return f
+
+        def nan_fn(x: float) -> float:
+            return float("nan") if x != x else x
+
+        self.assertTrue(v16.verify(nan_fn, (float("nan"),), runs=3, thorough=True)["ok"])
+
+        with self.assertRaisesRegex(AssertionError, "-0.0|0.0|float:"):
+            v16.verify(make_toggle_fn([0.0, -0.0]), (1.0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "bool|int"):
+            v16.verify(make_toggle_fn([1, True]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "int|float"):
+            v16.verify(make_toggle_fn([1, 1.0]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "EXC\\(builtins.ValueError"):
+            v16.verify(make_toggle_fn([ValueError("a"), ValueError("b")]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "got=EXC\\("):
+            v16.verify(make_toggle_fn([1, ValueError("boom")]), (0,), runs=3)
+        self.assertTrue(v16.verify(make_toggle_fn([ValueError("ok"), ValueError("ok")]), (0,), runs=3)["ok"])
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([{"a": 1, "b": 2}, {"b": 2, "a": 1}]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([frozenset({1}), frozenset({True})]), (0,), runs=3)
+
+        def tb_line_flip(x):
+            tb_line_flip.calls += 1
+            if tb_line_flip.calls == 1:
+                raise ValueError("same")
+            raise ValueError("same")
+
+        tb_line_flip.calls = 0
+        with self.assertRaisesRegex(AssertionError, "\\(line\\):"):
+            v16.verify(tb_line_flip, (0,), runs=3)
+
+        def mut_flip(xs: list[float]) -> int:
+            call_no = mut_flip.calls
+            mut_flip.calls += 1
+            xs[0] = 0.0 if call_no == 0 else -0.0
+            return 1
+
+        mut_flip.calls = 0
+        with self.assertRaisesRegex(AssertionError, "Mutated arg\\[0\\]"):
+            v16.verify(mut_flip, ([1.0],), runs=3, thorough=True)
+
+        # Heap-allocated (non-immortal) int/float/str/bytes pass when clean and fail on a planted leak.
+        # Construct at runtime because CPython 3.15t immortalizes constant-folded co_consts.
+        def make_heap_scalars(tag: str) -> tuple[object, ...]:
+            return (
+                int("1" + "0" * 5),
+                float("1.234567"),
+                "".join(["dyn_", tag * 24]),
+                b"".join([b"dyn_", tag.encode() * 24]),
+            )
+
+        leaked: list[object] = []
+
+        def id_scalar(x):
+            return x
+
+        for sample in make_heap_scalars("x"):
+            self.assertLess(sys.getrefcount(sample), 1 << 30, repr(sample))
+            self.assertTrue(v16.verify(id_scalar, (sample,), runs=3)["ok"])
+
+        def leak_scalar(x):
+            leaked.append(x)
+            return 0
+
+        for sample in make_heap_scalars("y"):
+            self.assertLess(sys.getrefcount(sample), 1 << 30, repr(sample))
+            leaked.clear()
+            with self.assertRaisesRegex(AssertionError, "Refcount leak/underflow on arg\\[0\\]"):
+                v16.verify(leak_scalar, (sample,), runs=3)
+        leaked.clear()
+
+    def test_bisect_nvme_tmpdir(self):
+        """bisect_command places scratch dirs outside /tmp even when TMPDIR=/tmp."""
+        from unittest import mock
+
+        seen_dirs: list[str] = []
+        orig_tmp = v16.debug.tempfile.TemporaryDirectory
+
+        def spy_tmp(*args, **kwargs):
+            seen_dirs.append(str(kwargs.get("dir", "")))
+            return orig_tmp(*args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"TMPDIR": "/tmp"}, clear=False),
+            mock.patch.object(v16.debug.tempfile, "TemporaryDirectory", side_effect=spy_tmp),
+        ):
+            res = v16.debug.bisect_command([sys.executable, "-c", "print('ok')"], warmup=2, timeout_sec=15.0)
+        self.assertEqual(res["status"], "clean")
+        self.assertEqual(len(seen_dirs), 1)
+        real_dir = os.path.realpath(seen_dirs[0])
+        self.assertTrue(seen_dirs[0] and not real_dir.startswith("/tmp"), seen_dirs)
 
     def test_code_budget_type_code_watchers(self):
         # 1. `v16.debug.set_max_code_bytes(0)` blocks installing new native code cleanly
