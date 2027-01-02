@@ -183,21 +183,32 @@ def _assert_async_line_interrupt(fn: Any, label: str, run_n: int = 80_000_000) -
     hits: list[int] = []
     started = threading.Event()
     errors: list[BaseException] = []
+    worker_id = [0]
+
+    class _StopSpin(BaseException):
+        pass
+
+    def _on_line(code: Any, _line: int) -> None:
+        if code is not fn.__code__ or threading.get_ident() != worker_id[0]:
+            return None
+        hits.append(1)
+        if len(hits) >= 64:
+            raise _StopSpin()
+        return None
 
     def runner() -> None:
+        worker_id[0] = threading.get_ident()
         try:
             started.set()
             fn(run_n)
+        except _StopSpin:
+            pass
         except BaseException as exc:  # noqa: BLE001 - collect background probe exception for test assertion
             errors.append(exc)
 
     sys.monitoring.use_tool_id(tool, f"v16-anticheat-{label}")
     try:
-        sys.monitoring.register_callback(
-            tool,
-            sys.monitoring.events.LINE,
-            lambda *a: (hits.append(1) if len(hits) < 64 else sys.monitoring.DISABLE),
-        )
+        sys.monitoring.register_callback(tool, sys.monitoring.events.LINE, _on_line)
         worker = threading.Thread(target=runner, daemon=True)
         worker.start()
         if not started.wait(timeout=2.0):
