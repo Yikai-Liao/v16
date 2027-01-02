@@ -52,7 +52,8 @@ jobs:
             echo "run_docs_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          python3 tools/repo_guard.py --classify-diff --base "$BASE_SHA" --head "$HEAD_SHA" \
+          git show "${BASE_SHA}:tools/repo_guard.py" \
+            | python3 -I - --classify-diff --git-dir . --base "$BASE_SHA" --head "$HEAD_SHA" \
             | python3 -c 'import json, sys; d = json.load(sys.stdin); print("\n".join(f"{k}={str(bool(d[k])).lower()}" for k in ("run_rust", "run_py", "run_bench", "run_docs_only")))' \
             >> "$GITHUB_OUTPUT"
 
@@ -79,6 +80,8 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-v16
       - name: Run PR verification and isolated wheel gates
+        env:
+          PYTHONMALLOC: "debug"
         run: |
           set -euo pipefail
           uv run --no-sync python tools/gate.py --lane pr --no-sync --skip-static
@@ -110,6 +113,7 @@ jobs:
       - name: Run free-threaded quick, anti-cheat, stdlib, and fuzz gates
         env:
           V16_REQUIRE_FREE_THREADED: "1"
+          PYTHONMALLOC: "debug"
         run: |
           set -euo pipefail
           uv run --no-sync python tools/gate.py --lane quick --no-sync --skip-static
