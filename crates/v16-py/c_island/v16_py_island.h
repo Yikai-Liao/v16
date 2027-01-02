@@ -151,6 +151,7 @@ uint32_t v16_enter_wide(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out
 );
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val);
+int v16_py_recursion_remaining(void);
 uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits);
 const char *v16_module_method(PyObject *obj, PyObject *owner, const char *module);
 uint32_t v16_classify_builtin(PyObject *obj);

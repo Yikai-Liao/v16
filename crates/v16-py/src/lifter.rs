@@ -127,6 +127,7 @@ pub struct LiftedFn {
     pub epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
     pub guards_in_loop: u64,
     pub has_safepoint: bool,
+    pub max_call_depth: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -320,6 +321,8 @@ impl BytecodeAnalysis {
 
 // Ref: V8 Maglev (v8/src/maglev/maglev-graph-builder.cc) — skip loop-header block params for invariant locals via LoopInfo.assignments
 type Pin = (usize, usize, usize, ValueId);
+type EpochSnap = (Arc<WatchedEpoch>, u64);
+type PinnedFn = (Py<PyAny>, Vec<EpochSnap>);
 
 struct LiftCtx<'a, 'py> {
     py: Python<'py>,
@@ -334,7 +337,8 @@ struct LiftCtx<'a, 'py> {
     hooks: WatchHooks,
     active_callees: Vec<usize>,
     inline_nodes_left: &'a mut usize,
-    pinned_fns: Vec<Py<PyAny>>,
+    max_call_depth: u32,
+    pinned_fns: Vec<PinnedFn>,
     graph: PrimGraph,
     blocks_by_key: BTreeMap<(usize, FrameShape), Vec<BlockId>>,
     header_pins: BTreeMap<BlockId, Vec<Pin>>,
@@ -669,7 +673,7 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             Ok(StackSlot::Static(StaticSlot::MathMod))
         } else if push_null && island::is_py_function(raw) {
             let idx = self.pinned_fns.len();
-            self.pinned_fns.push(obj.unbind());
+            self.pinned_fns.push((obj.unbind(), fail_eps));
             Ok(StackSlot::Static(StaticSlot::PyFn(idx)))
         } else if !push_null
             && let Some(s) = island::unbox_scalar(raw)
@@ -808,30 +812,37 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         pin_idx: usize,
         args: &[ValueId],
     ) -> Result<(BlockId, StackSlot), LiftErr> {
-        let callee_ptr = self.pinned_fns[pin_idx].as_ptr();
+        let callee_ptr = self.pinned_fns[pin_idx].0.as_ptr();
+        let mut blocker_eps = self.pinned_fns[pin_idx].1.clone();
         let ckey = callee_ptr as usize;
         if self.active_callees.contains(&ckey) {
             return Err(s_err("recursive Python call"));
         }
+        let fail_on_callee =
+            |reason: String, eps: Vec<(Arc<WatchedEpoch>, u64)>| LiftErr::UnsupportedGlobal {
+                reason,
+                watched_epochs: eps,
+            };
         if *self.inline_nodes_left == 0 {
-            return Err(s_err("inline node budget exceeded"));
+            return Err(fail_on_callee(
+                "inline node budget exceeded".into(),
+                blocker_eps,
+            ));
         }
         // Watch callee func_epoch strictly before snapshotting fn_info so concurrent
         // __code__/__defaults__/__kwdefaults__ writes invalidate this build on install.
         if let Some(wf) = self.hooks.fn_epoch {
             let (ep, snap) = wf(callee_ptr).map_err(LiftErr::Structural)?;
             self.record_epoch(&ep, snap);
+            if !blocker_eps.iter().any(|(e, _)| Arc::ptr_eq(e, &ep)) {
+                blocker_eps.push((ep, snap));
+            }
         }
-        let non_inlinable =
-            |watched: &[(Arc<WatchedEpoch>, u64)], reason: &str| LiftErr::UnsupportedGlobal {
-                reason: reason.into(),
-                watched_epochs: watched.to_vec(),
-            };
         let Some(ci) = island::fn_info(self.py, callee_ptr) else {
-            return Err(non_inlinable(&self.watched_epochs, "callee fn_info failed"));
+            return Err(fail_on_callee("callee fn_info failed".into(), blocker_eps));
         };
         if !ci.is_plain || ci.has_exception_table != 0 {
-            return Err(non_inlinable(&self.watched_epochs, "non-inlinable callee"));
+            return Err(fail_on_callee("non-inlinable callee".into(), blocker_eps));
         }
         let Some(cmeta) = ci
             .code
@@ -839,17 +850,19 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
             .and_then(|c| island::code_meta(self.py, c.as_ptr()))
             .filter(CodeMeta::is_plain_scalar_sig)
         else {
-            return Err(non_inlinable(&self.watched_epochs, "non-scalar callee"));
+            return Err(fail_on_callee("non-scalar callee".into(), blocker_eps));
         };
         if cmeta.argcount() != args.len() {
-            return Err(s_err("callee arity mismatch"));
+            return Err(fail_on_callee("callee arity mismatch".into(), blocker_eps));
         }
         // Charge bytecode cost before recursing so deep acyclic chains hit budget, not stack limit.
         let pre_cost = cmeta.decode().count().max(1);
-        *self.inline_nodes_left = self
-            .inline_nodes_left
-            .checked_sub(pre_cost)
-            .ok_or_else(|| s_err("inline node budget exceeded"))?;
+        *self.inline_nodes_left =
+            self.inline_nodes_left
+                .checked_sub(pre_cost)
+                .ok_or_else(|| {
+                    fail_on_callee("inline node budget exceeded".into(), blocker_eps.clone())
+                })?;
         let callee_tys: Vec<ValType> = args.iter().map(|&v| self.val_ty(v)).collect();
         self.active_callees.push(ckey);
         let lifted = lift_function_inner(
@@ -871,21 +884,26 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
                 reason,
                 watched_epochs,
             }) => {
-                for (ep, snap) in &watched_epochs {
-                    self.record_epoch(ep, *snap);
+                for (ep, snap) in watched_epochs {
+                    if !blocker_eps.iter().any(|(e, _)| Arc::ptr_eq(e, &ep)) {
+                        blocker_eps.push((ep, snap));
+                    }
                 }
-                return Err(non_inlinable(&self.watched_epochs, &reason));
+                return Err(fail_on_callee(reason, blocker_eps));
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(fail_on_callee(e.message().to_owned(), blocker_eps)),
         };
         let extra_cost = lifted.graph.insts.len().saturating_sub(pre_cost);
         *self.inline_nodes_left = self
             .inline_nodes_left
             .checked_sub(extra_cost)
-            .ok_or_else(|| s_err("inline node budget exceeded"))?;
+            .ok_or_else(|| fail_on_callee("inline node budget exceeded".into(), blocker_eps))?;
         for (ep, snap) in &lifted.epoch_checks {
             self.record_epoch(ep, *snap);
         }
+        self.max_call_depth = self
+            .max_call_depth
+            .max(lifted.max_call_depth.saturating_add(1));
         Ok(self.splice_graph(bb, lifted.graph, lifted.ret_kind, args))
     }
 
@@ -1571,6 +1589,7 @@ fn lift_function_inner<'py>(
         hooks,
         active_callees: budget.active.to_vec(),
         inline_nodes_left: budget.nodes_left,
+        max_call_depth: 0,
         pinned_fns: Vec::new(),
         graph,
         blocks_by_key: BTreeMap::new(),
@@ -1585,6 +1604,10 @@ fn lift_function_inner<'py>(
         ctx.process_block(pc, &shape, bb)?;
     }
     let ret_kind = ctx.ret_kind.ok_or_else(|| s_err("no reachable return"))?;
+    // Check on newly-inlined callers after splicing so forwarded root args keep `is` identity.
+    if budget.active.len() == 1 && ctx.max_call_depth > 0 && has_escaping_param(&ctx.graph) {
+        return Err(s_err("escaping parameter preserves identity"));
+    }
     verify_graph(&ctx.graph).map_err(|e| LiftErr::Structural(format!("verify_graph: {e:?}")))?;
     let guards_in_loop = guards_in_loops(&ctx.graph);
     let has_safepoint = ctx
@@ -1598,6 +1621,39 @@ fn lift_function_inner<'py>(
         epoch_checks: ctx.watched_epochs,
         guards_in_loop,
         has_safepoint,
+        max_call_depth: ctx.max_call_depth,
+    })
+}
+
+fn has_escaping_param(graph: &PrimGraph) -> bool {
+    let mut tainted = vec![false; graph.value_types.len()];
+    let mut changed = false;
+    for inst in graph.insts.values() {
+        if let PrimOp::Param { .. } = inst.op
+            && let Some((v, ty)) = inst.result
+            && ty != ValType::Bool
+        {
+            tainted[v.index()] = true;
+            changed = true;
+        }
+    }
+    while changed {
+        changed = false;
+        for blk in graph.blocks.values() {
+            for (target, args) in blk.term.succs().into_iter().flatten() {
+                for (&(pv, _), &av) in graph.blocks[target].params.iter().zip(args) {
+                    if tainted[av.index()] && !tainted[pv.index()] {
+                        tainted[pv.index()] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    graph.blocks.values().any(|b| match &b.term {
+        Terminator::Return(v) => tainted[v.index()],
+        Terminator::ReturnTuple(vs) => vs.iter().any(|v| tainted[v.index()]),
+        Terminator::Jump { .. } | Terminator::BranchIf { .. } | Terminator::Deopt { .. } => false,
     })
 }
 

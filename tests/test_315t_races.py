@@ -821,9 +821,12 @@ class TestFreeThreadedRaces(unittest.TestCase):
             th.join()
         self.assertEqual(errors, [], f"concurrent py call invalidation errors: {errors}")
 
-        ns["h_a"].__code__ = c_a
+        # Writers finish at i=199: helper is h_b (offset 21) and h_a.__code__ is c_c (offset 31).
+        self.assertEqual(caller(5), 26, "post-race helper=h_b must return 26")
         ns["helper"] = ns["h_a"]
-        self.assertEqual(caller(5), 16)
+        self.assertEqual(caller(5), 36, "post-race helper=h_a (c_c) must return 36")
+        ns["h_a"].__code__ = c_a
+        self.assertEqual(caller(5), 16, "restored h_a (c_a) must return 16")
 
 
 if __name__ == "__main__":

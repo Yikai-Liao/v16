@@ -697,6 +697,11 @@ uint32_t v16_enter_fast(
     return status;
 }
 
+int v16_py_recursion_remaining(void) {
+    PyThreadState *ts = current_tstate();
+    return ts != NULL ? ts->py_recursion_remaining : 0;
+}
+
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val) {
     PyThreadState *ts = current_tstate();
     if (ts == NULL || ts->interp == NULL) return 0;

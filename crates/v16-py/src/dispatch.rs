@@ -278,6 +278,7 @@ pub struct CompiledFn {
     pub sig: SigKey,
     pub ret_kind: RetKind,
     pub has_safepoint: bool,
+    pub max_call_depth: u32,
     pub epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
     pub guards_in_loop: u64,
     pub guards_hoisted_licm: u64,
@@ -1361,6 +1362,7 @@ fn build_compiled(
         sig,
         ret_kind: lifted.ret_kind,
         has_safepoint: lifted.has_safepoint,
+        max_call_depth: lifted.max_call_depth,
         epoch_checks: lifted.epoch_checks,
         guards_in_loop: lifted.guards_in_loop,
         guards_hoisted_licm: opt.guards_hoisted_licm as u64,
@@ -1665,9 +1667,17 @@ fn dispatch_slow(
         RetKind::Scalar(ty) => std::slice::from_ref(ty),
         RetKind::Tuple(tys) => tys,
     };
+    if comp.max_call_depth > 0 {
+        let need = i32::try_from(comp.max_call_depth).unwrap_or(i32::MAX);
+        if island::py_recursion_remaining(py) <= need {
+            counters.inc(C_FALLBACK);
+            return cf.call_orig(orig_vc);
+        }
+    }
     if let Some(pub_h) = comp.published.get()
         && !pub_h.is_retired()
         && !explicit
+        && comp.max_call_depth == 0
         && nargs <= 32
         && ret_types.len() <= 8
         && no_forced_deopt
@@ -2478,6 +2488,7 @@ mod tests {
             sig,
             ret_kind: RetKind::Scalar(ValType::I64),
             has_safepoint: false,
+            max_call_depth: 0,
             epoch_checks,
             guards_in_loop: 0,
             guards_hoisted_licm: 0,

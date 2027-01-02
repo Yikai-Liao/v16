@@ -250,6 +250,7 @@ unsafe extern "C" {
         tags: *mut u8,
     ) -> u32;
     fn v16_eval_breaker_snapshot(eb: *mut *const usize, clean: *mut u64) -> c_int;
+    fn v16_py_recursion_remaining() -> c_int;
     fn v16_unbox_scalar(obj: *mut PyObj, bits: *mut u64) -> u32;
     fn v16_module_method(
         obj: *mut PyObj,
@@ -689,6 +690,12 @@ pub fn code_meta<'py>(_py: Python<'py>, code: *mut PyObj) -> Option<CodeMeta<'py
             _py: PhantomData,
         })
     }
+}
+
+#[inline]
+pub fn py_recursion_remaining(_py: Python<'_>) -> i32 {
+    // SAFETY: Called on the executing Python thread with active Python thread state.
+    unsafe { v16_py_recursion_remaining() }
 }
 
 #[inline]
