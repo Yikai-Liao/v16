@@ -34,6 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 lb_dir = str(REPO_ROOT / "bench/tools")
 if lb_dir not in sys.path:
     sys.path.insert(0, lb_dir)
+from _witness import assert_native_witness
 import honest_leaderboard
 
 NOP_TEXT_RE = re.compile(
@@ -444,23 +445,28 @@ class TestAntiCheatGates(unittest.TestCase):
                 "        acc += i\n"
                 "    return acc\n",
                 (32, 2),
+                240,
             ),
         ]
         emitted: set[str] = set()
-        for name, tmpl, sample_args in probes:
+        for entry in probes:
+            name, tmpl, sample_args = entry[0], entry[1], entry[2]
+            expected = entry[3] if len(entry) == 4 else None
             fn, _ = _exec_fresh(tmpl.format(name=name), name)
             for _ in range(4):
-                fn(*sample_args)
+                got = fn(*sample_args)
+                if expected is not None:
+                    self.assertEqual(got, expected, f"{name}{sample_args}: got={got!r} expected={expected!r}")
             info = v16.inspect(fn)
-            self.assertTrue(info["compiled"], name)
+            assert_native_witness(self, info, min_calls=3, label=name)
             self.assertTrue(info["prim_ir"], f"{name} returned empty prim_ir")
+            if expected is not None:
+                self.assertIn("Guard", info["prim_ir"], f"{name} missing Guard in live prim_ir: {info['prim_ir']}")
             emitted.update(info["prim_ir"])
             dr = debug.dry_run(fn, sample_args, arch="arm64")
-            for row in dr.get("flat_ssa", ()):
-                if isinstance(row, dict) and row.get("op"):
-                    emitted.add(row["op"])
+            self.assertTrue(dr.get("flat_ssa"), f"{name} dry_run(arm64) returned empty flat_ssa")
 
-        # 100% live coverage across all 7 orthogonal PrimOps in crates/v16-ir/src/op.rs.
+        # 100% live coverage across all orthogonal PrimOps in crates/v16-ir/src/op.rs.
         required_live = set(src_ops)
         missing = sorted(required_live - emitted)
         self.assertFalse(missing, f"missing live emitted ops {missing}; emitted={sorted(emitted)}")

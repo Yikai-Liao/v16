@@ -717,10 +717,21 @@ fn guard_constant_fold_and_dce() {
     let sum = g.binary(e, BinaryOp::Add, x, y);
     g.set_term(e, Terminator::Return(sum));
     let orig = g.clone();
-    assert!(!dce(&mut g));
-    assert_eq!(g.op_names().iter().filter(|&&n| n == "Guard").count(), 2);
+    let dce_changed = dce(&mut g);
+    let after_dce = g.op_names();
+    assert!(
+        !dce_changed && after_dce.iter().filter(|&&n| n == "Guard").count() == 2,
+        "dce dropped dynamic guard: changed={dce_changed} orig={:?} after={after_dce:?}",
+        orig.op_names()
+    );
     optimize_graph(&mut g);
-    assert_eq!(g.op_names().iter().filter(|&&n| n == "Guard").count(), 1);
+    let after_opt = g.op_names();
+    assert_eq!(
+        after_opt.iter().filter(|&&n| n == "Guard").count(),
+        1,
+        "expected const-true guard (3) folded and guard (4) kept: orig={:?} after={after_opt:?}",
+        orig.op_names()
+    );
     verify_and_compare(
         &orig,
         &g,
@@ -740,7 +751,12 @@ fn guard_constant_fold_and_dce() {
     gf.set_term(fe, Terminator::Return(fx));
     let forig = gf.clone();
     optimize_graph(&mut gf);
-    assert!(!gf.op_names().contains(&"SafepointPoll"));
+    let fafter = gf.op_names();
+    assert!(
+        !fafter.contains(&"SafepointPoll"),
+        "expected SafepointPoll after false guard (11) dropped: orig={:?} after={fafter:?}",
+        forig.op_names()
+    );
     assert_eq!(
         eval_reference(&gf, &[Val::I64(1)], 16).unwrap_err(),
         EvalExit::Deopt(11)
