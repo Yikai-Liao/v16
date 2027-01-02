@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import gc
 import math
+import os
 import pathlib
 import struct
+import subprocess
 import sys
 import threading
 import types
@@ -1214,6 +1216,291 @@ class TestResumeFrame(unittest.TestCase):
         t.start()
         t.join()
         self.assertEqual(out, [50])
+
+
+class TestPlainDefaultArgs(unittest.TestCase):
+    def setUp(self) -> None:
+        _v16.enable(warmup=1)
+
+    def tearDown(self) -> None:
+        _v16.disable()
+
+    def test_pos_defaults_fill_and_reuse(self) -> None:
+        def scale(x: int, k: int = 3, bias: float = 0.5) -> float:
+            acc = 0.0
+            for i in range(4):
+                acc += (x + i) * k + bias
+            return acc
+
+        def flag_mul(x: int, neg: bool = True) -> int:
+            return -x if neg else x
+
+        for args in ((2,), (2, 5), (2, 5, 1.5), (4,)):
+            _v16.disable()
+            exp = scale(*args)  # type: ignore[arg-type]
+            _v16.enable(warmup=1)
+            self.assertEqual(scale(*args), exp, f"scale{args}")  # type: ignore[arg-type]
+        scale_info = _v16.inspect(scale)
+        assert_native_witness(self, scale_info, min_calls=4, label="scale")
+        self.assertEqual(
+            [e["param_types"] for e in scale_info["entries"]],
+            [["i64", "i64", "f64"]],
+            f"scale entries mismatch: {scale_info}",
+        )
+        dr = v16.debug.dry_run(scale, (2,), arch="x86_64")
+        self.assertTrue(
+            dr["ok"],
+            f"dry_run(scale, (2,), arch='x86_64') failed: {dr.get('error')!r}",
+        )
+
+        def mask(x: int, m: float = 0.5) -> int:
+            return x & m  # type: ignore[operator]
+
+        for arch in ("x86_64", "arm64"):
+            for sample_args, want_ok in (((2,), False), ((2, 0.5), False), ((2, 1), True)):
+                mdr = v16.debug.dry_run(mask, sample_args, arch=arch)
+                self.assertIs(
+                    mdr["ok"],
+                    want_ok,
+                    f"dry_run(mask, {sample_args!r}, arch={arch!r}) expected ok={want_ok}, got {mdr}",
+                )
+
+        self.assertEqual(flag_mul(7), -7)
+        self.assertEqual(flag_mul(7, False), 7)
+        fm_info = _v16.inspect(flag_mul)
+        assert_native_witness(self, fm_info, min_calls=2, label="flag_mul")
+        self.assertEqual(
+            [e["param_types"] for e in fm_info["entries"]],
+            [["i64", "bool"]],
+            f"flag_mul omitted bool default not bound as bool: {fm_info}",
+        )
+
+    def test_pos_defaults_wide_and_zero_args(self) -> None:
+        def all_def(a: int = 1, b: float = 2.5, c: bool = True) -> float:
+            return a + b + (10 if c else 0)
+
+        def wide10(
+            a0: int,
+            a1: int,
+            a2: int,
+            a3: int,
+            a4: int,
+            a5: int,
+            a6: int,
+            a7: int = 8,
+            a8: int = 9,
+            a9: int = 10,
+        ) -> tuple[int, int, int]:
+            return (a7, a8, a9)
+
+        def wide11_from9(
+            a0: int,
+            a1: int,
+            a2: int,
+            a3: int,
+            a4: int,
+            a5: int,
+            a6: int,
+            a7: int,
+            a8: int,
+            a9: int = 10,
+            a10: int = 11,
+        ) -> tuple[int, int, int]:
+            return (a8, a9, a10)
+
+        self.assertEqual(all_def(), 13.5)
+        self.assertEqual(all_def(2), 14.5)
+        self.assertEqual(all_def(2, 3.5, False), 5.5)
+        ad_info = _v16.inspect(all_def)
+        assert_native_witness(self, ad_info, min_calls=3, label="all_def")
+        self.assertEqual(
+            [e["param_types"] for e in ad_info["entries"]],
+            [["i64", "f64", "bool"]],
+            f"all_def entries mismatch: {ad_info}",
+        )
+        self.assertEqual(wide10(1, 2, 3, 4, 5, 6, 7), (8, 9, 10))
+        self.assertEqual(wide10(1, 2, 3, 4, 5, 6, 7, 100), (100, 9, 10))
+        assert_native_witness(self, _v16.inspect(wide10), min_calls=2, label="wide10")
+        self.assertEqual(wide11_from9(1, 2, 3, 4, 5, 6, 7, 8, 9), (9, 10, 11))
+        self.assertEqual(wide11_from9(1, 2, 3, 4, 5, 6, 7, 8, 9, 99), (9, 99, 11))
+        assert_native_witness(self, _v16.inspect(wide11_from9), min_calls=2, label="wide11_from9")
+        # Generated arities 9..13 verify ordered trailing-default binding across wide entry.
+        for arity in range(9, 14):
+            params = ", ".join(f"p{i}" + (f"={i + 100}" if i >= arity - 3 else "") for i in range(arity))
+            tail = ", ".join(f"p{i}" for i in range(arity - 3, arity))
+            ns: dict[str, object] = {}
+            exec(f"def gen_w({params}):\n    return ({tail})\n", ns)
+            gfn = ns["gen_w"]
+            base_args = tuple(range(arity - 3))
+            _v16.disable()
+            exp_base = gfn(*base_args)  # type: ignore[operator]
+            exp_ov = gfn(*base_args, 777)  # type: ignore[operator]
+            _v16.enable(warmup=1)
+            self.assertEqual(gfn(*base_args), exp_base, f"gen_w arity={arity} args={base_args}")  # type: ignore[operator]
+            self.assertEqual(gfn(*base_args, 777), exp_ov, f"gen_w arity={arity} override=777")  # type: ignore[operator]
+            assert_native_witness(self, _v16.inspect(gfn), min_calls=2, label=f"gen_w_{arity}")
+
+    def test_pos_defaults_errors_and_mutate(self) -> None:
+        def f(a: int, b: int = 10) -> int:
+            return a + b
+
+        self.assertEqual(f(5), 15)
+        assert_native_witness(self, _v16.inspect(f), min_calls=1, label="f")
+        self.assertEqual(f(5, b=20), 25)
+        with self.assertRaises(TypeError):
+            f()  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            f(1, 2, 3)  # type: ignore[call-arg]
+        inv0 = _v16.stats()["watcher_invalidations"]
+        f.__defaults__ = (99,)
+        self.assertEqual(f(5), 104)
+        f_info = _v16.inspect(f)
+        # INTENTIONALLY_UNCOMPILABLE: invalidated after __defaults__ mutation
+        self.assertFalse(
+            f_info["compiled"],
+            f"f(5) after f.__defaults__=(99,) expected compiled=False, got {f_info}",
+        )
+        self.assertGreaterEqual(_v16.stats()["watcher_invalidations"], inv0 + 1)
+
+        def non_scalar_def(a: int, b: object = None) -> int:
+            return a if b is None else a + int(b)  # type: ignore[arg-type]
+
+        def kw_def(a: int, b: int = 3, *, c: int = 5) -> int:
+            return a + b + c
+
+        self.assertEqual(non_scalar_def(7), 7)
+        ns_info = _v16.inspect(non_scalar_def)
+        # INTENTIONALLY_UNCOMPILABLE: non-scalar default argument (None)
+        self.assertFalse(
+            ns_info["compiled"],
+            f"non_scalar_def(7) expected compiled=False, got {ns_info}",
+        )
+        for _ in range(4):
+            self.assertEqual(non_scalar_def(7), 7)
+        ns_after = _v16.inspect(non_scalar_def)
+        self.assertFalse(
+            ns_after["vectorcall_bound"],
+            f"non_scalar_def(7) x5 expected vectorcall_bound=False, got {ns_after}",
+        )
+        self.assertEqual(kw_def(1), 9)
+        kw_info = _v16.inspect(kw_def)
+        self.assertFalse(
+            kw_info["vectorcall_bound"],
+            f"kw_def(1) expected vectorcall_bound=False, got {kw_info}",
+        )
+
+    def test_nan_default_identity(self) -> None:
+        sentinel = float("nan")
+
+        def pick(x: float = sentinel) -> float:
+            return x
+
+        def pick_tup(x: float = sentinel) -> tuple[float, int]:
+            return x, 1
+
+        def pick_cmp(x: float = sentinel) -> float:
+            return x * 1.0
+
+        self.assertIs(pick(), sentinel)
+        self.assertEqual({sentinel: 1}[pick()], 1)
+        self.assertIs(pick(sentinel), sentinel)
+        self.assertIs(pick_tup()[0], sentinel)
+        self.assertEqual({sentinel: 1}[pick_tup()[0]], 1)
+        self.assertEqual(pick_tup()[1], 1)
+        # Computed float result does not alias the input object and still executes natively.
+        got_c = pick_cmp()
+        self.assertNotEqual(got_c, got_c)
+        assert_native_witness(self, _v16.inspect(pick_cmp), min_calls=1, label="pick_cmp")
+
+    def test_watcher_exhaustion_safe(self) -> None:
+        script = (
+            "import ctypes, v16\n"
+            "CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)\n"
+            "cbs, wids = [], []\n"
+            "add = ctypes.pythonapi.PyFunction_AddWatcher\n"
+            "add.argtypes = [CB]\n"
+            "add.restype = ctypes.c_int\n"
+            "clr = ctypes.pythonapi.PyFunction_ClearWatcher\n"
+            "clr.argtypes = [ctypes.c_int]\n"
+            "clr.restype = ctypes.c_int\n"
+            "try:\n"
+            "    while True:\n"
+            "        cb = CB(lambda ev, fn, nv: 0)\n"
+            "        try:\n"
+            "            wid = add(cb)\n"
+            "        except RuntimeError:\n"
+            "            break\n"
+            "        if wid < 0:\n"
+            "            break\n"
+            "        cbs.append(cb)\n"
+            "        wids.append(wid)\n"
+            "    def f(a, b=2):\n"
+            "        return a + b\n"
+            "    def mul(a, b=2):\n"
+            "        return a * b\n"
+            "    assert v16._v16.compile(f) is False\n"
+            "    assert v16._v16.call(f, 3) == 5\n"
+            "    f.__code__ = mul.__code__\n"
+            "    got = v16._v16.call(f, 3)\n"
+            "    assert got == 6, f'stale code returned {got} instead of 6'\n"
+            "    v16.enable(warmup=1)\n"
+            "    assert f(3) == 6\n"
+            "    assert not v16._v16.inspect(f)['compiled']\n"
+            "finally:\n"
+            "    for wid in wids:\n"
+            "        clr(wid)\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"watcher exhaustion subprocess failed: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+        )
+
+    def test_pos_defaults_race_315t(self) -> None:
+        def target(a: int, b: int = 10) -> int:
+            return a + b
+
+        self.assertEqual(target(1), 11)
+        assert_native_witness(self, _v16.inspect(target), min_calls=1, label="target")
+        errors: list[BaseException] = []
+
+        def mutator() -> None:
+            try:
+                for step in range(200):
+                    target.__defaults__ = (20,) if step % 2 == 0 else (10,)
+            except BaseException as exc:  # noqa: BLE001 - capture worker thread failure
+                errors.append(exc)
+
+        def caller() -> None:
+            try:
+                for step in range(200):
+                    got = target(step)
+                    if got not in (step + 10, step + 20):
+                        raise AssertionError(f"bad result {got} for step={step}")
+            except BaseException as exc:  # noqa: BLE001 - capture worker thread failure
+                errors.append(exc)
+
+        ts = [threading.Thread(target=mutator), threading.Thread(target=caller)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=15)
+            self.assertFalse(t.is_alive(), "default-arg race thread hung")
+        self.assertEqual(errors, [])
+        t_info = _v16.inspect(target)
+        # INTENTIONALLY_UNCOMPILABLE: invalidated after __defaults__ mutation storm
+        self.assertFalse(
+            t_info["compiled"],
+            f"target(step) after __defaults__ mutation storm expected compiled=False, got {t_info}",
+        )
 
 
 if __name__ == "__main__":

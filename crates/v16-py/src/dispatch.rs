@@ -29,7 +29,7 @@ use crate::ffi_guard;
 use crate::island::{self, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked};
 use crate::lifter::{
     CanonicalBuiltins, LiftErr, LiftedFn, RetKind, WatchFn, WatchedEpoch, is_scalar_candidate,
-    lift_function,
+    lift_function, ret_escapes_f64_param,
 };
 
 const PY_VECTORCALL_ARGUMENTS_OFFSET: usize = 1usize << (usize::BITS - 1);
@@ -278,6 +278,7 @@ pub struct CompiledFn {
     pub sig: SigKey,
     pub ret_kind: RetKind,
     pub has_safepoint: bool,
+    pub has_pos_defaults: bool,
     pub epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
     pub guards_in_loop: u64,
     pub guards_hoisted_licm: u64,
@@ -1001,48 +1002,87 @@ fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
 fn compile_to_artifact(
     py: Python<'_>,
     func: *mut PyObj,
-    resolve_types: impl FnOnce(usize) -> Result<Vec<ValType>, LiftErr>,
+    resolve_types: impl FnOnce(usize, &island::FnInfo<'_>) -> Result<Vec<ValType>, LiftErr>,
     arch: TargetArch,
     watch: Option<WatchFn>,
-) -> Result<(LiftedFn, SigKey, CompiledArtifact, OptStats), LiftErr> {
+) -> Result<(LiftedFn, SigKey, CompiledArtifact, OptStats, bool), LiftErr> {
     if !island::is_main_interpreter() {
         return Err(LiftErr::Structural("subinterpreters unsupported".into()));
     }
     let fi = island::fn_info(py, func)
-        .filter(|i| i.is_plain)
+        .filter(|i| i.is_plain || i.defaults.is_some())
         .ok_or_else(|| LiftErr::Structural("non-plain function".into()))?;
     let meta = fi
         .code
         .as_ref()
         .and_then(|c| island::code_meta(py, c.as_ptr()))
         .ok_or_else(|| LiftErr::Structural("code_meta failed".into()))?;
-    let arg_types = resolve_types(meta.argcount())?;
+    let arg_types = resolve_types(meta.argcount(), &fi)?;
     let mut lifted = lift_function(py, &fi, &meta, &arg_types, ensure_canon(py), watch)?;
+    if fi.defaults.is_some() && ret_escapes_f64_param(&lifted.graph) {
+        return Err(LiftErr::UnsupportedArgTypes("escaping float param".into()));
+    }
     let opt = optimize_graph(&mut lifted.graph);
     lifted.guards_in_loop = guards_in_loops(&lifted.graph) as u64;
     let art = compile_graph(&lifted.graph, arch).map_err(|e| LiftErr::Structural(e.to_string()))?;
-    Ok((lifted, SigKey::from_types(&arg_types), art, opt))
+    Ok((
+        lifted,
+        SigKey::from_types(&arg_types),
+        art,
+        opt,
+        fi.defaults.is_some(),
+    ))
+}
+
+fn scalar_val_type(obj: *mut PyObj, idx: usize) -> Result<ValType, LiftErr> {
+    match island::unbox_scalar(obj) {
+        Some(PyScalar::I64(_)) => Ok(ValType::I64),
+        Some(PyScalar::F64(_)) => Ok(ValType::F64),
+        Some(PyScalar::Bool(_)) => Ok(ValType::Bool),
+        Some(PyScalar::None) | None => Err(LiftErr::Structural(format!("bad sample arg {idx}"))),
+    }
 }
 
 fn infer_sample_arg_types(
     sample_args: Option<&Bound<'_, PyTuple>>,
     argcount: usize,
+    fi: &island::FnInfo<'_>,
 ) -> Result<Vec<ValType>, LiftErr> {
-    let Some(tup) = sample_args.filter(|t| !t.is_empty()) else {
+    let Some(tup) = sample_args else {
         return Ok(vec![ValType::I64; argcount]);
     };
-    if tup.len() != argcount {
-        return Err(LiftErr::Structural("sample_args length mismatch".into()));
+    if tup.is_empty() && fi.defaults.is_none() {
+        return Ok(vec![ValType::I64; argcount]);
     }
-    tup.iter()
-        .enumerate()
-        .map(|(i, o)| match island::unbox_scalar(o.as_ptr()) {
-            Some(PyScalar::I64(_)) => Ok(ValType::I64),
-            Some(PyScalar::F64(_)) => Ok(ValType::F64),
-            Some(PyScalar::Bool(_)) => Ok(ValType::Bool),
-            Some(PyScalar::None) | None => Err(LiftErr::Structural(format!("bad sample arg {i}"))),
-        })
-        .collect()
+    let supplied = tup.len();
+    if supplied == argcount {
+        return tup
+            .iter()
+            .enumerate()
+            .map(|(i, o)| scalar_val_type(o.as_ptr(), i))
+            .collect();
+    }
+    if supplied < argcount
+        && let Some(defs) = fi.defaults.as_ref().and_then(|d| d.cast::<PyTuple>().ok())
+    {
+        let ndef = defs.len();
+        let required = argcount.saturating_sub(ndef);
+        if supplied >= required {
+            let mut out = Vec::with_capacity(argcount);
+            for (i, o) in tup.iter().enumerate() {
+                out.push(scalar_val_type(o.as_ptr(), i)?);
+            }
+            let def_start = supplied - required;
+            for i in supplied..argcount {
+                let d = defs
+                    .get_item(def_start + (i - supplied))
+                    .map_err(|_| LiftErr::Structural("default arg OOB".into()))?;
+                out.push(scalar_val_type(d.as_ptr(), i)?);
+            }
+            return Ok(out);
+        }
+    }
+    Err(LiftErr::Structural("sample_args length mismatch".into()))
 }
 
 fn require_py_func(obj: &Bound<'_, PyAny>) -> PyResult<*mut PyObj> {
@@ -1080,12 +1120,12 @@ pub(crate) fn compile_dry_run<'py>(
     match compile_to_artifact(
         py,
         func_ptr,
-        |n| infer_sample_arg_types(sample_args, n),
+        |n, fi| infer_sample_arg_types(sample_args, n, fi),
         target,
         None,
     ) {
         Err(e) => err = e.message().to_owned(),
-        Ok((lifted, _, art, _)) => {
+        Ok((lifted, _, art, _, _)) => {
             ok = true;
             code_bytes = art.code().len() as u64;
             for (iid, inst) in lifted.graph.insts.iter() {
@@ -1127,10 +1167,10 @@ pub(crate) fn dry_run<'py>(
     arch: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let target = parse_target_arch(arch)?;
-    let (_, _, art, _) = compile_to_artifact(
+    let (_, _, art, _, _) = compile_to_artifact(
         py,
         require_py_func(func)?,
-        |n| Ok(vec![ValType::I64; n]),
+        |n, _| Ok(vec![ValType::I64; n]),
         target,
         None,
     )
@@ -1164,10 +1204,18 @@ impl CallFrame {
         assert_unlocked();
         if let Some(f) = vc.or_else(island::fn_stock_vectorcall) {
             // SAFETY: Passes borrowed args/nargsf/kwnames untouched with no extra INCREF.
-            unsafe { f(self.func, self.args, self.nargsf, self.kwnames) }
-        } else {
-            ptr::null_mut()
+            return unsafe { f(self.func, self.args, self.nargsf, self.kwnames) };
         }
+        let cur = island::fn_get_vectorcall(self.func);
+        if let Some(f) = cur.filter(|_| !is_hook_vc(cur)) {
+            // SAFETY: Unhooked `func->vectorcall` holds CPython's stock trampoline on 3.15+.
+            return unsafe { f(self.func, self.args, self.nargsf, self.kwnames) };
+        }
+        // SAFETY: Always set an exception before returning NULL.
+        unsafe {
+            ffi::PyErr_SetString(ffi::PyExc_SystemError, c"missing stock vectorcall".as_ptr());
+        }
+        ptr::null_mut()
     }
 }
 
@@ -1291,11 +1339,15 @@ fn build_compiled(
         .map_err(|ep| BuildFail::Budget(BudgetBlock::Fuel(ep)))?;
     let arch =
         TargetArch::host().map_err(|e| BuildFail::Lift(LiftErr::Structural(e.to_string())))?;
-    let _ = ensure_watchers();
-    let (lifted, sig, art, opt) = compile_to_artifact(
+    if ensure_watchers().is_none() {
+        return Err(BuildFail::Lift(LiftErr::Structural(
+            "watchers unavailable".into(),
+        )));
+    }
+    let (lifted, sig, art, opt, has_pos_defaults) = compile_to_artifact(
         py,
         f,
-        |n| Ok(sig.map_or_else(|| vec![ValType::I64; n], |s| s.to_vec())),
+        |n, _| Ok(sig.map_or_else(|| vec![ValType::I64; n], |s| s.to_vec())),
         arch,
         Some(watch_dict_key),
     )
@@ -1322,6 +1374,7 @@ fn build_compiled(
         sig,
         ret_kind: lifted.ret_kind,
         has_safepoint: lifted.has_safepoint,
+        has_pos_defaults,
         epoch_checks: lifted.epoch_checks,
         guards_in_loop: lifted.guards_in_loop,
         guards_hoisted_licm: opt.guards_hoisted_licm as u64,
@@ -1629,6 +1682,8 @@ fn dispatch_slow(
     if let Some(pub_h) = comp.published.get()
         && !pub_h.is_retired()
         && !explicit
+        && !comp.has_pos_defaults
+        && usize::from(comp.sig.arity) == nargs
         && nargs <= 32
         && ret_types.len() <= 8
         && no_forced_deopt
@@ -1707,15 +1762,44 @@ fn dispatch_wide(
     cf: CallFrame,
     nargs: usize,
     explicit: bool,
-    raw: &mut [u64],
-    tags: &mut [u8],
+    mut cap: usize,
 ) -> *mut PyObj {
-    let (sig, observed) = match island::enter_wide(cf.func, cf.args, raw, tags) {
-        island::ENTER_OK => (SigKey::from_tags(tags), false),
-        island::ENTER_OBSERVED => (None, true),
-        _ => (None, false),
-    };
-    dispatch_slow(py, cf, sig, observed, raw, nargs, explicit)
+    for _ in 0..4 {
+        let mut stack_raw = [0u64; 32];
+        let mut stack_tags = [0u8; 32];
+        let (mut heap_raw, mut heap_tags);
+        let (raw, tags) = if cap <= 32 {
+            (&mut stack_raw[..cap], &mut stack_tags[..cap])
+        } else {
+            heap_raw = vec![0u64; cap];
+            heap_tags = vec![0u8; cap];
+            (&mut heap_raw[..], &mut heap_tags[..])
+        };
+        let mut eff_arity = 0u16;
+        let status = island::enter_wide(cf.func, cf.args, nargs, raw, tags, &mut eff_arity);
+        if status == island::ENTER_WIDE {
+            let want = usize::from(eff_arity);
+            if want > cap {
+                cap = want;
+                continue;
+            }
+        }
+        let (sig, observed) = match status {
+            island::ENTER_OK => {
+                let eff = usize::from(eff_arity);
+                (SigKey::from_tags(&tags[..eff]), false)
+            }
+            island::ENTER_OBSERVED => (None, true),
+            _ => (None, false),
+        };
+        let filled = if sig.is_some() {
+            &raw[..usize::from(eff_arity)]
+        } else {
+            &[]
+        };
+        return dispatch_slow(py, cf, sig, observed, filled, nargs, explicit);
+    }
+    dispatch_slow(py, cf, None, false, &[], nargs, explicit)
 }
 
 fn dispatch_enter(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -> *mut PyObj {
@@ -1723,32 +1807,30 @@ fn dispatch_enter(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -
         return dispatch_slow(py, cf, None, false, &[], nargs, explicit);
     }
     if nargs > 8 {
-        if nargs <= 32 {
-            let (mut raw, mut tags) = ([0u64; 32], [0u8; 32]);
-            return dispatch_wide(
-                py,
-                cf,
-                nargs,
-                explicit,
-                &mut raw[..nargs],
-                &mut tags[..nargs],
-            );
-        }
-        let (mut raw, mut tags) = (vec![0u64; nargs], vec![0u8; nargs]);
-        return dispatch_wide(py, cf, nargs, explicit, &mut raw, &mut tags);
+        return dispatch_wide(py, cf, nargs, explicit, nargs);
     }
 
-    let (mut raw, mut sig_bits) = ([0u64; 8], 0u16);
+    let (mut raw, mut sig_bits, mut eff_arity) = ([0u64; 8], 0u16, 0u16);
     let (sig, observed) = if cf.kwnames.is_null() {
-        match island::enter_fast(cf.func, cf.args, nargs, &mut raw, &mut sig_bits) {
+        match island::enter_fast(
+            cf.func,
+            cf.args,
+            nargs,
+            &mut raw,
+            &mut sig_bits,
+            &mut eff_arity,
+        ) {
             island::ENTER_OK => (
                 Some(SigKey {
-                    arity: nargs as u16,
+                    arity: eff_arity,
                     inline_tags: u64::from(sig_bits),
                     overflow: None,
                 }),
                 false,
             ),
+            island::ENTER_WIDE => {
+                return dispatch_wide(py, cf, nargs, explicit, usize::from(eff_arity));
+            }
             island::ENTER_OBSERVED => (None, true),
             _ => (None, false),
         }
@@ -1815,7 +1897,7 @@ fn get_or_insert_record<R>(
 
 fn is_candidate_func(py: Python<'_>, func: *mut PyObj) -> bool {
     island::fn_info(py, func).is_some_and(|fi| {
-        fi.is_plain
+        (fi.is_plain || fi.defaults.is_some())
             && fi.has_exception_table == 0
             && fi
                 .code
@@ -1947,7 +2029,9 @@ pub(crate) fn enable(
         return;
     }
     ensure_canon(py);
-    let _ = ensure_watchers();
+    if ensure_watchers().is_none() {
+        return;
+    }
     let eng = engine();
     eng.warmup.store(warmup.max(1), Ordering::Release);
     eng.type_hints.store(type_hints, Ordering::Release);
@@ -2021,7 +2105,9 @@ pub(crate) fn _begin_verify(py: Python<'_>, func: &Bound<'_, PyAny>) -> PyResult
         return Ok(0);
     }
     ensure_canon(py);
-    let _ = ensure_watchers();
+    if ensure_watchers().is_none() {
+        return Ok(0);
+    }
     let (key, prev_vc, is_cand) = (
         fptr as usize,
         island::fn_get_vectorcall(fptr),
@@ -2094,7 +2180,7 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
 }
 
 fn default_i64_sig(py: Python<'_>, func: *mut PyObj) -> Option<SigKey> {
-    let fi = island::fn_info(py, func).filter(|i| i.is_plain)?;
+    let fi = island::fn_info(py, func).filter(|i| i.is_plain || i.defaults.is_some())?;
     let meta = fi
         .code
         .as_ref()
@@ -2103,10 +2189,9 @@ fn default_i64_sig(py: Python<'_>, func: *mut PyObj) -> Option<SigKey> {
 }
 
 fn compile_raw(py: Python<'_>, func: *mut PyObj) -> bool {
-    if !island::is_main_interpreter() {
+    if !island::is_main_interpreter() || ensure_watchers().is_none() {
         return false;
     }
-    let _ = ensure_watchers();
     let budget = &engine().budget;
     let orig = non_hook_vc(island::fn_get_vectorcall(func));
     let (start_epoch, ready, blocked, has_size_blocks) =
@@ -2415,6 +2500,7 @@ mod tests {
             sig,
             ret_kind: RetKind::Scalar(ValType::I64),
             has_safepoint: false,
+            has_pos_defaults: false,
             epoch_checks,
             guards_in_loop: 0,
             guards_hoisted_licm: 0,
