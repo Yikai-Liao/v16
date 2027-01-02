@@ -859,6 +859,60 @@ class TestAntiCheatGates(unittest.TestCase):
             fails, warns, _ = honest_leaderboard.check_ratchet(slow, base_ratchet, mode_override=mode)
             self.assertEqual((len(fails), len(warns)), (1, 0) if mode == "strict" else (0, 1))
 
+    def test_leaderboard_tail_and_blockers(self) -> None:
+        """Worst-5 tail floor enforces hard fail in refactor mode; blockers cluster opcodes."""
+        rows = [
+            {
+                "id": f"suite/case_{i}/pr_core@serial",
+                "speedup": 0.5 + i * 0.2,
+                "cpython_ns": 100.0 * (i + 1),
+                "v16_ns": 120.0 * (i + 1),
+                "truly_native": i == 5,
+                "native_target_count": 1 if i == 5 else 0,
+                "target_count": 1,
+                "blockers": [] if i == 5 else (["BINARY_OP[[]]", "STORE_SUBSCR"] if i % 2 else ["BINARY_OP[[]]"]),
+                "repro": f"uv run --no-sync python bench/tools/honest_leaderboard.py --case suite/case_{i}/pr_core@serial --seed 42 --repeats 2",
+            }
+            for i in range(6)
+        ]
+        summary = honest_leaderboard._build_tail_and_attribution(rows)
+        self.assertEqual([r["id"] for r in summary["worst_5_slowdowns"]], [f"suite/case_{i}/pr_core@serial" for i in range(5)])
+        self.assertEqual([r["id"] for r in summary["top_5_missed_stock_time"]], [f"suite/case_{i}/pr_core@serial" for i in (4, 3, 2, 1, 0)])
+        self.assertEqual(summary["blocker_clusters"][0]["blocker"], "BINARY_OP[[]]")
+        self.assertEqual(summary["blocker_clusters"][0]["case_count"], 5)
+        self.assertEqual(summary["blocker_clusters"][1]["blocker"], "STORE_SUBSCR")
+
+        # Hard floor on min_tail_speedup must FAIL (never warn) even in refactor mode.
+        rep = {
+            "schema": "v16.honest_leaderboard.v2",
+            "tiers": [],
+            "legacy_participation_count": 1,
+            "overall_geomean_speedup": 1.5,
+            **summary,
+        }
+        rat = {"phase": "diet", "overall": {"min_native_count": 1, "min_geomean_speedup": 1.0}, "min_tail_speedup": 0.75}
+        for mode in ("strict", "refactor"):
+            fails, warns, _ = honest_leaderboard.check_ratchet(rep, rat, mode_override=mode)
+            self.assertEqual((len(fails), len(warns)), (1, 0), (mode, fails, warns))
+            self.assertIn("case_0", fails[0])
+            self.assertIn("min_tail_speedup", fails[0])
+        for bad in (float("nan"), float("inf"), True, -0.1):
+            fails, warns, _ = honest_leaderboard.check_ratchet(rep, dict(rat, min_tail_speedup=bad), mode_override="refactor")
+            self.assertEqual((len(fails), len(warns)), (1, 0), (bad, fails, warns))
+        empty_rep = dict(rep, worst_5_slowdowns=[])
+        fails, warns, _ = honest_leaderboard.check_ratchet(empty_rep, rat, mode_override="refactor")
+        self.assertEqual((len(fails), len(warns)), (1, 0), (fails, warns))
+        self.assertIn("missing case-level speedup data", fails[0])
+
+        # Bytecode extractor identifies Python 3.15 subscript opcodes.
+        def sub_fn(xs: list[int]) -> int:
+            xs[0] = xs[1]
+            return xs[0]
+
+        blockers = honest_leaderboard._extract_blockers([sub_fn], [{"truly_native": False}])
+        self.assertIn("BINARY_OP[[]]", blockers)
+        self.assertIn("STORE_SUBSCR", blockers)
+
     def test_gate5_antitoy_metamorphic_and_wx_traps(self) -> None:
         # 1. honest_leaderboard must reject partial-fallback and deopt-exiting targets as truly_native.
         self.assertFalse(
