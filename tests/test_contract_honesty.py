@@ -1118,7 +1118,7 @@ class TestContractHonesty(unittest.TestCase):
             )
 
     def test_post_import_class_methods_enrolled(self) -> None:
-        """Post-import enable() enrolls class static/class/regular methods without user hooks."""
+        """Post-import enable() enrolls class static/class methods without user hooks."""
         import importlib.util
         import os
         import sys
@@ -1218,37 +1218,80 @@ non_fn_cm = classmethod(99)
                 mod.calls,
                 {"meta_get": 0, "meta_getattr": 0, "desc_get": 0, "sub_sm": 0, "sub_cm": 0},
             )
-            self.assertTrue(_V16.inspect(mod.Mandelbrot._mandelbrot)["vectorcall_bound"])
-            self.assertTrue(_V16.inspect(mod.Mandelbrot.cm_add.__func__)["vectorcall_bound"])
-            self.assertTrue(_V16.inspect(mod.Mandelbrot.inst_add)["vectorcall_bound"])
-            self.assertTrue(_V16.inspect(mod.Mandelbrot.Inner.inner_sq)["vectorcall_bound"])
-            self.assertTrue(_V16.inspect(mod.Guarded.safe_fn)["vectorcall_bound"])
+            for enrolled_fn, want_bound in (
+                (mod.Mandelbrot._mandelbrot, True),
+                (mod.Mandelbrot.cm_add.__func__, True),
+                (mod.Mandelbrot.inst_add, False),
+                (mod.Mandelbrot.Inner.inner_sq, True),
+                (mod.Guarded.safe_fn, True),
+            ):
+                info = _V16.inspect(enrolled_fn)
+                self.assertIs(
+                    info["vectorcall_bound"],
+                    want_bound,
+                    f"{enrolled_fn.__qualname__}: vectorcall_bound={info['vectorcall_bound']} "
+                    f"expected={want_bound} info={info}",
+                )
 
             for fn, args, expected in (
                 (mod.Mandelbrot._mandelbrot, (10,), sum(i * i for i in range(10))),
                 (mod.Mandelbrot.Inner.inner_sq, (9,), 81),
                 (mod.Guarded.safe_fn, (5,), 12),
                 (mod.Mandelbrot.cm_add.__func__, (1, 8), 11),
-                (mod.Mandelbrot.inst_add, (1, 8), 13),
             ):
-                for _ in range(3):
-                    self.assertEqual(fn(*args), expected)
+                for call_idx in range(3):
+                    got = fn(*args)
+                    self.assertEqual(
+                        got,
+                        expected,
+                        f"{fn.__qualname__}{args} call#{call_idx}: got={got} expected={expected}",
+                    )
                 assert_native_witness(self, _V16.inspect(fn), min_calls=2, label=fn.__qualname__)
 
+            # Plain instance methods stay untouched on enable() so uncompilable receivers pay zero tax.
+            inst_got = mod.Mandelbrot.inst_add(1, 8)
+            self.assertEqual(inst_got, 13, f"Mandelbrot.inst_add(1, 8): got={inst_got} expected=13")
+            inst_info = _V16.inspect(mod.Mandelbrot.inst_add)
+            self.assertIs(
+                inst_info["compiled"],
+                False,
+                f"Mandelbrot.inst_add unexpectedly compiled: {inst_info}",
+            )
+
             # Bound classmethod call still matches CPython exactly.
-            self.assertEqual(mod.Mandelbrot.cm_add(8), 11)
+            cm_got = mod.Mandelbrot.cm_add(8)
+            self.assertEqual(cm_got, 11, f"Mandelbrot.cm_add(8): got={cm_got} expected=11")
 
             # disable() restores stock vectorcall (GIL) or deactivates native path (3.15t).
             before = _V16.inspect(mod.Mandelbrot._mandelbrot)
             _V16.disable()
             after_dis = _V16.inspect(mod.Mandelbrot._mandelbrot)
-            self.assertEqual(mod.Mandelbrot._mandelbrot(10), sum(i * i for i in range(10)))
+            dis_want = sum(i * i for i in range(10))
+            dis_got = mod.Mandelbrot._mandelbrot(10)
+            self.assertEqual(
+                dis_got,
+                dis_want,
+                f"disabled Mandelbrot._mandelbrot(10): got={dis_got} expected={dis_want}",
+            )
             after_call = _V16.inspect(mod.Mandelbrot._mandelbrot)
-            self.assertEqual(after_call["native_ok_returns"], before["native_ok_returns"])
+            self.assertEqual(
+                after_call["native_ok_returns"],
+                before["native_ok_returns"],
+                f"Mandelbrot._mandelbrot ran natively while disabled: "
+                f"before={before} after={after_call}",
+            )
             if sys._is_gil_enabled():
-                self.assertFalse(after_dis["vectorcall_bound"])
+                self.assertIs(
+                    after_dis["vectorcall_bound"],
+                    False,
+                    f"disable() left Mandelbrot._mandelbrot hooked: {after_dis}",
+                )
             else:
-                self.assertFalse(_V16.is_enabled())
+                self.assertIs(
+                    _V16.is_enabled(),
+                    False,
+                    "disable() left v16.is_enabled() == True on 3.15t",
+                )
         finally:
             sys.modules.pop(mod_name, None)
             _V16.enable(warmup=1)

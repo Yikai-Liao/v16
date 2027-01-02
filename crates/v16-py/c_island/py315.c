@@ -915,14 +915,18 @@ static int ptr_set_insert(PtrSet *s, uintptr_t k) {
     return 1;
 }
 
-static int append_dict_entries(PyObject *dict, PyObject *fns, PyObject *wrappers, PyObject *types) {
+static int append_dict_entries(
+    PyObject *dict, PyObject *fns, PyObject *wrappers, PyObject *types, int is_type_dict
+) {
     if (dict == NULL || !PyDict_Check(dict)) return 1;
     Py_ssize_t pos = 0;
     PyObject *k = NULL, *v = NULL;
     int ok = 1;
     Py_BEGIN_CRITICAL_SECTION(dict);
     while (PyDict_Next(dict, &pos, &k, &v)) {
-        if (PyFunction_Check(v)) {
+        // Class tp_dict only enrolls staticmethod/classmethod wrappers so instance
+        // methods taking non-scalar `self` incur zero vectorcall hook tax.
+        if (!is_type_dict && PyFunction_Check(v)) {
             if (PyList_Append(fns, v) < 0) ok = 0;
         } else if (Py_IS_TYPE(v, &PyStaticMethod_Type) || Py_IS_TYPE(v, &PyClassMethod_Type)) {
             if (PyList_Append(wrappers, v) < 0) ok = 0;
@@ -943,13 +947,14 @@ static int append_dict_entries(PyObject *dict, PyObject *fns, PyObject *wrappers
 PyObject *v16_collect_live_functions(PyObject *caller_globals) {
     PyObject *out = PyList_New(0);
     PyObject *work = PyList_New(0);
+    PyObject *type_work = PyList_New(0);
     PyObject *mods = PyList_New(0);
     PyObject *wrappers = PyList_New(0);
     PyObject *types = PyList_New(0);
     PyObject *func_key = PyUnicode_InternFromString("__func__");
     PtrSet seen = {NULL, 0u, 0u};
-    if (out == NULL || work == NULL || mods == NULL || wrappers == NULL || types == NULL ||
-        func_key == NULL) {
+    if (out == NULL || work == NULL || type_work == NULL || mods == NULL || wrappers == NULL ||
+        types == NULL || func_key == NULL) {
         PyErr_Clear();
         Py_XDECREF(out);
         out = NULL;
@@ -971,14 +976,17 @@ PyObject *v16_collect_live_functions(PyObject *caller_globals) {
     }
     // Iterative worklist walk over module dicts and ready heap-type tp_dict namespaces;
     // never invokes metaclasses, descriptors, or subclassed staticmethod/classmethod hooks.
-    Py_ssize_t wi = 0, ti = 0, wri = 0;
-    while (wi < PyList_GET_SIZE(work)) {
-        PyObject *d = Py_NewRef(PyList_GET_ITEM(work, wi++));
+    Py_ssize_t wi = 0, twi = 0, ti = 0, wri = 0;
+    while (wi < PyList_GET_SIZE(work) || twi < PyList_GET_SIZE(type_work)) {
+        const int is_type_dict = (wi >= PyList_GET_SIZE(work));
+        PyObject *d = Py_NewRef(
+            is_type_dict ? PyList_GET_ITEM(type_work, twi++) : PyList_GET_ITEM(work, wi++)
+        );
         if (!ptr_set_insert(&seen, (uintptr_t)d)) {
             Py_DECREF(d);
             continue;
         }
-        int ok = append_dict_entries(d, out, wrappers, types);
+        int ok = append_dict_entries(d, out, wrappers, types, is_type_dict);
         Py_DECREF(d);
         if (!ok) break;
         while (ti < PyList_GET_SIZE(types)) {
@@ -989,7 +997,7 @@ PyObject *v16_collect_live_functions(PyObject *caller_globals) {
                 if (PyErr_Occurred()) PyErr_Clear();
                 continue;
             }
-            if (PyDict_Check(td) && PyList_Append(work, td) < 0) PyErr_Clear();
+            if (PyDict_Check(td) && PyList_Append(type_work, td) < 0) PyErr_Clear();
             Py_DECREF(td);
         }
         while (wri < PyList_GET_SIZE(wrappers)) {
@@ -1010,6 +1018,7 @@ done:
     Py_XDECREF(types);
     Py_XDECREF(wrappers);
     Py_XDECREF(mods);
+    Py_XDECREF(type_work);
     Py_XDECREF(work);
     return out;
 }
