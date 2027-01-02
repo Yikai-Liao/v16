@@ -334,7 +334,22 @@ class TestFreeThreadedRaces(unittest.TestCase):
         self.assertEqual(errs, [])
         s1 = _V16.stats()
         self.assertEqual(s1["unit_allocs"] - s0["unit_allocs"], 1, (s0, s1))
-        assert_native_witness(self, _V16.inspect(cold_sf), label="cold_sf")
+        sf_info = _V16.inspect(cold_sf)
+        self.assertTrue(sf_info["compiled"], sf_info)
+        self.assertGreater(sf_info["native_ok_returns"], 0, sf_info)
+        self.assertEqual(sf_info["deopt_exits"], 0, sf_info)
+        self.assertEqual(
+            sf_info["native_ok_returns"] + sf_info["stock_fallbacks"] + sf_info["deopt_exits"],
+            8 * 40,
+            sf_info,
+        )
+        # Clean post-race sequential native witness window.
+        for i in range(4):
+            self.assertEqual(cold_sf(i, i), (i * 3) + (i ^ 7))
+        sf_post = _V16.inspect(cold_sf)
+        self.assertEqual(sf_post["native_ok_returns"] - sf_info["native_ok_returns"], 4, sf_post)
+        self.assertEqual(sf_post["stock_fallbacks"] - sf_info["stock_fallbacks"], 0, sf_post)
+        self.assertEqual(sf_post["deopt_exits"] - sf_info["deopt_exits"], 0, sf_post)
 
     def test_direct_hot_315t_and_toggle(self) -> None:
         """DirectHot256 narrow/wide calls must survive disable/enable on local closures."""

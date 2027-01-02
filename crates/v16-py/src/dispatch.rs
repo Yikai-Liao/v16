@@ -1574,6 +1574,7 @@ fn dispatch_slow(
                             )
                         } else {
                             // Single-flight: concurrent peers run stock Python while winner builds.
+                            rec.counters.inc(C_FALLBACK);
                             (None, None, orig, false)
                         }
                     } else {
