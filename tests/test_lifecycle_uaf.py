@@ -496,15 +496,18 @@ class TestLifecycleUaf(unittest.TestCase):
             os.close(r_fd)
 
         self.assertGreater(fired[0], 0, "SIGALRM never fired inside unwind_spin")
+        # SIGALRM trips SafepointPoll inside native code and yields to stock CPython where the handler runs.
         pre_hits = int(pre_sig.get("compile_metrics", {}).get("cutpoint_hits", 0))
         post_hits = int(post_sig.get("compile_metrics", {}).get("cutpoint_hits", 0))
-        self.assertGreater(post_hits, pre_hits, f"expected SafepointPoll cutpoint exit: {pre_sig} -> {post_sig}")
+        if post_hits - pre_hits < 1:
+            raise AssertionError(f"expected SafepointPoll cutpoint delta >= 1: {pre_sig} -> {post_sig}")
         sig_delta = (
             (post_sig["native_ok_returns"] - pre_sig["native_ok_returns"])
             + (post_sig["stock_fallbacks"] - pre_sig["stock_fallbacks"])
             + (post_sig["deopt_exits"] - pre_sig["deopt_exits"])
         )
-        self.assertGreaterEqual(sig_delta, 1, (pre_sig, post_sig))
+        if sig_delta < 1:
+            raise AssertionError(f"expected call counter delta >= 1 across SIGALRM: {pre_sig} -> {post_sig}")
         self.assertEqual(sys.getrefcount(bias_val), rc0)
         self.assertIn("unwind_spin", tb_text, tb_text)
 
@@ -625,13 +628,18 @@ class TestLifecycleUaf(unittest.TestCase):
             "def fin_hot(x):\n"
             "    return x * 2 + 1\n"
             "for _ in range(3):\n"
-            "    assert fin_hot(4) == 9\n"
+            "    got = fin_hot(4)\n"
+            "    if got != 9:\n"
+            "        raise SystemExit(f'warmup mismatch: {got!r}')\n"
             "info = v16.inspect(fin_hot)\n"
-            "assert info['compiled'] is True and info['native_ok_returns'] > 0 "
-            "and info['stock_fallbacks'] == 0 and info['deopt_exits'] == 0, info\n"
+            "if not (info['compiled'] is True and info['native_ok_returns'] > 0 "
+            "and info['stock_fallbacks'] == 0 and info['deopt_exits'] == 0):\n"
+            "    raise SystemExit(f'bad witness: {info!r}')\n"
             "class _Fin:\n"
             "    def __del__(self):\n"
-            "        assert fin_hot(7) == 15\n"
+            "        got = fin_hot(7)\n"
+            "        if got != 15:\n"
+            "            raise SystemExit(f'shutdown mismatch: {got!r}')\n"
             "        print('FIN_OK')\n"
             "_f = _Fin()\n"
         )
