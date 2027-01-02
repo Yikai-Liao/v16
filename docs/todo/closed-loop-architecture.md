@@ -87,7 +87,7 @@ Live line counts are reported by `tools/repo_guard.py`; structural dispositions 
 
 ## Single-Mechanism Vertical-Slice PR Plan
 
-Each PR changes one causal contract against `origin/main` with a live Python or supported-boundary witness, obeying [roadmap dependencies](../../ROADMAP.md#parallel-work-ordered-by-dependencies) and [delivery rules](README.md#delivery-rules-and-dependencies). Core deltas below are estimates.
+Each PR changes one causal contract against `origin/main` with a live Python or supported-boundary witness, obeying [roadmap dependencies](../../ROADMAP.md#milestone-chain) and [delivery rules](README.md#delivery-rules-and-dependencies). Core deltas below are estimates.
 
 | Slice | Single Causal Mechanism & Witness | Primary Touch Scope | Est. Core Delta |
 |---|---|---|---:|
