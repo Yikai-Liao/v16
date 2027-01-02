@@ -1848,9 +1848,27 @@ class DiffFuzzerTests(unittest.TestCase):
             (frozenset({_MetaInt(1)}), frozenset({1})),
         ):
             eq = _values_equal(sa, sb)
-            self.assertFalse(eq, f"expected {sa!r} != {sb!r} despite metaclass __eq__, got {eq}")
+            self.assertFalse(eq, f"expected {_fmt_val(sa)} != {_fmt_val(sb)} despite metaclass __eq__, got {eq}")
         self.assertTrue(_values_equal({1, 2}, {2, 1}), "exact int sets should still compare equal")
         self.assertTrue(_values_equal(frozenset({1, 2}), frozenset({2, 1})), "exact int frozensets should compare equal")
+
+        # Spoofed `__class__ = float` on an int subclass must NOT hit the float branch.
+        class _SpoofFloatInt(int):
+            __class__ = float  # type: ignore[assignment]
+
+            def __float__(self) -> float:
+                return 0.0
+
+        self.assertFalse(
+            _values_equal(_SpoofFloatInt(1), _SpoofFloatInt(2)),
+            f"expected {_fmt_val(_SpoofFloatInt(1))} != {_fmt_val(_SpoofFloatInt(2))}",
+        )
+        self.assertFalse(
+            _values_equal({_SpoofFloatInt(1)}, {_SpoofFloatInt(2)}),
+            f"expected {_fmt_val({_SpoofFloatInt(1)})} != {_fmt_val({_SpoofFloatInt(2)})}",
+        )
+        self.assertTrue(_values_equal(_SpoofFloatInt(1), _SpoofFloatInt(1)))
+        self.assertTrue(_values_equal({_SpoofFloatInt(1)}, {_SpoofFloatInt(1)}))
 
         def make_hostile_pool(rng: random.Random) -> list[Any]:
             return [
@@ -1946,6 +1964,157 @@ class DiffFuzzerTests(unittest.TestCase):
             self.assertGreaterEqual(res["compiled_pct"], MIN_COMPILED_PCT, f"Native compile rate {res['compiled_pct']:.1f}% < {MIN_COMPILED_PCT}%")
         elif "scalar" in prof_t:
             self.assertGreater(res["compiled"], 0, f"Expected native compilations under profiles={prof_t}, got 0")
+
+    def test_verify_oracle_and_tmpdir(self) -> None:
+        """Scheduled CI guard for v16.verify cycles, set scaling, lazy import, rc delta, and tmpdir."""
+        import subprocess
+        from unittest import mock
+        import v16._oracle as oracle_mod
+        import v16.debug as v16_debug
+
+        def make_toggle_fn(seq: list[Any]) -> Any:
+            idx = [0]
+
+            def fn(_x: int) -> Any:
+                val = seq[min(idx[0], len(seq) - 1)]
+                idx[0] += 1
+                return val
+
+            return fn
+
+        # 1. Freshly allocated cyclic lists/dicts (back-ref before scalar) + self-containing set subclass.
+        def make_cyc_list(val: int) -> list[object]:
+            xs: list[object] = []
+            xs.append(xs)
+            xs.append(val)
+            return xs
+
+        def make_cyc_dict(val: int) -> dict[str, object]:
+            d: dict[str, object] = {}
+            d["self"] = d
+            d["k"] = val
+            return d
+
+        self.assertTrue(v16.verify(lambda: make_cyc_list(1), (), runs=3)["ok"])
+        self.assertTrue(v16.verify(lambda: make_cyc_dict(1), (), runs=3)["ok"])
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([make_cyc_list(1), make_cyc_list(2)]), (0,), runs=3)
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([make_cyc_dict(1), make_cyc_dict(2)]), (0,), runs=3)
+
+        class _SelfSet(set):
+            def __hash__(self) -> int:
+                return 0
+
+        ss_a, ss_b, ss_c = _SelfSet(), _SelfSet(), _SelfSet()
+        ss_a.add(ss_a)
+        ss_b.add(ss_b)
+        ss_b.add(1)
+        ss_c.add(ss_c)
+        ss_c.add(2)
+        self.assertTrue(v16.verify(lambda: ss_a, (), runs=3)["ok"])
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([ss_b, ss_c]), (0,), runs=3)
+        self.assertIn("<_SelfSet>", _fmt_val(ss_a))
+
+        # 2. Rejected set candidate must roll back `_seen` before comparing later tuple fields.
+        ta, tb = (-1,), (-2,)
+        sx, sy = {ta, tb}, {tb, ta}
+        self.assertNotEqual(next(iter(sx)), next(iter(sy)))
+        with self.assertRaisesRegex(AssertionError, "Differential mismatch"):
+            v16.verify(make_toggle_fn([(sx, next(iter(sx))), (sy, next(iter(sy)))]), (0,), runs=3)
+        self.assertTrue(v16.verify(make_toggle_fn([(sx, ta), (sy, ta)]), (0,), runs=3)["ok"])
+
+        # 3. Exact-int set matching must beat O(n^2) list.remove on both same and reversed order.
+        def list_remove_eq(s0: set[int], s1: set[int]) -> bool:
+            remaining = list(s1)
+            try:
+                for item in s0:
+                    remaining.remove(item)
+            except ValueError:
+                return False
+            return True
+
+        n_set = 4000
+        for label, s_a, s_b in (
+            ("same", set(range(n_set)), set(range(n_set))),
+            ("rev", set(range(n_set)), set(reversed(range(n_set)))),
+        ):
+            with mock.patch.object(oracle_mod, "values_equal", wraps=oracle_mod.values_equal) as spy_eq:
+                rep = v16.verify(make_toggle_fn([s_a, s_b]), (0,), runs=3)
+            self.assertTrue(rep["ok"], f"{label}: {rep!r}")
+            self.assertLessEqual(spy_eq.call_count, 3, f"{label}: calls={spy_eq.call_count}")
+        # Self-calibrating check at n=20000 catches non-recursive O(n^2) list.remove scans.
+        s_big_a, s_big_b = set(range(20000)), set(range(20000))
+        t_fast_samples = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            self.assertTrue(oracle_mod.values_equal(s_big_a, s_big_b))
+            t_fast_samples.append(time.perf_counter() - t0)
+        t_fast = sorted(t_fast_samples)[1]
+        t0 = time.perf_counter()
+        self.assertTrue(list_remove_eq(s_big_a, s_big_b))
+        t_quad = time.perf_counter() - t0
+        self.assertLess(
+            t_fast * 5.0,
+            t_quad,
+            f"non-linear exact-int set (n=20000): fast={t_fast:.5f}s quad={t_quad:.5f}s",
+        )
+
+        # 4. Self-referential clear/add matches stock refcount delta; extra JIT retention still fails.
+        cyc_arg: list[object] = []
+        cyc_arg.append(cyc_arg)
+        cyc_dict: dict[str, object] = {}
+        cyc_dict["self"] = cyc_dict
+        self.assertTrue(v16.verify(lambda a: a.clear(), (cyc_arg,), runs=3, thorough=True)["ok"])
+        self.assertTrue(v16.verify(lambda d: d.clear(), (cyc_dict,), runs=3, thorough=True)["ok"])
+        self.assertTrue(v16.verify(lambda a: a.append(a), ([],), runs=3, thorough=True)["ok"])
+        leaked_box: list[object] = []
+        calls_n = [0]
+
+        def clear_and_leak_jit(a: list[object]) -> None:
+            calls_n[0] += 1
+            a.clear()
+            if calls_n[0] >= 2:
+                leaked_box.append(a)
+
+        with self.assertRaisesRegex(AssertionError, "Refcount leak/underflow on arg\\[0\\]"):
+            v16.verify(clear_and_leak_jit, (cyc_arg,), runs=3, thorough=True)
+        leaked_box.clear()
+
+        # 5. `import v16` stays free of eager `v16._oracle` import.
+        lazy_chk = subprocess.run(
+            [sys.executable, "-c", "import sys, v16; assert 'v16._oracle' not in sys.modules, list(sys.modules)"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(lazy_chk.returncode, 0, f"v16 imported _oracle eagerly: {lazy_chk.stderr}")
+
+        # 6. `bisect_command()` rejects /tmp, /private/tmp, symlinks to them, and read-only TMPDIR.
+        sys_roots = ("/tmp", "/private/tmp")
+        is_sys_tmp = lambda p: any(
+            os.path.realpath(p) == r or os.path.realpath(p).startswith(r + os.sep) for r in sys_roots
+        )
+        orig_tmp = v16_debug.tempfile.TemporaryDirectory
+        with v16_debug._scratch_tmpdir(prefix="v16_sched_tmp_") as base:
+            link_tmp = os.path.join(base, "link_tmp")
+            cache_dir = os.path.join(base, "cache")
+            os.makedirs(cache_dir)
+            os.symlink("/tmp", link_tmp)
+            seen_dirs: list[str] = []
+
+            def spy_tmp(*args: Any, **kwargs: Any) -> Any:
+                seen_dirs.append(str(kwargs.get("dir", "")))
+                return orig_tmp(*args, **kwargs)
+
+            with (
+                mock.patch.dict(os.environ, {"TMPDIR": link_tmp, "XDG_CACHE_HOME": cache_dir}, clear=False),
+                mock.patch.object(v16_debug.tempfile, "TemporaryDirectory", side_effect=spy_tmp),
+            ):
+                res = v16_debug.bisect_command([sys.executable, "-c", "print('ok')"], warmup=2, timeout_sec=15.0)
+            self.assertEqual(res["status"], "clean", res)
+            self.assertTrue(seen_dirs and not any(is_sys_tmp(d) for d in seen_dirs), seen_dirs)
 
 
 def main() -> int:

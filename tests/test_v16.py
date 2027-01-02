@@ -1649,11 +1649,36 @@ class TestV16Conformance(unittest.TestCase):
 
         big_set_a = set(range(4000))
         big_set_b = set(reversed(range(4000)))
+        def list_remove_eq(s0: set[int], s1: set[int]) -> bool:
+            remaining = list(s1)
+            try:
+                for item in s0:
+                    remaining.remove(item)
+            except ValueError:
+                return False
+            return True
+
+        import time as _time
         for label, pair in (("same", [big_set_a, set(range(4000))]), ("rev", [big_set_a, big_set_b])):
             with mock.patch.object(oracle_mod, "values_equal", wraps=oracle_mod.values_equal) as spy_eq:
                 rep_set = v16.verify(make_toggle_fn(pair), (0,), runs=3)
             self.assertTrue(rep_set["ok"], f"big int set ({label}) verify failed: {rep_set!r}")
             self.assertLessEqual(spy_eq.call_count, 3, f"non-linear set comparison ({label}): calls={spy_eq.call_count}")
+        s_big_a, s_big_b = set(range(20000)), set(range(20000))
+        t_fast_samples = []
+        for _ in range(3):
+            t0 = _time.perf_counter()
+            self.assertTrue(oracle_mod.values_equal(s_big_a, s_big_b))
+            t_fast_samples.append(_time.perf_counter() - t0)
+        t_fast = sorted(t_fast_samples)[1]
+        t0 = _time.perf_counter()
+        self.assertTrue(list_remove_eq(s_big_a, s_big_b))
+        t_quad = _time.perf_counter() - t0
+        self.assertLess(
+            t_fast * 5.0,
+            t_quad,
+            f"non-linear exact-int set (n=20000): fast={t_fast:.5f}s quad={t_quad:.5f}s",
+        )
 
         def count_oracle_lines(n: int) -> int:
             s0, s1 = set(range(n)), set(reversed(range(n)))

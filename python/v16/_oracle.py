@@ -21,9 +21,8 @@ def _float_bits(x: float) -> str:
     return "nan" if math.isnan(x) else struct.pack("!d", x).hex()
 
 
-def _is_exact_hashable(x: Any) -> bool:
-    tx = type(x)
-    return tx is int or tx is str or tx is bytes
+def _has_base(ty: type, base: type) -> bool:
+    return any(cls is base for cls in type.__dict__["__mro__"].__get__(ty))
 
 
 def _rollback_seen(seen: dict[tuple[int, int], None], mark: int) -> None:
@@ -33,27 +32,29 @@ def _rollback_seen(seen: dict[tuple[int, int], None], mark: int) -> None:
 
 def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None = None) -> bool:
     """Compare two Python values strictly by exact type, float bits, and container structure."""
-    if type(exp) is not type(got):
+    exp_ty = type(exp)
+    if exp_ty is not type(got):
         return False
-    if isinstance(exp, float):
+    if _has_base(exp_ty, float):
         return (math.isnan(exp) and math.isnan(got)) or (
             struct.pack("!d", exp) == struct.pack("!d", got)
         )
-    if isinstance(exp, complex):
+    if _has_base(exp_ty, complex):
         er, ei = complex.__getnewargs__(exp)
         gr, gi = complex.__getnewargs__(got)
         return values_equal(er, gr) and values_equal(ei, gi)
-    if isinstance(exp, int):
+    if _has_base(exp_ty, int):
         return int.__eq__(exp, got) is True
-    if isinstance(exp, str):
+    if _has_base(exp_ty, str):
         return str.__eq__(exp, got) is True
-    if isinstance(exp, bytes):
+    if _has_base(exp_ty, bytes):
         return bytes.__eq__(exp, got) is True
-    if isinstance(exp, bytearray):
+    if _has_base(exp_ty, bytearray):
         return bytearray.__eq__(exp, got) is True
-    if isinstance(exp, (tuple, list)):
-        seq_len = tuple.__len__ if isinstance(exp, tuple) else list.__len__
-        seq_iter = tuple.__iter__ if isinstance(exp, tuple) else list.__iter__
+    if _has_base(exp_ty, tuple) or _has_base(exp_ty, list):
+        is_tup = _has_base(exp_ty, tuple)
+        seq_len = tuple.__len__ if is_tup else list.__len__
+        seq_iter = tuple.__iter__ if is_tup else list.__iter__
         if seq_len(exp) != seq_len(got):
             return False
         seen = {} if _seen is None else _seen
@@ -62,7 +63,7 @@ def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None =
             return True
         seen[pair] = None
         return all(values_equal(a, b, seen) for a, b in zip(seq_iter(exp), seq_iter(got)))
-    if isinstance(exp, dict):
+    if _has_base(exp_ty, dict):
         ei = tuple(dict.items(exp))
         gi = tuple(dict.items(got))
         if len(ei) != len(gi):
@@ -76,17 +77,20 @@ def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None =
             values_equal(ek, gk, seen) and values_equal(ev, gv, seen)
             for (ek, ev), (gk, gv) in zip(ei, gi)
         )
-    if isinstance(exp, (set, frozenset)):
-        s_len = set.__len__ if isinstance(exp, set) else frozenset.__len__
-        s_iter = set.__iter__ if isinstance(exp, set) else frozenset.__iter__
+    if _has_base(exp_ty, set) or _has_base(exp_ty, frozenset):
+        is_set = _has_base(exp_ty, set)
+        s_len = set.__len__ if is_set else frozenset.__len__
+        s_iter = set.__iter__ if is_set else frozenset.__iter__
         if s_len(exp) != s_len(got):
             return False
         e_items = tuple(s_iter(exp))
         g_items = tuple(s_iter(got))
-        if all(_is_exact_hashable(x) for x in e_items) and all(
-            _is_exact_hashable(x) for x in g_items
+        if all(type(x) is int or type(x) is str or type(x) is bytes for x in e_items) and all(
+            type(x) is int or type(x) is str or type(x) is bytes for x in g_items
         ):
-            return set(e_items) == set(g_items)
+            return (set.__eq__ if is_set else frozenset.__eq__)(exp, got) if (
+                exp_ty is set or exp_ty is frozenset
+            ) else (set(e_items) == set(g_items))
         seen = {} if _seen is None else _seen
         pair = (id(exp), id(got))
         if pair in seen:
@@ -110,14 +114,37 @@ def values_equal(exp: Any, got: Any, _seen: dict[tuple[int, int], None] | None =
     return bool(exp == got)
 
 
-def fmt_val(v: Any) -> str:
+def fmt_val(v: Any, _seen: set[int] | None = None) -> str:
     """Format a value with its exact type (and IEEE-754 hex bits for floats)."""
-    tname = type(v).__name__
-    if isinstance(v, float):
+    vt = type(v)
+    tname = vt.__name__
+    if _has_base(vt, float):
         return f"{v!r}<{tname}:{_float_bits(v)}>"
-    if isinstance(v, tuple):
-        inner = ", ".join(fmt_val(x) for x in tuple.__iter__(v)) + ("," if tuple.__len__(v) == 1 else "")
-        return f"({inner})" if type(v) is tuple else f"{tname}({inner})"
+    if _has_base(vt, tuple):
+        seen = set() if _seen is None else _seen
+        vid = id(v)
+        if vid in seen:
+            return f"<cycle:{tname}>"
+        seen.add(vid)
+        try:
+            inner = ", ".join(fmt_val(x, seen) for x in tuple.__iter__(v)) + (
+                "," if tuple.__len__(v) == 1 else ""
+            )
+            return f"({inner})" if vt is tuple else f"{tname}({inner})"
+        finally:
+            seen.discard(vid)
+    if _has_base(vt, set) or _has_base(vt, frozenset):
+        seen = set() if _seen is None else _seen
+        vid = id(v)
+        if vid in seen:
+            return f"<cycle:{tname}>"
+        seen.add(vid)
+        try:
+            s_iter = set.__iter__ if _has_base(vt, set) else frozenset.__iter__
+            parts = sorted(fmt_val(x, seen) for x in s_iter(v))
+            return "{" + ", ".join(parts) + f"}}<{tname}>"
+        finally:
+            seen.discard(vid)
     return f"{v!r}<{tname}>"
 
 

@@ -155,6 +155,8 @@ def verify(
 
     with disabled():
         ref_args = [copy.deepcopy(a) for a in args_tup]
+        gc.collect()
+        ref_rc0 = _refcounts(ref_args)
         exp_obs = _capture_obs(fn, ref_args)
 
     tok = _begin_verify(fn)
@@ -168,6 +170,8 @@ def verify(
         gc.collect()
         rc_before = _refcounts(args_tup)
         call_args: list[Any] = []
+        call_rc0: list[int] = []
+        call_rc1: list[int] = []
         total_runs = max(runs, 3)
         for run_idx in range(total_runs):
             call_args = [
@@ -175,7 +179,9 @@ def verify(
                 for a in args_tup
             ]
             check_call_rc = run_idx == total_runs - 1
-            call_rc0 = _refcounts(call_args) if check_call_rc else []
+            if check_call_rc:
+                gc.collect()
+                call_rc0 = _refcounts(call_args)
             obs = _capture_obs(fn, call_args)
             if val_mismatch is None:
                 diff = _diff_obs(f"{fn.__qualname__} run {run_idx}", exp_obs, obs, check_exc_identity=True)
@@ -185,13 +191,6 @@ def verify(
             if check_call_rc:
                 gc.collect()
                 call_rc1 = _refcounts(call_args)
-                for idx in range(len(args_tup)):
-                    if isinstance(args_tup[idx], (list, dict, set, bytearray)) and call_rc0[idx] != call_rc1[idx]:
-                        container_rc_err = (
-                            f"Refcount leak/underflow on arg[{idx}] ({type(call_args[idx]).__name__}): "
-                            f"{call_rc0[idx]} -> {call_rc1[idx]}"
-                        )
-                        break
         if is_thorough:
             for idx in range(len(ref_args)):
                 if isinstance(ref_args[idx], (list, dict, set, bytearray)) and not _verify_equal(
@@ -218,6 +217,22 @@ def verify(
             if (rdiff := _diff_obs(f"{fn.__qualname__} resume", exp_obs, resume_obs, check_exc_identity=True)) is not None:
                 resume_mismatch = f"Post-disabled resume mismatch ({rdiff[0]}): {rdiff[1]}"
             del resume_obs
+
+        # Release stock observation before measuring ref_args deltas so returning `arg` matches JIT.
+        del exp_obs
+        gc.collect()
+        ref_rc1 = _refcounts(ref_args)
+        for idx in range(len(args_tup)):
+            if isinstance(args_tup[idx], (list, dict, set, bytearray)):
+                exp_delta = ref_rc1[idx] - ref_rc0[idx]
+                got_delta = call_rc1[idx] - call_rc0[idx]
+                if got_delta != exp_delta:
+                    container_rc_err = (
+                        f"Refcount leak/underflow on arg[{idx}] ({type(args_tup[idx]).__name__}): "
+                        f"got {call_rc0[idx]} -> {call_rc1[idx]} (delta={got_delta}) "
+                        f"vs stock {ref_rc0[idx]} -> {ref_rc1[idx]} (delta={exp_delta})"
+                    )
+                    break
 
         info = _inspect(fn)
     finally:
