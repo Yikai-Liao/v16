@@ -1662,6 +1662,69 @@ def _check_rust_governance_tests() -> int:
     return 2
 
 
+def _check_sloc_authority_cfg_test(tmp: Path) -> int:
+    import shutil
+
+    def run_sloc(root: Path, target_dir: Path | None = None) -> dict:
+        env = dict(os.environ)
+        if target_dir is not None:
+            env["CARGO_TARGET_DIR"] = str(target_dir)
+        elif not env.get("CARGO_TARGET_DIR"):
+            env["CARGO_TARGET_DIR"] = str(REPO_ROOT / "target")
+        proc = subprocess.run(
+            [sys.executable, str(GUARD_SCRIPT), "--root", str(root), "--sloc", "--json"],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stdout + proc.stderr)
+            raise AssertionError(f"repo_guard --sloc --json failed on {root}: rc={proc.returncode}")
+        return json.loads(proc.stdout)
+
+    base = run_sloc(REPO_ROOT)
+    if base.get("rust_cfg_test_authority") != "crates/v16-macros/tests/governance.rs":
+        raise AssertionError(f"missing rust_cfg_test_authority in base --sloc: {base}")
+    if base["excluded_test_code"] <= 0 or base["excluded_stdlib_test_code"] <= 0:
+        raise AssertionError(f"expected non-zero cfg_test_ex from authority: {base}")
+
+    copy_root = tmp / "sloc_auth"
+    copy_root.mkdir()
+    for rel in ("Cargo.toml", "Cargo.lock", "policy.toml", "rustfmt.toml", "clippy.toml", "bench/ratchet.json"):
+        src = REPO_ROOT / rel
+        if src.is_file():
+            dst = copy_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    shutil.copytree(REPO_ROOT / "crates", copy_root / "crates")
+    snippet = "\n#[cfg(test)]\nmod extra_t {\n    #[test]\n    fn ok_t() { assert_eq!(1, 1); }\n}\n"
+    for rel in ("crates/v16-ir/src/rep.rs", "crates/v16-ir/src/stdlib_math.rs"):
+        p = copy_root / rel
+        p.write_text(p.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+
+    # Use a dedicated target dir so CARGO_MANIFEST_DIR never pollutes the caller's target cache.
+    after = run_sloc(copy_root, target_dir=tmp / "sloc_auth_target")
+    checks = [
+        ("total.code", after["total"]["code"], base["total"]["code"]),
+        ("stdlib_sloc.code", after["stdlib_sloc"]["code"], base["stdlib_sloc"]["code"]),
+        ("rust_sloc.code", after["rust_sloc"]["code"], base["rust_sloc"]["code"]),
+        ("excluded_test_code", after["excluded_test_code"], base["excluded_test_code"] + 5),
+        ("excluded_stdlib_test_code", after["excluded_stdlib_test_code"], base["excluded_stdlib_test_code"] + 5),
+        ("raw_total_code", after["raw_total_code"], base["raw_total_code"] + 5),
+        ("raw_stdlib_code", after["raw_stdlib_code"], base["raw_stdlib_code"] + 5),
+    ]
+    for name, got, exp in checks:
+        if got != exp:
+            raise AssertionError(f"sloc --sloc cfg(test) drift [{name}]: got {got}, expected {exp} ({base=} {after=})")
+    print(
+        f"PASS [sloc-authority-cfg-test] -> core={after['total']['code']} stdlib={after['stdlib_sloc']['code']} "
+        f"excl={after['excluded_test_code']}/{after['excluded_stdlib_test_code']}"
+    )
+    return 1
+
+
 def main() -> int:
     from land_queue import _scratch_root
 
@@ -1673,6 +1736,7 @@ def main() -> int:
         total += _check_approval_diagnostics()
         total += _check_approvals(tmp)
         total += _check_rust_governance_tests()
+        total += _check_sloc_authority_cfg_test(tmp)
     print(f"gate_mutation_check: ALL {total} positive & negative governance checks PASSED")
     return 0
 

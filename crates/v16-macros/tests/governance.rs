@@ -1393,17 +1393,41 @@ fn record_span_lines(span: proc_macro2::Span, src_lines: &[&str], out: &mut BTre
     }
 }
 
+fn is_doc_sugar_start(span: proc_macro2::Span, src_lines: &[&str]) -> bool {
+    let line = span.start().line;
+    if line == 0 || line > src_lines.len() {
+        return false;
+    }
+    let t = src_lines[line - 1].trim_start();
+    t.starts_with("///") || t.starts_with("//!")
+}
+
 fn collect_token_lines(ts: TokenStream, src_lines: &[&str], out: &mut BTreeSet<usize>) {
     for tt in ts {
         match tt {
             TokenTree::Group(g) => {
+                if is_doc_sugar_start(g.span_open(), src_lines) {
+                    continue;
+                }
                 record_span_lines(g.span_open(), src_lines, out);
                 collect_token_lines(g.stream(), src_lines, out);
                 record_span_lines(g.span_close(), src_lines, out);
             }
-            TokenTree::Ident(id) => record_span_lines(id.span(), src_lines, out),
-            TokenTree::Punct(p) => record_span_lines(p.span(), src_lines, out),
-            TokenTree::Literal(lit) => record_span_lines(lit.span(), src_lines, out),
+            TokenTree::Ident(id) => {
+                if !is_doc_sugar_start(id.span(), src_lines) {
+                    record_span_lines(id.span(), src_lines, out);
+                }
+            }
+            TokenTree::Punct(p) => {
+                if !is_doc_sugar_start(p.span(), src_lines) {
+                    record_span_lines(p.span(), src_lines, out);
+                }
+            }
+            TokenTree::Literal(lit) => {
+                if !is_doc_sugar_start(lit.span(), src_lines) {
+                    record_span_lines(lit.span(), src_lines, out);
+                }
+            }
         }
     }
 }
@@ -1415,13 +1439,9 @@ fn count_rust_prod_sloc(src: &str, rel: &str) -> Result<(usize, usize, usize), S
         .parse()
         .map_err(|e| format!("anti-magic[sloc-parse] {rel}: {e}"))?;
     let src_lines: Vec<&str> = src.lines().collect();
-    // Filter `///`/`//!` doc-comment sugar lines while preserving exact Rust lexing.
+    // `is_doc_sugar_start` skips `///`/`//!` doc-comment sugar while keeping literal contents intact.
     let mut all_code = BTreeSet::new();
     collect_token_lines(raw_ts, &src_lines, &mut all_code);
-    all_code.retain(|&ln| {
-        let t = src_lines[ln - 1].trim_start();
-        !(t.starts_with("///") || t.starts_with("//!"))
-    });
     let mut prod_lines = BTreeSet::new();
     let mut test_lines = BTreeSet::new();
     for attr in &file.attrs {
@@ -1706,6 +1726,27 @@ fn cfg_test_mod_sloc_accounting() {
     );
     let (_, sp, se) = count_rust_prod_sloc(std_src, "stdlib_cfg.rs").expect("parse ok");
     assert_eq!((sp, se), (1, 5));
+    // Multiline string literals containing `///` or `//!` lines stay counted as production SLOC,
+    // while real `///` and `//!` doc comments remain excluded.
+    let doc_lit_src = concat!(
+        "//! module doc\n",
+        "/// item doc\n",
+        "pub const TEXT: &str = r#\"\n",
+        "///payload\n",
+        "//!inner\n",
+        "\"#;\n",
+    );
+    let (_, dp, de) = count_rust_prod_sloc(doc_lit_src, "doc_lit.rs").expect("parse ok");
+    assert_eq!(
+        (dp, de),
+        (4, 0),
+        "multiline literal doc-prefix lines dropped"
+    );
+    // Exact 3-line point regression: exceeding a ceiling by the literal line must fail.
+    let three_line = "pub const TEXT: &str = r#\"\n///payload\n\"#;\n";
+    let (_, tp, te) = count_rust_prod_sloc(three_line, "three_line.rs").expect("parse ok");
+    assert_eq!((tp, te), (3, 0));
+    assert!(tp > 2, "over-limit literal total slipped under ceiling=2");
 }
 
 #[test]

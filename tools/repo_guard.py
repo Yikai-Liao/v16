@@ -1943,6 +1943,45 @@ def check_diff(git_dir: str, base: str, head: str, *, paths_approved: bool = Fal
     }
 
 
+def _apply_rust_sloc_authority(root: str, sloc: dict) -> None:
+    if not sloc.get("rust_cfg_test_authority") or sloc.get("parse_errors"):
+        return
+    import subprocess
+    env = dict(os.environ)
+    venv_py = os.path.join(root, ".venv", "bin", "python")
+    if not env.get("PYO3_PYTHON") and os.path.isfile(venv_py):
+        env["PYO3_PYTHON"] = venv_py
+    proc = subprocess.run(
+        [
+            "cargo", "test", "--offline", "-q", "-p", "v16-macros", "--test", "governance",
+            "--", "--exact", "workspace_sloc_and_rust_test_names", "--nocapture",
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    out = proc.stdout + proc.stderr
+    m = re.search(
+        r"governance_sloc: core=(\d+)/\d+ stdlib=(\d+)/\d+ cfg_test_ex=(\d+) core / (\d+) stdlib",
+        out,
+    )
+    if proc.returncode != 0 or m is None:
+        sloc["parse_errors"].append(
+            f"anti-magic[sloc-authority]: governance.rs failed (rc={proc.returncode}): {out.strip()[-240:]}"
+        )
+        return
+    core_prod, std_prod, excl_core, excl_std = (int(m.group(i)) for i in range(1, 5))
+    sloc["raw_total_code"] = sloc["total"]["code"]
+    sloc["raw_stdlib_code"] = sloc["stdlib_sloc"]["code"]
+    sloc["total"]["code"] = core_prod
+    sloc["stdlib_sloc"]["code"] = std_prod
+    sloc["rust_sloc"]["code"] = sloc["rust_sloc"]["code"] - excl_core
+    sloc["excluded_test_code"] = excl_core
+    sloc["excluded_stdlib_test_code"] = excl_std
+
+
 def main(argv: list[str] | None = None) -> int:
     gc.disable()
     av, flags, i = list(sys.argv[1:] if argv is None else argv), set(), 0
@@ -2007,6 +2046,7 @@ def main(argv: list[str] | None = None) -> int:
     policy = tomllib.loads(_read(root, "policy.toml", cache))
     if "--sloc" in flags:
         sloc = compute_sloc(root, files, policy, cache, stripped)
+        _apply_rust_sloc_authority(root, sloc)
         t, r, s = sloc["total"], sloc["rust_sloc"], sloc["stdlib_sloc"]
         parse_errs = sloc.get("parse_errors", [])
         if as_json:
@@ -2014,8 +2054,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             for e in parse_errs:
                 sys.stderr.write(f"ERROR: {e}\n")
-            print(f"Core Engine SLOC (Rust + C11 island): {t['code']} code / {t['total']} total ({t['files']} files)")
-            print(f"  stdlib_sloc : {s['code']:6d} code / {s['total']:6d} total ({s['files']} files)")
+            raw_tot = f", raw={sloc['raw_total_code']}" if "raw_total_code" in sloc else ""
+            raw_std = f", raw={sloc['raw_stdlib_code']}" if "raw_stdlib_code" in sloc else ""
+            print(f"Core Engine SLOC (Rust + C11 island): {t['code']} code / {t['total']} total ({t['files']} files{raw_tot})")
+            print(f"  stdlib_sloc : {s['code']:6d} code / {s['total']:6d} total ({s['files']} files{raw_std})")
             print(f"  rust_sloc   : {r['code']:6d} code / {r['total']:6d} total ({r['files']} files)")
             print(
                 f"  cfg_test_ex : {sloc['excluded_test_code']:6d} core / "
