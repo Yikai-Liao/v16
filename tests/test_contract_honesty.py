@@ -1372,7 +1372,46 @@ def _make_base():
 
     return HiddenBase
 
+def _make_grandparent():
+    class GrandParent:
+        @staticmethod
+        def gp_sm(x):
+            return x + 23
+
+        @classmethod
+        def gp_cm(cls, x):
+            return x + 29
+
+        def gp_inst(self, x):
+            return x + 31
+
+    class Parent(GrandParent):
+        pass
+
+    return Parent
+
+def _make_mixin():
+    class HiddenMixin:
+        @staticmethod
+        def mx_sm(x):
+            return x + 37
+
+        @classmethod
+        def mx_cm(cls, x):
+            return x + 41
+
+    return HiddenMixin
+
+class EmptyFirst:
+    pass
+
 class ExportedSub(_make_base()):
+    pass
+
+class ExportedDeep(_make_grandparent()):
+    pass
+
+class ExportedSecond(EmptyFirst, _make_mixin()):
     pass
 """
         mod_name = "_v16_factory_base_mod"
@@ -1391,78 +1430,120 @@ class ExportedSub(_make_base()):
             for fn, args, want in (
                 (mod.ExportedSub.base_sm, (5,), 16),
                 (mod.ExportedSub.base_cm.__func__, (1, 5), 18),
+                (mod.ExportedDeep.gp_sm, (5,), 28),
+                (mod.ExportedDeep.gp_cm.__func__, (1, 5), 34),
+                (mod.ExportedSecond.mx_sm, (5,), 42),
+                (mod.ExportedSecond.mx_cm.__func__, (1, 5), 46),
             ):
                 for idx in range(3):
                     got = fn(*args)
                     self.assertEqual(got, want, f"{fn.__qualname__}{args} call#{idx}: got={got!r} want={want!r}")
                 assert_native_witness(self, _V16.inspect(fn), min_calls=2, label=fn.__qualname__)
-            self.assertEqual(mod.ExportedSub.base_inst(1, 5), 22, "ExportedSub.base_inst(1, 5) mismatch")
-            inst_info = _V16.inspect(mod.ExportedSub.base_inst)
-            self.assertIs(
-                inst_info["compiled"],
-                False,
-                f"inherited instance method unexpectedly compiled: {inst_info}",
-            )
+            for inst_fn, want in (
+                (mod.ExportedSub.base_inst, 22),
+                (mod.ExportedDeep.gp_inst, 36),
+            ):
+                self.assertEqual(inst_fn(1, 5), want, f"{inst_fn.__qualname__}(1, 5) mismatch")
+                inst_info = _V16.inspect(inst_fn)
+                self.assertIs(
+                    inst_info["compiled"],
+                    False,
+                    f"inherited instance method unexpectedly compiled: {inst_info}",
+                )
         finally:
             sys.modules.pop(mod_name, None)
             _V16.enable(warmup=1)
 
     def test_wrapper_reinit_enable_race(self) -> None:
         """enable() must not race with concurrent staticmethod/classmethod __init__ updates."""
+        import sys
         import threading
+        import types
 
-        def sm_a(x: int) -> int:
-            return x + 1
-
-        def sm_b(x: int) -> int:
-            return x + 2
-
-        def cm_a(_cls: Any, x: int) -> int:
-            return x + 3
-
-        def cm_b(_cls: Any, x: int) -> int:
-            return x + 4
-
-        class Box:
-            sm = staticmethod(sm_a)
-            cm = classmethod(cm_a)
-
-            @staticmethod
-            def steady(x: int) -> int:
-                return x * 3 + 1
-
-        sm_wrap = Box.__dict__["sm"]
-        cm_wrap = Box.__dict__["cm"]
-        stop = threading.Event()
-        errs: list[BaseException] = []
-
-        def mutator() -> None:
-            try:
-                i = 0
-                while not stop.is_set():
-                    sm_wrap.__init__(sm_b if (i & 1) else sm_a)
-                    cm_wrap.__init__(cm_b if (i & 1) else cm_a)
-                    i += 1
-            except BaseException as exc:  # noqa: BLE001 - capture worker race failure
-                errs.append(exc)
-
+        mod_name = "_v16_wrapper_reinit_race_mod"
         _V16.disable()
-        t = threading.Thread(target=mutator)
-        t.start()
+        mod = types.ModuleType(mod_name)
+        sys.modules[mod_name] = mod
         try:
-            for _ in range(40):
-                _V16.enable(warmup=1)
-                _V16.disable()
+
+            def sm_a(x: int) -> int:
+                return x + 1
+
+            def sm_b(x: int) -> int:
+                return x + 2
+
+            def cm_a(_cls: Any, x: int) -> int:
+                return x + 3
+
+            def cm_b(_cls: Any, x: int) -> int:
+                return x + 4
+
+            class Box:
+                sm = staticmethod(sm_a)
+                cm = classmethod(cm_a)
+
+                @staticmethod
+                def steady(x: int) -> int:
+                    return x * 3 + 1
+
+            mod.Box = Box  # type: ignore[attr-defined]
+            sm_wrap = Box.__dict__["sm"]
+            cm_wrap = Box.__dict__["cm"]
+            before = _V16.inspect(Box.steady)
+            if sys._is_gil_enabled():
+                self.assertIs(
+                    before["vectorcall_bound"],
+                    False,
+                    f"Box.steady started unexpectedly bound while disabled: {before}",
+                )
+
+            stop = threading.Event()
+            started = threading.Event()
+            updates = [0]
+            errs: list[BaseException] = []
+
+            def mutator() -> None:
+                try:
+                    i = 0
+                    while not stop.is_set():
+                        sm_wrap.__init__(sm_b if (i & 1) else sm_a)
+                        cm_wrap.__init__(cm_b if (i & 1) else cm_a)
+                        i += 1
+                        updates[0] = i
+                        if i == 1:
+                            started.set()
+                except BaseException as exc:  # noqa: BLE001 - capture worker race failure
+                    errs.append(exc)
+                    started.set()
+
+            t = threading.Thread(target=mutator)
+            t.start()
+            try:
+                started.wait(timeout=5)
+                for _ in range(40):
+                    _V16.enable(warmup=1)
+                    _V16.disable()
+            finally:
+                stop.set()
+                t.join(timeout=10)
+            self.assertIs(t.is_alive(), False, "wrapper mutator thread timed out during enable/disable storm")
+            self.assertEqual(errs, [], f"wrapper mutator raised: {errs!r}")
+            self.assertGreater(updates[0], 0, "wrapper mutator never updated descriptors during scan storm")
+            _V16.enable(warmup=1)
+            after_en = _V16.inspect(Box.steady)
+            if sys._is_gil_enabled():
+                self.assertIs(
+                    after_en["vectorcall_bound"],
+                    True,
+                    f"enable() did not scan and bind {mod_name}.Box.steady: {after_en}",
+                )
+            for i in range(3):
+                got = Box.steady(i)
+                self.assertEqual(got, i * 3 + 1, f"Box.steady({i}): got={got!r} want={i * 3 + 1!r}")
+            assert_native_witness(self, _V16.inspect(Box.steady), min_calls=2, label="Box.steady")
         finally:
-            stop.set()
-            t.join(timeout=10)
-        self.assertIs(t.is_alive(), False, "wrapper mutator thread timed out during enable/disable storm")
-        self.assertEqual(errs, [], f"wrapper mutator raised: {errs!r}")
-        _V16.enable(warmup=1)
-        for i in range(3):
-            got = Box.steady(i)
-            self.assertEqual(got, i * 3 + 1, f"Box.steady({i}): got={got!r} want={i * 3 + 1!r}")
-        assert_native_witness(self, _V16.inspect(Box.steady), min_calls=2, label="Box.steady")
+            sys.modules.pop(mod_name, None)
+            _V16.enable(warmup=1)
 
 
 if __name__ == "__main__":
