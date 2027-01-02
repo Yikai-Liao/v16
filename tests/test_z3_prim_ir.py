@@ -109,8 +109,29 @@ def _unlabeled_param_exc_asserts(src: str, label: str) -> list[str]:
             scope_id = next_id[0]
             next_id[0] += 1
             inner_bindings = dict(bindings)
+            ambig_targets: set[str] = set()
+            if (
+                isinstance(node.target, (ast.Tuple, ast.List))
+                and isinstance(node.iter, (ast.Tuple, ast.List))
+                and len(node.iter.elts) >= 2
+                and all(
+                    isinstance(r, (ast.Tuple, ast.List)) and len(r.elts) == len(node.target.elts)
+                    for r in node.iter.elts
+                )
+            ):
+                for idx, elt in enumerate(node.target.elts):
+                    col = [r.elts[idx] for r in node.iter.elts]
+                    if (
+                        isinstance(elt, ast.Name)
+                        and all(isinstance(c, ast.Constant) for c in col)
+                        and len({(type(c.value), c.value) for c in col}) < len(col)
+                    ):
+                        ambig_targets.add(elt.id)
             for name in _expr_names(node.target):
-                inner_bindings[name] = scope_id
+                if name in ambig_targets:
+                    inner_bindings.pop(name, None)
+                else:
+                    inner_bindings[name] = scope_id
             inner_req = required_scopes + (scope_id,)
             for stmt in node.body:
                 visit(stmt, inner_bindings, inner_req, sub_kw, sub_msg)
@@ -735,81 +756,43 @@ class TestZ3PrimIrRules(unittest.TestCase):
             [],
             "unlabeled parameterized exception assert in test_z3_prim_ir.py",
         )
-        bad_param_src = (
-            "def check(t, rows, modes):\n"
-            "    for item in rows:\n"
-            '        with t.assertRaisesRegex(AssertionError, f"err {item}"):\n'
+        bad_param_cases = [
+            ("regex_only", "for item in rows:\n    with t.assertRaisesRegex(AssertionError, f'err {item}'):\n        pass\n", 3),
+            ("static_msg", "for label in rows:\n    with t.assertRaisesRegex(AssertionError, 'err', msg='static'):\n        pass\n", 3),
+            ("none_msg", "for key in rows:\n    with t.assertRaisesRegex(AssertionError, 'err', msg=None):\n        pass\n", 3),
+            ("missing_inner", "for outer in rows:\n    for inner in modes:\n        with t.assertRaisesRegex(AssertionError, 'err', msg=f'{outer}'):\n            pass\n", 4),
+            ("shadow_row", "for row in rows:\n    with t.subTest(outer=row):\n        for row in ('pair', 'single'):\n            with t.assertRaisesRegex(AssertionError, 'err'):\n                pass\n", 5),
+            ("shadow_renamed", "for x in rows:\n    with t.subTest(outer=x):\n        for x in ('a', 'b'):\n            with t.assertRaisesRegex(AssertionError, 'err'):\n                pass\n", 5),
+            ("dup_key_case", "for name in rows:\n    with t.subTest(case=name):\n        for mode in modes:\n            with t.subTest(case=mode):\n                with t.assertRaisesRegex(AssertionError, 'err'):\n                    pass\n", 6),
+            ("dup_key_tag", "for name in rows:\n    with t.subTest(tag=name):\n        for mode in modes:\n            with t.subTest(tag=mode):\n                with t.assertRaisesRegex(AssertionError, 'err'):\n                    pass\n", 6),
+            ("outer_msg_dropped", "for name in rows:\n    with t.subTest(msg=name):\n        for mode in modes:\n            with t.subTest(mode=mode):\n                with t.assertRaisesRegex(AssertionError, 'err'):\n                    pass\n", 6),
+            ("outer_msg_pos_child", "for name in rows:\n    with t.subTest(msg=name):\n        for mode in modes:\n            with t.subTest(f'm={mode}', mode=mode):\n                with t.assertRaisesRegex(AssertionError, 'err'):\n                    pass\n", 6),
+            ("dict_unpack_shadow", "for name in rows:\n    with t.subTest(case=name):\n        for mode in modes:\n            with t.subTest(**{'case': mode}):\n                with t.assertRaisesRegex(AssertionError, 'err'):\n                    pass\n", 6),
+            ("combined_with_msg", "for name in rows:\n    with t.subTest(msg=name):\n        with t.subTest(fixture='cfg_pair'), t.assertRaisesRegex(AssertionError, 'err'):\n            pass\n", 4),
+            ("dup_col_fixture", "for cname, fixture in (('F64_EXP_MAX_BITS', 'cfg_pair'), ('F64_SINH_MAX_BITS', 'cfg_pair')):\n    with t.assertRaises(AssertionError, msg=fixture):\n        pass\n", 3),
+            ("dup_col_renamed", "for const_id, kind in (('A', 'pair'), ('B', 'pair')):\n    with t.assertRaises(AssertionError, msg=kind):\n        pass\n", 3),
+        ]
+        for case_name, body, line_no in bad_param_cases:
+            src = "def check(t, rows, modes):\n" + "".join("    " + ln + "\n" for ln in body.splitlines())
+            kind = "assertRaises" if "assertRaises(" in body else "assertRaisesRegex"
+            self.assertEqual(
+                _unlabeled_param_exc_asserts(src, f"{case_name}.py"),
+                [f"{case_name}.py:{line_no}: {kind} missing loop-row label"],
+                f"fixture {case_name!r} mismatch",
+            )
+        order_src = (
+            "def check(t, rows):\n"
+            "    for a in rows:\n"
+            "        with t.assertRaisesRegex(AssertionError, 'x'):\n"
             "            pass\n"
-            "    for label in rows:\n"
-            '        with t.assertRaisesRegex(AssertionError, "err", msg="static"):\n'
+            "        with t.assertRaises(AssertionError):\n"
             "            pass\n"
-            "    for key in rows:\n"
-            '        with t.assertRaisesRegex(AssertionError, "err", msg=None):\n'
-            "            pass\n"
-            "    for outer in rows:\n"
-            "        for inner in modes:\n"
-            '            with t.assertRaisesRegex(AssertionError, "err", msg=f"{outer}"):\n'
-            "                pass\n"
-            "    for row in rows:\n"
-            "        with t.subTest(outer=row):\n"
-            "            for row in ('pair', 'single'):\n"
-            '                with t.assertRaisesRegex(AssertionError, "err"):\n'
-            "                    pass\n"
-            "    for x in rows:\n"
-            "        with t.subTest(outer=x):\n"
-            "            for x in ('a', 'b'):\n"
-            '                with t.assertRaisesRegex(AssertionError, "err"):\n'
-            "                    pass\n"
-            "    for name in rows:\n"
-            "        with t.subTest(case=name):\n"
-            "            for mode in modes:\n"
-            "                with t.subTest(case=mode):\n"
-            '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
-            "                        pass\n"
-            "    for name in rows:\n"
-            "        with t.subTest(tag=name):\n"
-            "            for mode in modes:\n"
-            "                with t.subTest(tag=mode):\n"
-            '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
-            "                        pass\n"
-            "    for name in rows:\n"
-            "        with t.subTest(msg=name):\n"
-            "            for mode in modes:\n"
-            "                with t.subTest(mode=mode):\n"
-            '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
-            "                        pass\n"
-            "    for name in rows:\n"
-            "        with t.subTest(msg=name):\n"
-            "            for mode in modes:\n"
-            '                with t.subTest(f"m={mode}", mode=mode):\n'
-            '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
-            "                        pass\n"
-            "    for name in rows:\n"
-            "        with t.subTest(case=name):\n"
-            "            for mode in modes:\n"
-            "                with t.subTest(**{'case': mode}):\n"
-            '                    with t.assertRaisesRegex(AssertionError, "err"):\n'
-            "                        pass\n"
-            "    for name in rows:\n"
-            "        with t.subTest(msg=name):\n"
-            '            with t.subTest(fixture="cfg_pair"), t.assertRaisesRegex(AssertionError, "err"):\n'
-            "                pass\n"
         )
         self.assertEqual(
-            _unlabeled_param_exc_asserts(bad_param_src, "bad_param.py"),
+            _unlabeled_param_exc_asserts(order_src, "order.py"),
             [
-                "bad_param.py:3: assertRaisesRegex missing loop-row label",
-                "bad_param.py:6: assertRaisesRegex missing loop-row label",
-                "bad_param.py:9: assertRaisesRegex missing loop-row label",
-                "bad_param.py:13: assertRaisesRegex missing loop-row label",
-                "bad_param.py:18: assertRaisesRegex missing loop-row label",
-                "bad_param.py:23: assertRaisesRegex missing loop-row label",
-                "bad_param.py:29: assertRaisesRegex missing loop-row label",
-                "bad_param.py:35: assertRaisesRegex missing loop-row label",
-                "bad_param.py:41: assertRaisesRegex missing loop-row label",
-                "bad_param.py:47: assertRaisesRegex missing loop-row label",
-                "bad_param.py:53: assertRaisesRegex missing loop-row label",
-                "bad_param.py:57: assertRaisesRegex missing loop-row label",
+                "order.py:3: assertRaisesRegex missing loop-row label",
+                "order.py:5: assertRaises missing loop-row label",
             ],
         )
         ok_param_src = (
@@ -850,6 +833,13 @@ class TestZ3PrimIrRules(unittest.TestCase):
             "    for name in rows:\n"
             "        with t.subTest(msg=name):\n"
             '            with t.subTest(fixture="cfg_pair"), t.assertRaisesRegex(AssertionError, "err", msg=f"{name}"):\n'
+            "                pass\n"
+            "    for cname, fixture in (('F64_EXP_MAX_BITS', 'cfg_pair'), ('F64_SINH_MAX_BITS', 'cfg_pair')):\n"
+            '        with t.assertRaises(AssertionError, msg=cname):\n'
+            "            pass\n"
+            "    for cname, fixture in (('F64_EXP_MAX_BITS', 'cfg_pair'), ('F64_SINH_MAX_BITS', 'cfg_pair')):\n"
+            "        with t.subTest(cname=cname):\n"
+            "            with t.assertRaises(AssertionError):\n"
             "                pass\n"
         )
         self.assertEqual(_unlabeled_param_exc_asserts(ok_param_src, "ok_param.py"), [])
