@@ -673,17 +673,29 @@ impl TraceOrder {
     }
 }
 
+#[repr(align(64))]
+#[derive(Default)]
+struct CacheAligned<T>(T);
+
+impl<T> std::ops::Deref for CacheAligned<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 #[derive(Default)]
 struct Engine {
     pool: CodePool,
     libm_table: LibmTable,
-    registry: V16Mutex<FlatMap<usize, FnRecord>>,
+    registry: CacheAligned<V16Mutex<FlatMap<usize, FnRecord>>>,
     dict_epochs: V16Mutex<FlatMap<usize, DictEpochEntry>>,
-    fn_epochs: V16Mutex<FlatMap<usize, Arc<WatchedEpoch>>>,
     verify_tokens: V16Mutex<FlatMap<u64, VerifyToken>>,
     canon: OnceLock<CanonicalBuiltins>,
     watchers: OnceLock<Result<(i32, i32), i32>>,
     enabled: AtomicBool,
+    has_fn_epochs: AtomicBool,
     disable_depth: AtomicU64,
     warmup: AtomicU64,
     type_hints: AtomicBool,
@@ -704,6 +716,7 @@ struct Engine {
     stat_unit_allocs: AtomicU64,
     stat_invalidations: AtomicU64,
     stat_direct_hot_hits: AtomicU64,
+    fn_epochs: CacheAligned<V16Mutex<FlatMap<usize, Arc<WatchedEpoch>>>>,
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
@@ -970,7 +983,10 @@ fn watch_fn_epoch(f: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String> {
     }
     let _ = ensure_watchers().ok_or("watchers unavailable")?;
     let fkey = f as usize;
-    let mut map = engine().fn_epochs.lock();
+    let eng = engine();
+    // Monotonic latch published before locking so watcher callbacks skip an empty map.
+    eng.has_fn_epochs.store(true, Ordering::SeqCst);
+    let mut map = eng.fn_epochs.lock();
     let ep = match map.get(&fkey) {
         Some(ep) => Arc::clone(ep),
         None => {
@@ -1896,7 +1912,12 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                     r.counters.merge_into(&eng.retired);
                     r.mark_specs_retired();
                 }
-                if let Some(ep) = eng.fn_epochs.lock().remove(&key) {
+                let removed_ep = eng
+                    .has_fn_epochs
+                    .load(Ordering::SeqCst)
+                    .then(|| eng.fn_epochs.lock().remove(&key))
+                    .flatten();
+                if let Some(ep) = removed_ep {
                     let waiters = ep.bump();
                     island::hot_bump();
                     rehook_waiters(waiters);
@@ -1927,9 +1948,10 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                     None => (None, Vec::new()),
                 };
                 let waiters = eng
-                    .fn_epochs
-                    .lock()
-                    .remove(&key)
+                    .has_fn_epochs
+                    .load(Ordering::SeqCst)
+                    .then(|| eng.fn_epochs.lock().remove(&key))
+                    .flatten()
                     .map(|ep| ep.bump())
                     .unwrap_or_default();
                 island::hot_bump();
