@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
@@ -732,7 +733,7 @@ fn audit_rust_source(rel: &str, src: &str) -> FileAudit {
 }
 
 fn ratchet_u64(json: &str, key: &str) -> usize {
-    let val = JsonParser::parse_strict(json).expect("parse bench/ratchet.json");
+    let val = parse_json_strict(json).expect("parse bench/ratchet.json");
     let JsonVal::Object(entries) = val else {
         panic!("bad bench/ratchet.json root");
     };
@@ -1606,285 +1607,84 @@ const GRANDFATHERED_PUBLIC_C_HELPERS: &[&str] = &[
     "vectorcall_trampoline",
 ];
 
-// Strictly RFC 8259 JSON parser for test-time bench/ratchet.json checks: v16-macros avoids
-// adding serde_json to Cargo.lock / proc-macro dependencies solely for governance tests.
+// Strict RFC 8259 decoding via serde_json with a custom visitor that rejects decoded duplicate
+// keys and preserves exact unsigned integer vs float/negative distinction.
 #[derive(Debug)]
 enum JsonVal {
     Null,
     Bool,
-    Int(String),
+    Int(u64),
     Float,
     Str(String),
     Array,
     Object(Vec<(String, JsonVal)>),
 }
 
-struct JsonParser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
+impl<'de> Deserialize<'de> for JsonVal {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrictVisitor;
 
-impl<'a> JsonParser<'a> {
-    fn parse_strict(src: &'a str) -> Result<JsonVal, String> {
-        let mut p = Self {
-            b: src.as_bytes(),
-            i: 0,
-        };
-        p.ws();
-        let val = p.value()?;
-        p.ws();
-        if p.i != p.b.len() {
-            return Err(format!(
-                "anti-magic[ratchet-schema]: trailing content at byte {}",
-                p.i
-            ));
-        }
-        Ok(val)
-    }
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = JsonVal;
 
-    fn ws(&mut self) {
-        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
-            self.i += 1;
-        }
-    }
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a strict JSON value")
+            }
 
-    fn peek(&self) -> Option<u8> {
-        self.b.get(self.i).copied()
-    }
-
-    fn hex4(&mut self) -> Result<u16, String> {
-        if self.i + 4 > self.b.len() {
-            return Err("anti-magic[ratchet-schema]: truncated \\u escape".to_string());
-        }
-        let s = std::str::from_utf8(&self.b[self.i..self.i + 4])
-            .map_err(|_| "anti-magic[ratchet-schema]: invalid \\u escape".to_string())?;
-        if !s.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err(format!("anti-magic[ratchet-schema]: bad hex escape \\u{s}"));
-        }
-        self.i += 4;
-        u16::from_str_radix(s, 16)
-            .map_err(|_| format!("anti-magic[ratchet-schema]: bad hex escape \\u{s}"))
-    }
-
-    fn string(&mut self) -> Result<String, String> {
-        if self.peek() != Some(b'"') {
-            return Err("anti-magic[ratchet-schema]: expected string".to_string());
-        }
-        self.i += 1;
-        let mut out = String::new();
-        while self.i < self.b.len() {
-            let c = self.b[self.i];
-            if c == b'"' {
-                self.i += 1;
-                return Ok(out);
-            }
-            if c < 0x20 {
-                return Err("anti-magic[ratchet-schema]: unescaped control char".to_string());
-            }
-            if c == b'\\' {
-                self.i += 1;
-                let esc = self
-                    .peek()
-                    .ok_or_else(|| "anti-magic[ratchet-schema]: truncated escape".to_string())?;
-                self.i += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let u = self.hex4()?;
-                        let ch = if (0xD800..=0xDBFF).contains(&u) {
-                            if self.b.get(self.i..self.i + 2) != Some(b"\\u") {
-                                return Err(
-                                    "anti-magic[ratchet-schema]: lone high surrogate".to_string()
-                                );
-                            }
-                            self.i += 2;
-                            let lo = self.hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&lo) {
-                                return Err(
-                                    "anti-magic[ratchet-schema]: invalid low surrogate".to_string()
-                                );
-                            }
-                            let cp =
-                                0x10000 + (((u - 0xD800) as u32) << 10) + ((lo - 0xDC00) as u32);
-                            char::from_u32(cp).ok_or_else(|| {
-                                "anti-magic[ratchet-schema]: bad surrogate".to_string()
-                            })?
-                        } else if (0xDC00..=0xDFFF).contains(&u) {
-                            return Err(
-                                "anti-magic[ratchet-schema]: lone low surrogate".to_string()
-                            );
-                        } else {
-                            char::from_u32(u as u32).ok_or_else(|| {
-                                "anti-magic[ratchet-schema]: bad codepoint".to_string()
-                            })?
-                        };
-                        out.push(ch);
-                    }
-                    _ => {
-                        return Err(format!(
-                            "anti-magic[ratchet-schema]: invalid escape \\{}",
-                            esc as char
-                        ));
-                    }
-                }
-            } else {
-                let s = std::str::from_utf8(&self.b[self.i..])
-                    .map_err(|_| "anti-magic[ratchet-schema]: invalid utf-8".to_string())?;
-                let ch = s.chars().next().expect("non-empty utf8");
-                out.push(ch);
-                self.i += ch.len_utf8();
-            }
-        }
-        Err("anti-magic[ratchet-schema]: unterminated string".to_string())
-    }
-
-    fn number(&mut self) -> Result<JsonVal, String> {
-        let start = self.i;
-        let neg = self.peek() == Some(b'-');
-        if neg {
-            self.i += 1;
-        }
-        let int_start = self.i;
-        match self.peek() {
-            Some(b'0') => self.i += 1,
-            Some(b'1'..=b'9') => {
-                self.i += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.i += 1;
-                }
-            }
-            _ => return Err("anti-magic[ratchet-schema]: invalid number".to_string()),
-        }
-        if self.i == int_start {
-            return Err("anti-magic[ratchet-schema]: invalid number".to_string());
-        }
-        let mut is_float = false;
-        if self.peek() == Some(b'.') {
-            is_float = true;
-            self.i += 1;
-            let f_start = self.i;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.i += 1;
-            }
-            if self.i == f_start {
-                return Err("anti-magic[ratchet-schema]: invalid fraction".to_string());
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            is_float = true;
-            self.i += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.i += 1;
-            }
-            let e_start = self.i;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.i += 1;
-            }
-            if self.i == e_start {
-                return Err("anti-magic[ratchet-schema]: invalid exponent".to_string());
-            }
-        }
-        Ok(if is_float || neg {
-            JsonVal::Float
-        } else {
-            let raw = std::str::from_utf8(&self.b[start..self.i])
-                .expect("ascii number")
-                .to_string();
-            JsonVal::Int(raw)
-        })
-    }
-
-    fn value(&mut self) -> Result<JsonVal, String> {
-        self.ws();
-        match self.peek() {
-            Some(b'"') => Ok(JsonVal::Str(self.string()?)),
-            Some(b'{') => {
-                self.i += 1;
-                self.ws();
-                let mut entries = Vec::new();
-                let mut seen = BTreeSet::new();
-                if self.peek() == Some(b'}') {
-                    self.i += 1;
-                    return Ok(JsonVal::Object(entries));
-                }
-                loop {
-                    self.ws();
-                    let k = self.string()?;
-                    self.ws();
-                    if self.peek() != Some(b':') {
-                        return Err(format!("anti-magic[ratchet-schema]: missing ':' after {k}"));
-                    }
-                    self.i += 1;
-                    let v = self.value()?;
-                    if !seen.insert(k.clone()) {
-                        return Err(format!("anti-magic[ratchet-schema]: duplicate key {k}"));
-                    }
-                    entries.push((k, v));
-                    self.ws();
-                    match self.peek() {
-                        Some(b',') => self.i += 1,
-                        Some(b'}') => {
-                            self.i += 1;
-                            return Ok(JsonVal::Object(entries));
-                        }
-                        _ => {
-                            return Err(
-                                "anti-magic[ratchet-schema]: expected ',' or '}'".to_string()
-                            );
-                        }
-                    }
-                }
-            }
-            Some(b'[') => {
-                self.i += 1;
-                self.ws();
-                if self.peek() == Some(b']') {
-                    self.i += 1;
-                    return Ok(JsonVal::Array);
-                }
-                loop {
-                    let _ = self.value()?;
-                    self.ws();
-                    match self.peek() {
-                        Some(b',') => self.i += 1,
-                        Some(b']') => {
-                            self.i += 1;
-                            return Ok(JsonVal::Array);
-                        }
-                        _ => {
-                            return Err(
-                                "anti-magic[ratchet-schema]: expected ',' or ']'".to_string()
-                            );
-                        }
-                    }
-                }
-            }
-            Some(b't') if self.b[self.i..].starts_with(b"true") => {
-                self.i += 4;
-                Ok(JsonVal::Bool)
-            }
-            Some(b'f') if self.b[self.i..].starts_with(b"false") => {
-                self.i += 5;
-                Ok(JsonVal::Bool)
-            }
-            Some(b'n') if self.b[self.i..].starts_with(b"null") => {
-                self.i += 4;
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
                 Ok(JsonVal::Null)
             }
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            other => Err(format!(
-                "anti-magic[ratchet-schema]: unexpected token {other:?} at byte {}",
-                self.i
-            )),
+
+            fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(JsonVal::Bool)
+            }
+
+            fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(JsonVal::Float)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(JsonVal::Int(v))
+            }
+
+            fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(JsonVal::Float)
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(JsonVal::Str(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(JsonVal::Str(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<JsonVal>()?.is_some() {}
+                Ok(JsonVal::Array)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                let mut seen = BTreeSet::new();
+                while let Some((k, v)) = map.next_entry::<String, JsonVal>()? {
+                    if !seen.insert(k.clone()) {
+                        return Err(de::Error::custom(format!(
+                            "anti-magic[ratchet-schema]: duplicate key {k}"
+                        )));
+                    }
+                    entries.push((k, v));
+                }
+                Ok(JsonVal::Object(entries))
+            }
         }
+
+        deserializer.deserialize_any(StrictVisitor)
     }
+}
+
+fn parse_json_strict(src: &str) -> Result<JsonVal, String> {
+    serde_json::from_str::<JsonVal>(src).map_err(|e| format!("anti-magic[ratchet-schema]: {e}"))
 }
 
 fn find_json<'a>(entries: &'a [(String, JsonVal)], key: &str) -> Option<&'a JsonVal> {
@@ -1893,9 +1693,8 @@ fn find_json<'a>(entries: &'a [(String, JsonVal)], key: &str) -> Option<&'a Json
 
 fn json_exact_usize(val: &JsonVal, ctx: &str) -> Result<usize, String> {
     match val {
-        JsonVal::Int(s) => s
-            .parse::<usize>()
-            .map_err(|_| format!("anti-magic[ratchet-schema]: bad int {ctx}={s}")),
+        JsonVal::Int(n) => usize::try_from(*n)
+            .map_err(|_| format!("anti-magic[ratchet-schema]: bad int {ctx}={n}")),
         other @ (JsonVal::Null
         | JsonVal::Bool
         | JsonVal::Float
@@ -1981,7 +1780,7 @@ struct RatchetCaps {
 }
 
 fn ratchet_module_caps(json: &str) -> Result<RatchetCaps, String> {
-    let JsonVal::Object(top) = JsonParser::parse_strict(json)? else {
+    let JsonVal::Object(top) = parse_json_strict(json)? else {
         return Err("anti-magic[ratchet-schema]: expected root JSON object".to_string());
     };
     match find_json(&top, "schema") {
@@ -2576,7 +2375,7 @@ fn ratchet_v2_and_c_island_rules() {
             "json-decode",
             esc_name,
             &raw_esc,
-            JsonParser::parse_strict(&raw_esc),
+            parse_json_strict(&raw_esc),
         )
         .unwrap_or_else(|m| panic!("{m}"));
     }
@@ -2593,6 +2392,7 @@ fn ratchet_v2_and_c_island_rules() {
             ok_json.replace("\"stdlib_math\": 75", "\"stdlib_math\": 75, \"extra\": 1"),
         ),
         ("neg_cap", ok_json.replace("50,", "-1,")),
+        ("neg_zero", ok_json.replace("50,", "-0,")),
         ("float_cap", ok_json.replace("50,", "50.0,")),
         ("exp_cap", ok_json.replace("50,", "5e1,")),
         ("leading_zero", ok_json.replace("50,", "050,")),

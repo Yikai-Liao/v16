@@ -178,18 +178,28 @@ def _check_base_authority_diff(
             bg = bj.get("sloc_council") if isinstance(bj, dict) else None
             c_pr = bg.get("consumer_pr") if isinstance(bg, dict) else None
             if isinstance(hj, dict) and hj.get("sloc_council") is None and type(c_pr) is int and c_pr > 0:
-                gh_p = subprocess.run(
-                    ["gh", "pr", "view", str(c_pr), "--json", "merged,mergeCommit"],
-                    cwd=str(wt), env=clean_env, capture_output=True, text=True, check=False,
-                )
-                if gh_p.returncode == 0:
+                try:
+                    gh_p = subprocess.run(
+                        ["gh", "pr", "view", str(c_pr), "--json", "state,mergedAt,mergeCommit"],
+                        cwd=str(wt), env=clean_env, capture_output=True, text=True, check=False,
+                    )
+                except OSError:
+                    gh_p = None
+                if gh_p is not None and gh_p.returncode == 0:
                     try:
                         meta = json.loads(gh_p.stdout)
                     except json.JSONDecodeError:
                         meta = {}
-                    mc = meta.get("mergeCommit") if isinstance(meta, dict) and meta.get("merged") is True else None
-                    oid = mc.get("oid") if isinstance(mc, dict) else None
-                    resolved_cm = oid if isinstance(oid, str) and oid else "unmerged"
+                    if isinstance(meta, dict):
+                        state = meta.get("state")
+                        merged_at = meta.get("mergedAt")
+                        mc = meta.get("mergeCommit")
+                        oid = mc.get("oid") if isinstance(mc, dict) else None
+                        if state == "MERGED" and isinstance(merged_at, str) and merged_at:
+                            if isinstance(oid, str) and oid:
+                                resolved_cm = oid
+                        elif state in ("OPEN", "CLOSED") and not merged_at:
+                            resolved_cm = "unmerged"
     outcome_ok = bool(council_outcome_head) and head_sha == council_outcome_head
     outcome_arg = "approved" if outcome_ok else "unapproved"
     with tempfile.TemporaryDirectory(prefix="v16_base_guard_", dir=str(scratch)) as tmp_dir:

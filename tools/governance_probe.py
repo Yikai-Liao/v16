@@ -23,7 +23,7 @@ OUTCOME_LABEL = "council-outcome-audited"
 def _run_workflow(
     repo: Path, base: str, head: str, scratch: Path, *, action: str, label: str, live: bool, attempt: int = 1,
     api_error: str | None = None, pr_number: int = 1, live_labels_list: list[str] | None = None,
-    consumer_pull: dict[str, object] | None = None,
+    consumer_pull: dict[str, object] | None = None, consumer_pull_rc: int = 0,
 ) -> tuple[int, str]:
     # BaseLoader keeps the YAML key 'on' a string. Exercise the real step and its event bindings.
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
@@ -61,7 +61,10 @@ endpoint=repos/fixture/repo/issues/{pr_number}/labels
 case "$*" in
     "api --paginate --slurp $endpoint") echo "$PAGES"; exit "$API_RC" ;;
     "api repos/fixture/repo/pulls/{pr_number}") echo "$PULL" ;;
-    "api repos/fixture/repo/pulls/42") echo "$CONSUMER_PULL" ;;
+    "api repos/fixture/repo/pulls/42")
+        if [ "$CONSUMER_PULL_RC" -eq 0 ]; then echo "$CONSUMER_PULL"; fi
+        exit "$CONSUMER_PULL_RC"
+        ;;
     "api -X DELETE $endpoint/trusted-bench-governance") touch "$RUNNER_TEMP/revoked" ;;
     "api -X DELETE $endpoint/council-outcome-audited") touch "$RUNNER_TEMP/revoked-outcome" ;;
     *) exit 2 ;;
@@ -99,6 +102,7 @@ esac
     env["CONSUMER_PULL"] = json.dumps(
         consumer_pull if consumer_pull is not None else {"merged": False, "merge_commit_sha": None}
     )
+    env["CONSUMER_PULL_RC"] = str(consumer_pull_rc)
     proc = subprocess.run(["bash", "-c", step["run"]], env=env, cwd=scratch, capture_output=True, text=True, timeout=30)
     if (scratch / "revoked").exists() != (LABEL in names and action == "synchronize"):
         raise AssertionError(f"wrong label revocation for {action}/{head}: {proc.stderr}")
@@ -163,25 +167,65 @@ def check_settlement_adapters(
     head: str,
     *,
     consumer_pull: dict[str, object] | None,
+    consumer_pull_rc: int = 0,
+    consumer_view: dict[str, object] | None = None,
+    consumer_view_rc: int = 0,
     consumer_merged_sha: str | None,
+    require_gh_view: bool = False,
     veto: str | None,
     label_name: str,
 ) -> None:
     subprocess.run(["git", "-C", str(repo), "update-ref", "refs/pull/1/head", head], check=True)
-    try:
-        _check_base_authority_diff(
-            repo, base, head, allow_trusted_governance=True, scratch=tmp,
-            consumer_merged_sha=consumer_merged_sha,
+    with tempfile.TemporaryDirectory(dir=tmp) as q_tmp:
+        q_root = Path(q_tmp)
+        q_bin = q_root / "bin"
+        q_work = q_root / "work"
+        q_bin.mkdir()
+        q_work.mkdir()
+        gh_hit = q_root / "gh_view_hit"
+        gh = q_bin / "gh"
+        gh.write_text(
+            '''#!/bin/sh
+set -eu
+case "$*" in
+    "pr view 42 --json state,mergedAt,mergeCommit")
+        touch "$GH_VIEW_HIT"
+        if [ "$CONSUMER_VIEW_RC" -eq 0 ]; then printf '%s\\n' "$CONSUMER_VIEW"; fi
+        exit "$CONSUMER_VIEW_RC"
+        ;;
+    *) exit 2 ;;
+esac
+''',
+            encoding="utf-8",
         )
-    except LandQueueError as exc:
-        queue = 1, str(exc)
-    else:
-        queue = 0, ""
+        gh.chmod(0o755)
+        q_env = {
+            **os.environ,
+            "PATH": f"{q_bin}:{os.environ.get('PATH', '')}",
+            "CONSUMER_VIEW": json.dumps(
+                consumer_view if consumer_view is not None else {"state": "OPEN", "mergedAt": None, "mergeCommit": None}
+            ),
+            "CONSUMER_VIEW_RC": str(consumer_view_rc),
+            "GH_VIEW_HIT": str(gh_hit),
+        }
+        try:
+            _check_base_authority_diff(
+                repo, base, head, allow_trusted_governance=True, scratch=q_work,
+                git_env=q_env, consumer_merged_sha=consumer_merged_sha,
+            )
+        except LandQueueError as exc:
+            queue = 1, str(exc)
+        else:
+            queue = 0, ""
+        if gh_hit.exists() != require_gh_view:
+            raise AssertionError(
+                f"queue settlement [{label_name}] gh pr view called={gh_hit.exists()} expected={require_gh_view}"
+            )
     with tempfile.TemporaryDirectory(dir=tmp) as scratch:
         workflow = _run_workflow(
             repo, base, head, Path(scratch),
             action="labeled", label=LABEL, live=True, pr_number=1,
-            consumer_pull=consumer_pull,
+            consumer_pull=consumer_pull, consumer_pull_rc=consumer_pull_rc,
         )
     for adapter, (rc, output) in (("queue", queue), ("workflow", workflow)):
         ok = rc == 0
@@ -190,7 +234,8 @@ def check_settlement_adapters(
             raise AssertionError(
                 f"{adapter} settlement [{label_name}] base={base[:12]} head={head[:12]} "
                 f"consumer_merged_sha={consumer_merged_sha!r} consumer_pull={consumer_pull!r} "
-                f"expected={veto!r} got_rc={rc} output={output!r}"
+                f"consumer_pull_rc={consumer_pull_rc} consumer_view={consumer_view!r} "
+                f"consumer_view_rc={consumer_view_rc} expected={veto!r} got_rc={rc} output={output!r}"
             )
 
 

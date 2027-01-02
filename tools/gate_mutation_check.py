@@ -2846,7 +2846,7 @@ def _check_sloc_council(tmp: Path) -> int:
             f"MISS [c-quote-parity/ws]: input={cq_ws_files['crates/v16-py/c_island/py315.c']!r} "
             f"expected=7 got={cq_ws_json.get('c_island_code')!r} rc={cq_ws_proc.returncode}"
         )
-    # Cross-check Python _json_loads_strict agrees with Rust JsonParser on \u002e vs \u+02e / \u-02e (LWeez).
+    # Cross-check Python _json_loads_strict agrees with Rust serde_json on \u002e vs \u+02e / \u-02e (LWeez).
     import importlib.util
 
     rg_spec = importlib.util.spec_from_file_location("rg_json_chk", str(GUARD_SCRIPT))
@@ -3022,16 +3022,40 @@ def _check_sloc_council(tmp: Path) -> int:
     check_settlement_adapters(
         tmp, repo, grant_base, wf_st_pub,
         consumer_pull={"merged": False, "merge_commit_sha": None},
-        consumer_merged_sha="unmerged",
+        consumer_view={"state": "OPEN", "mergedAt": None, "mergeCommit": None},
+        consumer_merged_sha=None,
+        require_gh_view=True,
         veto="is not merged",
         label_name="open-consumer",
     )
     check_settlement_adapters(
         tmp, repo, grant_base, wf_st_pub,
-        consumer_pull={"merged": True, "merge_commit_sha": ""},
+        consumer_pull={"merged": False, "merge_commit_sha": None},
+        consumer_view={"state": "CLOSED", "mergedAt": None, "mergeCommit": None},
         consumer_merged_sha=None,
+        require_gh_view=True,
+        veto="is not merged",
+        label_name="closed-unmerged-consumer",
+    )
+    check_settlement_adapters(
+        tmp, repo, grant_base, wf_st_pub,
+        consumer_pull={"merged": True, "merge_commit_sha": ""},
+        consumer_view={"state": "MERGED", "mergedAt": "2027-01-01T00:00:00Z", "mergeCommit": {"oid": ""}},
+        consumer_merged_sha=None,
+        require_gh_view=True,
         veto="requires verified --consumer-merged-sha",
         label_name="unavailable-evidence",
+    )
+    check_settlement_adapters(
+        tmp, repo, grant_base, wf_st_pub,
+        consumer_pull=None,
+        consumer_pull_rc=1,
+        consumer_view=None,
+        consumer_view_rc=1,
+        consumer_merged_sha=None,
+        require_gh_view=True,
+        veto="requires verified --consumer-merged-sha",
+        label_name="failed-lookup",
     )
     _git(repo, "checkout", "-q", "-B", "wf-settle-wrong-merge", shrunk_after_410)
     _write_tree(repo, settle_doc(350, 0, grant_base))
@@ -3041,7 +3065,9 @@ def _check_sloc_council(tmp: Path) -> int:
     check_settlement_adapters(
         tmp, repo, shrunk_after_410, wf_st_wrong,
         consumer_pull={"merged": True, "merge_commit_sha": consumer_410},
-        consumer_merged_sha=consumer_410,
+        consumer_view={"state": "MERGED", "mergedAt": "2027-01-01T00:00:00Z", "mergeCommit": {"oid": consumer_410}},
+        consumer_merged_sha=None,
+        require_gh_view=True,
         veto="!= verified consumer PR #42 merge commit",
         label_name="wrong-merge",
     )
@@ -3052,12 +3078,35 @@ def _check_sloc_council(tmp: Path) -> int:
     wf_st_ok = _git(repo, "rev-parse", "HEAD")
     check_settlement_adapters(
         tmp, repo, shrunk_after_410, wf_st_ok,
+        consumer_pull=None,
+        consumer_pull_rc=1,
+        consumer_view=None,
+        consumer_view_rc=1,
+        consumer_merged_sha=None,
+        require_gh_view=True,
+        veto="requires verified --consumer-merged-sha",
+        label_name="real-merge-failed-lookup",
+    )
+    check_settlement_adapters(
+        tmp, repo, shrunk_after_410, wf_st_ok,
         consumer_pull={"merged": True, "merge_commit_sha": consumer_410},
-        consumer_merged_sha=consumer_410,
+        consumer_view={"state": "MERGED", "mergedAt": "2027-01-01T00:00:00Z", "mergeCommit": {"oid": consumer_410}},
+        consumer_merged_sha=None,
+        require_gh_view=True,
         veto=None,
         label_name="real-merge-after-shrink",
     )
-    print("PASS [wf-settle-consumer-binding] -> both adapters block open/unavailable/wrong; real merge accepted")
+    check_settlement_adapters(
+        tmp, repo, shrunk_after_410, wf_st_ok,
+        consumer_pull={"merged": True, "merge_commit_sha": consumer_410},
+        consumer_view=None,
+        consumer_view_rc=1,
+        consumer_merged_sha=consumer_410,
+        require_gh_view=False,
+        veto=None,
+        label_name="real-merge-explicit-sha",
+    )
+    print("PASS [wf-settle-consumer-binding] -> both adapters block open/closed/unavailable/failed/wrong; auto+explicit real merge accepted")
     passed += 1
     return passed
 
