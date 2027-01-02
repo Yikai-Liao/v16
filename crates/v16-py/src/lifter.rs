@@ -371,6 +371,7 @@ struct LiftCtx<'a, 'py> {
     states_per_pc: Vec<usize>,
     worklist: VecDeque<(usize, FrameShape, BlockId)>,
     watched_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    abs_eps: Vec<(Arc<WatchedEpoch>, u64)>,
     global_vals: BTreeMap<ValueId, Vec<(Arc<WatchedEpoch>, u64)>>,
     const_ids: BTreeMap<ValueId, usize>,
     fresh_vals: BTreeSet<ValueId>,
@@ -709,6 +710,13 @@ impl<'a, 'py> LiftCtx<'a, 'py> {
         };
         let raw = obj.as_ptr();
         if let Some(b) = island::classify_builtin(&obj) {
+            if matches!(b, BuiltinKind::Abs) {
+                for (ep, snap) in &fail_eps {
+                    if !self.abs_eps.iter().any(|(e, _)| Arc::ptr_eq(e, ep)) {
+                        self.abs_eps.push((Arc::clone(ep), *snap));
+                    }
+                }
+            }
             Ok(StackSlot::Static(StaticSlot::Builtin(b)))
         } else if CanonicalBuiltins::is_obj(&self.canon.math_mod, raw) {
             if !island::is_exact_module(&obj) {
@@ -1431,6 +1439,7 @@ pub fn lift_function<'py, 'c>(
         states_per_pc: vec![0; n_insns],
         worklist: VecDeque::new(),
         watched_epochs: Vec::new(),
+        abs_eps: Vec::new(),
         global_vals: BTreeMap::new(),
         const_ids: BTreeMap::new(),
         fresh_vals: BTreeSet::new(),
@@ -1448,6 +1457,7 @@ pub fn lift_function<'py, 'c>(
         &ctx.global_vals,
         &ctx.const_ids,
         &ctx.fresh_vals,
+        &ctx.abs_eps,
         ret_arity,
     )?;
     let guards_in_loop = guards_in_loops(&ctx.graph);
@@ -1651,9 +1661,18 @@ fn build_ret_kind(
     global_vals: &BTreeMap<ValueId, Vec<(Arc<WatchedEpoch>, u64)>>,
     const_ids: &BTreeMap<ValueId, usize>,
     fresh_vals: &BTreeSet<ValueId>,
+    abs_eps: &[(Arc<WatchedEpoch>, u64)],
     ret_arity: usize,
 ) -> Result<RetKind, LiftErr> {
-    build_ret_kind_stats(graph, global_vals, const_ids, fresh_vals, ret_arity).map(|(rk, _, _)| rk)
+    build_ret_kind_stats(
+        graph,
+        global_vals,
+        const_ids,
+        fresh_vals,
+        abs_eps,
+        ret_arity,
+    )
+    .map(|(rk, _, _)| rk)
 }
 
 fn solve_scalar_origins(
@@ -1701,6 +1720,7 @@ fn build_ret_kind_stats(
     global_vals: &BTreeMap<ValueId, Vec<(Arc<WatchedEpoch>, u64)>>,
     const_ids: &BTreeMap<ValueId, usize>,
     fresh_vals: &BTreeSet<ValueId>,
+    abs_eps: &[(Arc<WatchedEpoch>, u64)],
     ret_arity: usize,
 ) -> Result<(RetKind, usize, usize), LiftErr> {
     let mut rets: Vec<(&[ValueId], bool)> = Vec::new();
@@ -1844,24 +1864,46 @@ fn build_ret_kind_stats(
             let mut const_slots: BTreeMap<ConstKey, usize> = BTreeMap::new();
             let mut val_slots: BTreeMap<ValueId, usize> = BTreeMap::new();
             let mut seen_tup_vals: BTreeSet<ValueId> = BTreeSet::new();
+            let mut param_tys = [false; 2];
+            let mut const_tys = [false; 2];
+            let ty_slot = |t: ValType| match t {
+                ValType::I64 => Some(0),
+                ValType::F64 => Some(1),
+                ValType::Bool => None,
+            };
             for &v in vals {
                 if !seen_tup_vals.insert(v) {
                     continue;
                 }
                 for &o in &slot_origs[&v] {
                     match o {
+                        RetOrigin::Param(_) => {
+                            if let Some(ti) = ty_slot(graph.value_types[v]) {
+                                param_tys[ti] = true;
+                            }
+                        }
                         RetOrigin::Const(ck) if ck.0 != ValType::Bool => {
                             *const_slots.entry(ck).or_default() += 1;
+                            if ck.2 != 0
+                                && let Some(ti) = ty_slot(ck.0)
+                            {
+                                const_tys[ti] = true;
+                            }
                         }
                         RetOrigin::Val(uv) if graph.value_types[v] != ValType::Bool => {
                             *val_slots.entry(uv).or_default() += 1;
                         }
-                        RetOrigin::Param(_)
-                        | RetOrigin::Const(_)
-                        | RetOrigin::Global
-                        | RetOrigin::Val(_) => {}
+                        RetOrigin::Const(_) | RetOrigin::Global | RetOrigin::Val(_) => {}
                     }
                 }
+            }
+            if is_tuple
+                && seen_tup_vals.len() >= 2
+                && (0..2).any(|ti| param_tys[ti] && const_tys[ti])
+            {
+                return Err(LiftErr::UnsupportedArgTypes(
+                    "ambiguous tuple return identity".into(),
+                ));
             }
             let mut seen_consts: BTreeMap<ConstKey, u16> = BTreeMap::new();
             let mut seen_vals: BTreeMap<ValueId, u16> = BTreeMap::new();
@@ -1895,6 +1937,30 @@ fn build_ret_kind_stats(
                                 RetOrigin::Param(_) | RetOrigin::Global => false,
                             })
                         {
+                            let abs_ambig = !abs_eps.is_empty()
+                                && orig.iter().any(|o| {
+                                    matches!(
+                                        *o,
+                                        RetOrigin::Val(uv)
+                                            if val_slots.get(&uv).copied().unwrap_or(0) >= 2
+                                    )
+                                })
+                                && slot_origs.values().flatten().any(|o| {
+                                    matches!(
+                                        *o,
+                                        RetOrigin::Val(w)
+                                            if matches!(
+                                                def_op[w.as_u32() as usize],
+                                                DefKind::AbsI64(_)
+                                            )
+                                    )
+                                });
+                            if abs_ambig {
+                                return Err(LiftErr::UnsupportedGlobal {
+                                    reason: "ambiguous tuple return identity".into(),
+                                    watched_epochs: abs_eps.to_vec(),
+                                });
+                            }
                             return Err(LiftErr::UnsupportedArgTypes(
                                 "ambiguous tuple return identity".into(),
                             ));
@@ -2116,17 +2182,21 @@ mod tests {
         let (no_g, no_c, no_f) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
         // Fresh final `y + 1` stays O(1) with zero retained origin sets across 200 and 2,500 joins.
         let (rk_a, st_a, ret_a) =
-            build_ret_kind_stats(&build_chain_graph(200, true), &no_g, &no_c, &no_f, 1).unwrap();
+            build_ret_kind_stats(&build_chain_graph(200, true), &no_g, &no_c, &no_f, &[], 1)
+                .unwrap();
         let (rk_b, st_b, ret_b) =
-            build_ret_kind_stats(&build_chain_graph(2500, true), &no_g, &no_c, &no_f, 1).unwrap();
+            build_ret_kind_stats(&build_chain_graph(2500, true), &no_g, &no_c, &no_f, &[], 1)
+                .unwrap();
         assert_eq!(rk_a, RetKind::Scalar(RetSrc::Box(ValType::I64)));
         assert_eq!(rk_b, rk_a);
         assert_eq!((st_a, st_b, ret_a, ret_b), (1, 1, 0, 0));
         // Returned merge scales linearly beyond 4,096 visits with zero retained origin sets.
         let (rk_c, st_c, ret_c) =
-            build_ret_kind_stats(&build_chain_graph(200, false), &no_g, &no_c, &no_f, 1).unwrap();
+            build_ret_kind_stats(&build_chain_graph(200, false), &no_g, &no_c, &no_f, &[], 1)
+                .unwrap();
         let (rk_d, st_d, ret_d) =
-            build_ret_kind_stats(&build_chain_graph(2500, false), &no_g, &no_c, &no_f, 1).unwrap();
+            build_ret_kind_stats(&build_chain_graph(2500, false), &no_g, &no_c, &no_f, &[], 1)
+                .unwrap();
         assert_eq!(rk_c, RetKind::Scalar(RetSrc::CheckSmallI64(0)));
         assert_eq!(rk_d, rk_c);
         assert_eq!((ret_c, ret_d), (0, 0));
@@ -2137,9 +2207,11 @@ mod tests {
         assert!(st_d > 4096, "expected >4096 linear visits, got {st_d}");
         // Multi-exit early returns of `y` share one linear lattice pass (never O(N^2)).
         let (rk_e, me_c, me_rc) =
-            build_ret_kind_stats(&build_multi_exit_graph(200), &no_g, &no_c, &no_f, 1).unwrap();
+            build_ret_kind_stats(&build_multi_exit_graph(200), &no_g, &no_c, &no_f, &[], 1)
+                .unwrap();
         let (rk_f, me_d, me_rd) =
-            build_ret_kind_stats(&build_multi_exit_graph(2500), &no_g, &no_c, &no_f, 1).unwrap();
+            build_ret_kind_stats(&build_multi_exit_graph(2500), &no_g, &no_c, &no_f, &[], 1)
+                .unwrap();
         assert_eq!(rk_e, RetKind::Scalar(RetSrc::Arg(1)));
         assert_eq!(rk_f, rk_e);
         assert_eq!((me_rc, me_rd), (0, 0));
@@ -2161,7 +2233,7 @@ mod tests {
             .map(|_| tg.unary(tail, UnaryOp::Abs, y_end))
             .collect();
         tg.set_term(tail, Terminator::ReturnTuple(slots));
-        let err = build_ret_kind_stats(&tg, &no_g, &no_c, &no_f, 8);
+        let err = build_ret_kind_stats(&tg, &no_g, &no_c, &no_f, &[], 8);
         assert!(
             matches!(err, Err(LiftErr::UnsupportedArgTypes(ref m)) if m.contains("budget")),
             "expected budget refusal, got {err:?}"

@@ -1416,9 +1416,28 @@ class TestReturnIdentityAndCredit(unittest.TestCase):
                     a = 100001 if c else 100002
                     b = 100001 if c else 100003
                     return a, b
+
+                def arg_and_abs(x: int) -> tuple[int, int]:
+                    return x, abs(x)
+
+                def arg_and_const_i(x: int) -> tuple[int, int]:
+                    return x, 100001
+
+                def arg_and_small_i(x: int) -> tuple[int, int]:
+                    return x, 0
+
+                def pair_op(x: int) -> tuple[int, int]:
+                    y = x + 1
+                    return y, op(y)
+
+                def pair_op2(x: int) -> tuple[int, int]:
+                    y = x + 1
+                    return y, op2(y)
             """),
             ns,
         )
+        ns["op"] = int
+        ns["op2"] = abs
         big = ns["G_BIG"]
         flt = ns["G_FLT"]
         ret_g_big = ns["ret_g_big"]
@@ -1430,6 +1449,11 @@ class TestReturnIdentityAndCredit(unittest.TestCase):
         abs_dup_eval = ns["abs_dup_eval"]
         phi_val_pair = ns["phi_val_pair"]
         tup_ambig_const = ns["tup_ambig_const"]
+        arg_and_abs = ns["arg_and_abs"]
+        arg_and_const_i = ns["arg_and_const_i"]
+        arg_and_small_i = ns["arg_and_small_i"]
+        pair_op = ns["pair_op"]
+        pair_op2 = ns["pair_op2"]
         for fn, want in ((ret_g_big, big), (ret_g_flt, flt), (abs_g, big)):
             got = fn()  # type: ignore[operator]
             self.assertIs(got, want, f"{fn.__name__}() lost global identity")
@@ -1469,6 +1493,61 @@ class TestReturnIdentityAndCredit(unittest.TestCase):
             self.assertIs(pair[0], pair[1], f"{fn.__name__}{args!r} must preserve tuple identity")
             nat = _v16.inspect(fn)["native_ok_returns"]
             self.assertEqual(nat, 0, f"{fn.__name__}{args!r} native_ok_returns={nat} want=0")
+        # LWURj: BoxErr::Fallback after a forwarded arg slot must deopt cleanly with balanced rc.
+        neg_big = int("-100001")
+        rc_neg = sys.getrefcount(neg_big)
+        na, nb = arg_and_abs(neg_big)  # type: ignore[operator]
+        self.assertIs(na, neg_big)
+        self.assertEqual(nb, 100001)
+        self.assertIsNot(nb, neg_big)
+        del na, nb
+        self.assertEqual(sys.getrefcount(neg_big), rc_neg)
+        aa_pre = _v16.inspect(arg_and_abs)
+        assert_native_witness(self, aa_pre, min_calls=1, label="arg_and_abs_neg")
+        rc_big = sys.getrefcount(big)
+        pa, pb = arg_and_abs(big)  # type: ignore[operator]
+        self.assertIs(pa, big)
+        self.assertIs(pb, big)
+        del pa, pb
+        self.assertEqual(sys.getrefcount(big), rc_big)
+        aa_post = _v16.inspect(arg_and_abs)
+        self.assertEqual(aa_post["native_ok_returns"], aa_pre["native_ok_returns"], aa_post)
+        self.assertEqual(aa_post["deopt_exits"], aa_pre["deopt_exits"] + 1, aa_post)
+        # LWURb: tuple mixing Arg and non-small Const must preserve identity; LoadSmallInt stays native.
+        ci_val = next(c for c in arg_and_const_i.__code__.co_consts if c == 100001)  # type: ignore[attr-defined]
+        cia, cib = arg_and_const_i(ci_val)  # type: ignore[operator]
+        self.assertIs(cia, cib)
+        self.assertEqual(_v16.inspect(arg_and_const_i)["native_ok_returns"], 0)
+        sia, sib = arg_and_small_i(0)  # type: ignore[operator]
+        self.assertIs(sia, sib)
+        assert_native_witness(self, _v16.inspect(arg_and_small_i), min_calls=1, label="arg_small_i")
+        # LWURf: op = int -> abs -> int must recover native tuple returns when op returns to int.
+        o1a, o1b = pair_op(100000)  # type: ignore[operator]
+        self.assertIs(o1a, o1b)
+        po_pre = _v16.inspect(pair_op)
+        assert_native_witness(self, po_pre, min_calls=1, label="pair_op_int")
+        ns["op"] = abs
+        o2a, o2b = pair_op(100000)  # type: ignore[operator]
+        self.assertIs(o2a, o2b)
+        po_mid = _v16.inspect(pair_op)
+        self.assertEqual(po_mid["native_ok_returns"], po_pre["native_ok_returns"], po_mid)
+        ns["op"] = int
+        o3a, o3b = pair_op(100000)  # type: ignore[operator]
+        self.assertIs(o3a, o3b)
+        po_post = _v16.inspect(pair_op)
+        self.assertEqual(po_post["native_ok_returns"], po_mid["native_ok_returns"] + 1, po_post)
+        p2a, p2b = pair_op2(100000)  # type: ignore[operator]
+        self.assertIs(p2a, p2b)
+        p2_pre = _v16.inspect(pair_op2)
+        self.assertEqual(p2_pre["native_ok_returns"], 0, p2_pre)
+        ns["op2"] = int
+        p2c, p2d = pair_op2(100000)  # type: ignore[operator]
+        self.assertIs(p2c, p2d)
+        p2_post = _v16.inspect(pair_op2)
+        self.assertIs(p2_post["compiled"], True, p2_post)
+        self.assertEqual(p2_post["native_ok_returns"], p2_pre["native_ok_returns"] + 1, p2_post)
+        self.assertEqual(p2_post["stock_fallbacks"], p2_pre["stock_fallbacks"], p2_post)
+        self.assertEqual(p2_post["deopt_exits"], 0, p2_post)
 
     def test_ret_fresh_float_and_range(self) -> None:
         def two_nan() -> tuple[float, float]:
@@ -1619,6 +1698,31 @@ class TestReturnIdentityAndCredit(unittest.TestCase):
         self.assertIs(sa, sb)
         self.assertIn(sb, {sa: 1})
         assert_native_witness(self, _v16.inspect(shared_fn), min_calls=1, label="shared_nan_const")
+        # LWURb: tuple mixing Arg and substituted float NaN const must preserve identity and dict key.
+        def arg_const_f(x: float) -> tuple[float, float]:
+            return x, 1.5
+
+        ac_fn = types.FunctionType(
+            arg_const_f.__code__.replace(
+                co_consts=tuple(n1 if c == 1.5 else c for c in arg_const_f.__code__.co_consts)
+            ),
+            arg_const_f.__globals__,
+        )
+        aca, acb = ac_fn(n1)
+        self.assertIs(aca, acb)
+        self.assertIn(acb, {aca: 1})
+        self.assertEqual(_v16.inspect(ac_fn)["native_ok_returns"], 0)
+        # LWUQ5: 33-arg native arithmetic forces reading param 32 via native ABI, not RetSrc::Arg.
+        params33 = ", ".join(f"a{i}" for i in range(33))
+        c33_ns: dict[str, object] = {}
+        exec(f"def calc33({params33}):\n    return a32 + 1\n", c33_ns)
+        calc33 = c33_ns["calc33"]
+        args33 = [10 + i for i in range(33)]
+        args33[0] = 100
+        args33[32] = 3
+        for _ in (1, 2):
+            self.assertEqual(calc33(*args33), 4)  # type: ignore[operator]
+        assert_native_witness(self, _v16.inspect(calc33), min_calls=2, label="calc33")
         # LV-BR: CheckSmallI64 arg-index boundaries 15, 16, 31 inside DirectHot256 (nargs <= 32).
         for p_idx in (15, 16, 31):
             if p_idx == 31:
