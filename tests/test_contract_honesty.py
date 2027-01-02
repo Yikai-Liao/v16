@@ -1117,6 +1117,109 @@ class TestContractHonesty(unittest.TestCase):
                 label=f"{setter_name}/{fn.__name__}{args}/post",
             )
 
+    def test_math_subclass_and_direct_alias(self) -> None:
+        """Reassigning math.__class__ bypasses shortcuts; direct import alias stays unaffected."""
+        import math
+        import sys
+        import types
+
+        class MathSub(types.ModuleType):
+            def __getattribute__(self, name: str) -> Any:
+                if name == "sqrt":
+                    return lambda _v: 123.0
+                return super().__getattribute__(name)
+
+        m_ns: dict[str, Any] = {"math": math}
+        exec(
+            "def sub_probe(x):\n"
+            "    return math.sqrt(x)\n"
+            "def loop_probe(n):\n"
+            "    acc = 0.0\n"
+            "    for i in range(n):\n"
+            "        acc += math.sqrt(i + 1.0) + math.hypot(i, 0.5)\n"
+            "    return acc\n",
+            m_ns,
+        )
+        sub_probe, loop_probe = m_ns["sub_probe"], m_ns["loop_probe"]
+
+        _V16.enable(warmup=1)
+        for _ in range(4):
+            self.assertEqual(sub_probe(9.0), 3.0)
+            self.assertAlmostEqual(
+                loop_probe(8),
+                sum(math.sqrt(i + 1.0) + math.hypot(i, 0.5) for i in range(8)),
+            )
+        assert_native_witness(self, _V16.inspect(sub_probe), min_calls=2, label="math_sub_probe")
+        assert_native_witness(self, _V16.inspect(loop_probe), min_calls=2, label="math_loop_probe")
+        rc_before = sys.getrefcount(math)
+        for _ in range(200):
+            self.assertEqual(sub_probe(9.0), 3.0)
+            loop_probe(4)
+        self.assertEqual(
+            sys.getrefcount(math), rc_before, "math module refcount drifted across native calls"
+        )
+        orig_cls = math.__class__
+        try:
+            math.__class__ = MathSub
+            pre_sub = _V16.inspect(sub_probe)
+            pre_lp = _V16.inspect(loop_probe)
+            self.assertEqual(
+                sub_probe(9.0),
+                123.0,
+                f"sub_probe(9.0) bypassed MathSub.__getattribute__: {pre_sub}",
+            )
+            self.assertAlmostEqual(
+                loop_probe(4),
+                sum(123.0 + math.hypot(i, 0.5) for i in range(4)),
+            )
+            assert_counter_deltas(
+                self,
+                pre_sub,
+                _V16.inspect(sub_probe),
+                native_ok_returns=0,
+                stock_fallbacks=1,
+                deopt_exits=0,
+                label="math_sub_fallback",
+            )
+            assert_counter_deltas(
+                self,
+                pre_lp,
+                _V16.inspect(loop_probe),
+                native_ok_returns=0,
+                stock_fallbacks=1,
+                deopt_exits=0,
+                label="math_loop_fallback",
+            )
+        finally:
+            math.__class__ = orig_cls
+
+        # Restoring math.__class__ lets math attribute shortcuts execute natively again.
+        pre_rec = _V16.inspect(sub_probe)
+        self.assertEqual(sub_probe(9.0), 3.0)
+        assert_counter_deltas(
+            self,
+            pre_rec,
+            _V16.inspect(sub_probe),
+            native_ok_returns=1,
+            stock_fallbacks=0,
+            deopt_exits=0,
+            label="math_sub_recover",
+        )
+
+        # Negative control: direct import binding ignores math.__class__ attribute override.
+        from math import sqrt as direct_sqrt
+
+        d_ns: dict[str, Any] = {"direct_sqrt": direct_sqrt}
+        exec("def direct_probe(x): return direct_sqrt(x)", d_ns)
+        direct_probe = d_ns["direct_probe"]
+        for _ in range(4):
+            self.assertEqual(direct_probe(16.0), 4.0)
+        try:
+            math.__class__ = MathSub
+            self.assertEqual(direct_probe(16.0), 4.0)
+        finally:
+            math.__class__ = orig_cls
+
 
 if __name__ == "__main__":
     unittest.main()

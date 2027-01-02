@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+use pyo3::Borrowed;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -278,6 +279,7 @@ pub struct CompiledFn {
     pub sig: SigKey,
     pub ret_kind: RetKind,
     pub has_safepoint: bool,
+    pub uses_math_attr: bool,
     pub epoch_checks: Vec<(Arc<WatchedEpoch>, u64)>,
     pub guards_in_loop: u64,
     pub guards_hoisted_licm: u64,
@@ -933,7 +935,11 @@ fn ensure_watchers() -> Option<(i32, i32)> {
         .ok()
 }
 
-fn watch_dict_key(d: *mut PyObj, k: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u64), String> {
+fn watch_dict_key(
+    py: Python<'_>,
+    d: *mut PyObj,
+    k: *mut PyObj,
+) -> Result<(Arc<WatchedEpoch>, u64), String> {
     if d.is_null() {
         return Err("null dict to watch".into());
     }
@@ -942,7 +948,9 @@ fn watch_dict_key(d: *mut PyObj, k: *mut PyObj) -> Result<(Arc<WatchedEpoch>, u6
     if !engine().dict_epochs.lock().contains_key(&dkey) && !island::watch_dict(dict_id, d) {
         return Err("failed to watch dict".into());
     }
-    let key_kind = island::classify_dict_key(k);
+    // SAFETY: Caller passes a valid dict key (or NULL) pinned while attached to `py`.
+    let key_b = unsafe { Borrowed::from_ptr_or_opt(py, k) };
+    let key_kind = island::classify_dict_key(key_b);
     let mut map = engine().dict_epochs.lock();
     if !map.contains_key(&dkey) {
         map.insert(dkey, DictEpochEntry::default());
@@ -1014,7 +1022,7 @@ fn compile_to_artifact(
     let meta = fi
         .code
         .as_ref()
-        .and_then(|c| island::code_meta(py, c.as_ptr()))
+        .and_then(|c| island::code_meta(py, c))
         .ok_or_else(|| LiftErr::Structural("code_meta failed".into()))?;
     let arg_types = resolve_types(meta.argcount())?;
     let mut lifted = lift_function(py, &fi, &meta, &arg_types, ensure_canon(py), watch)?;
@@ -1322,6 +1330,7 @@ fn build_compiled(
         sig,
         ret_kind: lifted.ret_kind,
         has_safepoint: lifted.has_safepoint,
+        uses_math_attr: lifted.uses_math_attr,
         epoch_checks: lifted.epoch_checks,
         guards_in_loop: lifted.guards_in_loop,
         guards_hoisted_licm: opt.guards_hoisted_licm as u64,
@@ -1620,6 +1629,17 @@ fn dispatch_slow(
         }
     };
 
+    if comp.uses_math_attr
+        && !eng
+            .canon
+            .get()
+            .and_then(|c| c.math_mod.as_ref())
+            .is_some_and(|m| island::is_exact_module(m.bind(py)))
+    {
+        counters.inc(C_FALLBACK);
+        return cf.call_orig(orig_vc);
+    }
+
     let guard = comp.unit.guard();
     let entry_addr = guard.rx_ptr() as usize;
     let ret_types = match &comp.ret_kind {
@@ -1629,6 +1649,7 @@ fn dispatch_slow(
     if let Some(pub_h) = comp.published.get()
         && !pub_h.is_retired()
         && !explicit
+        && !comp.uses_math_attr
         && nargs <= 32
         && ret_types.len() <= 8
         && no_forced_deopt
@@ -1651,15 +1672,18 @@ fn dispatch_slow(
             pre_ge,
         );
     }
-    let (eb_ptr, clean_val) = if comp.has_safepoint {
+    let eb_snap = if comp.has_safepoint {
         let Some(snap) = island::eval_breaker_snapshot(py) else {
             counters.inc(C_FALLBACK);
             return cf.call_orig(orig_vc);
         };
-        snap
+        Some(snap)
     } else {
-        (ptr::null(), 0)
+        None
     };
+    let (eb_ptr, clean_val) = eb_snap
+        .as_ref()
+        .map_or((ptr::null(), 0), |s| (s.ptr(), s.clean()));
     let rt = JitRuntime {
         eval_breaker_ptr: eb_ptr,
         clean_eval_breaker: clean_val,
@@ -1820,7 +1844,7 @@ fn is_candidate_func(py: Python<'_>, func: *mut PyObj) -> bool {
             && fi
                 .code
                 .as_ref()
-                .and_then(|c| island::code_meta(py, c.as_ptr()))
+                .and_then(|c| island::code_meta(py, c))
                 .is_some_and(|m| is_scalar_candidate(&m))
     })
 }
@@ -1897,7 +1921,13 @@ extern "C" fn dict_watcher_cb(event: u32, dict: *mut PyObj, key_obj: *mut PyObj)
                 true
             })
         } else {
-            let kind = island::classify_dict_key(key_obj);
+            // SAFETY: CPython passes an attached thread state and live `key_obj` (or NULL) to dict watcher.
+            let (py, key_b) = unsafe {
+                let py = Python::assume_attached();
+                (py, Borrowed::from_ptr_or_opt(py, key_obj))
+            };
+            let _ = py;
+            let kind = island::classify_dict_key(key_b);
             eng.dict_epochs
                 .lock()
                 .get(&dkey)
@@ -2095,10 +2125,7 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
 
 fn default_i64_sig(py: Python<'_>, func: *mut PyObj) -> Option<SigKey> {
     let fi = island::fn_info(py, func).filter(|i| i.is_plain)?;
-    let meta = fi
-        .code
-        .as_ref()
-        .and_then(|c| island::code_meta(py, c.as_ptr()))?;
+    let meta = fi.code.as_ref().and_then(|c| island::code_meta(py, c))?;
     Some(SigKey::from_types(&vec![ValType::I64; meta.argcount()]))
 }
 
@@ -2415,6 +2442,7 @@ mod tests {
             sig,
             ret_kind: RetKind::Scalar(ValType::I64),
             has_safepoint: false,
+            uses_math_attr: false,
             epoch_checks,
             guards_in_loop: 0,
             guards_hoisted_licm: 0,

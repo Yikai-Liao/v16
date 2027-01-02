@@ -753,6 +753,68 @@ class TestFreeThreadedRaces(unittest.TestCase):
             if hasattr(builtins, bname):
                 delattr(builtins, bname)
 
+    def test_loop_global_refused_315t(self) -> None:
+        """Mutable loop globals are refused on 3.15t so concurrent updates make progress."""
+        is_ft = not getattr(sys, "_is_gil_enabled", lambda: True)()
+        _V16.enable(warmup=1)
+        ns: dict[str, Any] = {"BIAS": 2, "STOP": 0}
+        exec(
+            "def sum_bias(n):\n"
+            "    acc = 0\n"
+            "    for _ in range(n):\n"
+            "        acc += BIAS\n"
+            "    return acc\n"
+            "def spin_stop():\n"
+            "    n = 0\n"
+            "    while STOP == 0:\n"
+            "        n += 1\n"
+            "    return n\n",
+            ns,
+        )
+        sum_bias, spin_stop = ns["sum_bias"], ns["spin_stop"]
+        for _ in range(3):
+            self.assertEqual(sum_bias(5), 10)
+        sb_info = _V16.inspect(sum_bias)
+        if is_ft:
+            self.assertIs(
+                sb_info["compiled"],
+                False,
+                f"3.15t loop baked mutable global BIAS: {sb_info}",
+            )
+            # Warm spin_stop with STOP=1 first (would bake STOP==1 if F5 regressed).
+            ns["STOP"] = 1
+            for _ in range(3):
+                self.assertEqual(spin_stop(), 0)
+            st_info = _V16.inspect(spin_stop)
+            self.assertIs(
+                st_info["compiled"],
+                False,
+                f"3.15t loop baked mutable global STOP: {st_info}",
+            )
+            # Deterministic Barrier rendezvous: writer flips STOP after reader starts.
+            ns["STOP"] = 0
+            bar = threading.Barrier(2)
+            done = threading.Event()
+            res: list[int] = []
+
+            def reader() -> None:
+                bar.wait()
+                res.append(spin_stop())
+                done.set()
+
+            rt = threading.Thread(target=reader)
+            rt.start()
+            bar.wait()
+            ns["STOP"] = 1
+            self.assertTrue(done.wait(timeout=2.0), "spin_stop missed STOP=1 update on 3.15t")
+            rt.join(timeout=2.0)
+            self.assertFalse(rt.is_alive(), "spin_stop reader thread still alive")
+            self.assertEqual(len(res), 1)
+        else:
+            assert_native_witness(self, sb_info, min_calls=1, label="gil_sum_bias")
+            ns["BIAS"] = 7
+            self.assertEqual(sum_bias(5), 35)
+
 
 if __name__ == "__main__":
     unittest.main()

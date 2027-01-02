@@ -97,12 +97,6 @@ typedef struct V16JitRuntime {
 #define V16_SCALAR_BOOL  3u
 #define V16_SCALAR_NONE  4u
 
-#define V16_BUILTIN_NONE  0u
-#define V16_BUILTIN_RANGE 1u
-#define V16_BUILTIN_INT   2u
-#define V16_BUILTIN_FLOAT 3u
-#define V16_BUILTIN_ABS   4u
-
 #define V16_ENTER_OK        0u
 #define V16_ENTER_OBSERVED  1u
 #define V16_ENTER_BAD_ARGS  2u
@@ -153,16 +147,13 @@ uint32_t v16_enter_wide(
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val);
 uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits);
 const char *v16_module_method(PyObject *obj, PyObject *owner, const char *module);
-uint32_t v16_classify_builtin(PyObject *obj);
 vectorcallfunc v16_fn_get_vectorcall(PyObject *fn);
 vectorcallfunc v16_fn_stock_vectorcall(void);
 void v16_fn_set_vectorcall(PyObject *fn, vectorcallfunc vc);
 int v16_fn_snapshot(PyObject *fn, V16FnInfo *out);
 int v16_register_watchers(V16FuncEventCb fcb, V16DictEventCb dcb, int *func_id, int *dict_id);
-int v16_watch_dict(int watcher_id, PyObject *dict);
 uint32_t v16_dict_key_ascii(PyObject *key, const uint8_t **ptr, size_t *len);
 int v16_dict_lookup(PyObject *dict, PyObject *key, PyObject **out);
-PyObject *v16_collect_live_functions(PyObject *caller_globals);
 
 #ifdef __cplusplus
 }
