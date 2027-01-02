@@ -309,3 +309,219 @@ fn exp_copysign_purity_and_tuple() {
         EvalVal::Single(_) => panic!("expected tuple"),
     }
 }
+
+#[test]
+fn verify_rejects_malformed_graphs() {
+    let mut empty = PrimGraph::new(vec![]);
+    empty.blocks.clear();
+    assert_eq!(verify_graph(&empty), Err(VerifyErr::Empty));
+
+    let mut bad_entry = PrimGraph::new_i64(1);
+    let be = bad_entry.entry;
+    bad_entry.add_block_param(be, ValType::I64);
+    let bp = bad_entry.param(be, 0);
+    bad_entry.set_term(be, Terminator::Return(bp));
+    assert_eq!(verify_graph(&bad_entry), Err(VerifyErr::BadEntry));
+
+    let mut entry_pred = PrimGraph::new_i64(1);
+    let ee = entry_pred.entry;
+    entry_pred.set_term(
+        ee,
+        Terminator::Jump {
+            target: ee,
+            args: vec![],
+        },
+    );
+    assert_eq!(verify_graph(&entry_pred), Err(VerifyErr::EntryHasPreds));
+
+    let mut arity = PrimGraph::new_i64(1);
+    let ae = arity.entry;
+    let ap = arity.param(ae, 0);
+    let ab = arity.add_block();
+    let abp = arity.add_block_param(ab, ValType::I64);
+    arity.set_term(
+        ae,
+        Terminator::Jump {
+            target: ab,
+            args: vec![],
+        },
+    );
+    arity.set_term(ab, Terminator::Return(abp));
+    assert_eq!(
+        verify_graph(&arity),
+        Err(VerifyErr::ArityMismatch { from: ae, to: ab })
+    );
+    let _ = ap;
+
+    let mut dom = PrimGraph::new_i64(2);
+    let (da, db) = (dom.param(dom.entry, 0), dom.param(dom.entry, 1));
+    let dc = dom.compare(dom.entry, CmpPred::Lt, da, db);
+    let (dt, df) = (dom.add_block(), dom.add_block());
+    let dt_val = dom.binary(dt, BinaryOp::Add, da, db);
+    dom.set_term(
+        dom.entry,
+        Terminator::BranchIf {
+            cond: dc,
+            then_bb: dt,
+            then_args: vec![],
+            else_bb: df,
+            else_args: vec![],
+        },
+    );
+    dom.set_term(dt, Terminator::Return(dt_val));
+    dom.set_term(df, Terminator::Return(dt_val));
+    assert_eq!(
+        verify_graph(&dom),
+        Err(VerifyErr::NotDominated {
+            use_bb: df,
+            val: dt_val
+        })
+    );
+
+    let mut unreach = PrimGraph::new_i64(1);
+    let up = unreach.param(unreach.entry, 0);
+    let orphan = unreach.add_block();
+    unreach.set_term(unreach.entry, Terminator::Return(up));
+    unreach.set_term(orphan, Terminator::Return(up));
+    assert_eq!(
+        verify_graph(&unreach),
+        Err(VerifyErr::UnreachableBlock(orphan))
+    );
+
+    let mut bad_param = PrimGraph::new_i64(1);
+    let bad_p = bad_param.param(bad_param.entry, 0);
+    let pi = bad_param.blocks[bad_param.entry].insts[0];
+    bad_param.insts[pi].op = PrimOp::Param { index: 3 };
+    bad_param.set_term(bad_param.entry, Terminator::Return(bad_p));
+    assert!(matches!(
+        verify_graph(&bad_param),
+        Err(VerifyErr::BadParam { index: 3, .. })
+    ));
+
+    let mut dup_inst = PrimGraph::new_i64(1);
+    let dp = dup_inst.param(dup_inst.entry, 0);
+    let first_iid = dup_inst.blocks[dup_inst.entry].insts[0];
+    dup_inst.blocks[dup_inst.entry].insts.push(first_iid);
+    dup_inst.set_term(dup_inst.entry, Terminator::Return(dp));
+    assert_eq!(
+        verify_graph(&dup_inst),
+        Err(VerifyErr::DuplicateInst(first_iid))
+    );
+
+    let mut bad_ty = PrimGraph::new(vec![ValType::I64, ValType::Bool]);
+    let (ti, tb) = (bad_ty.param(bad_ty.entry, 0), bad_ty.param(bad_ty.entry, 1));
+    let iid = bad_ty.blocks[bad_ty.entry].insts[0];
+    let mut bad_inst = bad_ty.insts[iid];
+    bad_inst.op = PrimOp::Binary {
+        op: BinaryOp::Add,
+        lhs: ti,
+        rhs: tb,
+    };
+    let bi = bad_ty.insts.push(bad_inst);
+    bad_ty.blocks[bad_ty.entry].insts.push(bi);
+    bad_ty.set_term(bad_ty.entry, Terminator::Return(ti));
+    assert_eq!(
+        verify_graph(&bad_ty),
+        Err(VerifyErr::BadOp(
+            "binary op requires matching operand types"
+        ))
+    );
+
+    let mut ret_mis = PrimGraph::new(vec![ValType::I64, ValType::Bool]);
+    let (ra, rb) = (
+        ret_mis.param(ret_mis.entry, 0),
+        ret_mis.param(ret_mis.entry, 1),
+    );
+    let (rt, rf) = (ret_mis.add_block(), ret_mis.add_block());
+    ret_mis.set_term(
+        ret_mis.entry,
+        Terminator::BranchIf {
+            cond: rb,
+            then_bb: rt,
+            then_args: vec![],
+            else_bb: rf,
+            else_args: vec![],
+        },
+    );
+    ret_mis.set_term(rt, Terminator::Return(ra));
+    ret_mis.set_term(rf, Terminator::ReturnTuple(Box::new([ra, rb])));
+    assert_eq!(verify_graph(&ret_mis), Err(VerifyErr::ReturnTypeMismatch));
+}
+
+#[test]
+fn hypot_dekker_matches_fma_bits() {
+    use v16_ir::stdlib_math::{py_hypot_f64, py_hypot_f64_dekker};
+    let check = |x: f64, y: f64| {
+        let a = py_hypot_f64(x, y);
+        let b = py_hypot_f64_dekker(x, y);
+        if a.is_nan() && b.is_nan() {
+            return;
+        }
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "hypot mismatch x={x:e} ({:#x}) y={y:e} ({:#x}) fma={a:e} ({:#x}) dekker={b:e} ({:#x})",
+            x.to_bits(),
+            y.to_bits(),
+            a.to_bits(),
+            b.to_bits()
+        );
+    };
+    let edges = [
+        0.0_f64,
+        -0.0,
+        f64::from_bits(1),
+        f64::from_bits(0x000f_ffff_ffff_ffff),
+        f64::MIN_POSITIVE,
+        f64::from_bits(0x23c0_0000_0000_0000), // 2^-451
+        f64::from_bits(0x23d0_0000_0000_0000), // 2^-450
+        f64::from_bits(0x23e0_0000_0000_0000), // 2^-449
+        1.0,
+        3.0,
+        4.0,
+        0.6,
+        0.8,
+        f64::from_bits(0x5f20_0000_0000_0000), // 2^499
+        f64::from_bits(0x5f30_0000_0000_0000), // 2^500
+        f64::from_bits(0x5f40_0000_0000_0000), // 2^501
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+    ];
+    for &x in &edges {
+        for &y in &edges {
+            check(x, y);
+        }
+    }
+    let mut s = 0x517c_c1b7_2722_0a95u64;
+    let mut next_u64 = || {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let exps = [0u64, 1, 572, 573, 574, 1023, 1522, 1523, 1524, 2046];
+    for _ in 0..10_000 {
+        let sign_x = (next_u64() & 1) << 63;
+        let sign_y = (next_u64() & 1) << 63;
+        let ex = if (next_u64() & 3) == 0 {
+            exps[(next_u64() as usize) % exps.len()]
+        } else {
+            next_u64() % 2047
+        };
+        let ey = if (next_u64() & 3) == 0 {
+            exps[(next_u64() as usize) % exps.len()]
+        } else {
+            next_u64() % 2047
+        };
+        let mx = next_u64() & 0x000f_ffff_ffff_ffff;
+        let my = next_u64() & 0x000f_ffff_ffff_ffff;
+        check(
+            f64::from_bits(sign_x | (ex << 52) | mx),
+            f64::from_bits(sign_y | (ey << 52) | my),
+        );
+    }
+}

@@ -13,7 +13,7 @@ use v16_codegen::{TargetArch, compile_graph};
 use v16_codepool::CodePool;
 use v16_ir::{
     BinaryOp, CmpPred, OpCategory, OpEffect, PRIM_OP_NAMES, PrimGraph, PrimOp, Terminator, ValType,
-    verify_graph,
+    optimize_graph, verify_graph,
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use v16_ir::{EvalExit, EvalVal, Math1, Math2, UnaryOp, Val, eval_reference};
@@ -1486,6 +1486,75 @@ proptest! {
             }
             Err(EvalExit::Deopt(_)) => prop_assert_eq!(st, STATUS_DEOPT),
             Err(other) => prop_assert!(false, "unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn opt_compile_parity_dual_isa((mut graph, args) in arb_cfg_graph(), with_guard in any::<bool>()) {
+        if with_guard {
+            let entry = graph.entry;
+            let p0 = graph.blocks[entry].insts[0];
+            let p1 = graph.blocks[entry].insts[1];
+            let (v0, _) = graph.insts[p0].result.expect("param 0");
+            let (v1, _) = graph.insts[p1].result.expect("param 1");
+            let gc = graph.compare(entry, CmpPred::Ne, v0, v1);
+            graph.guard(entry, gc, 42);
+        }
+        verify_graph(&graph).expect("verify orig");
+        let orig_res = eval_reference(&graph, &args, 50_000);
+        let mut opt = graph.clone();
+        optimize_graph(&mut opt);
+        verify_graph(&opt).expect("verify opt");
+        let opt_res = eval_reference(&opt, &args, 50_000);
+        match (&orig_res, &opt_res) {
+            (Ok(a), Ok(b)) => {
+                let (ea, eb) = (a.clone().unwrap_single(), b.clone().unwrap_single());
+                let both_nan =
+                    matches!((ea, eb), (Val::F64(x), Val::F64(y)) if x.is_nan() && y.is_nan());
+                prop_assert!(
+                    ea.bit_eq(eb) || both_nan,
+                    "opt mismatch orig={ea:?} ({:#x}) opt={eb:?} ({:#x})",
+                    ea.to_bits(),
+                    eb.to_bits()
+                );
+            }
+            (Err(e1), Err(e2)) => prop_assert_eq!(e1, e2, "opt exit mismatch"),
+            (l, r) => prop_assert!(false, "opt result kind mismatch orig={l:?} opt={r:?}"),
+        }
+        let host_art = compile_dual_host(&opt);
+        let pool = CodePool::new();
+        let unit = pool
+            .allocate(host_art.code(), host_art.prologue_cfi().cloned(), None)
+            .expect("seal opt");
+        let eb = 0usize;
+        let tbl = LibmTable::default();
+        let rt = JitRuntime {
+            eval_breaker_ptr: &eb,
+            clean_eval_breaker: 0,
+            libm_table: &tbl,
+        };
+        let raw: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
+        let mut out_bits = 0u64;
+        // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
+        let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
+            unsafe { std::mem::transmute(unit.rx_ptr()) };
+        let st = f(raw.as_ptr(), &rt, &mut out_bits);
+        match opt_res {
+            Ok(val) => {
+                let exp = val.unwrap_single();
+                prop_assert_eq!(st, STATUS_OK);
+                let got = Val::from_bits(exp.ty(), out_bits);
+                let both_nan =
+                    matches!((exp, got), (Val::F64(x), Val::F64(y)) if x.is_nan() && y.is_nan());
+                prop_assert!(
+                    got.bit_eq(exp) || both_nan,
+                    "host mismatch got={got:?} ({:#x}) exp={exp:?} ({:#x})",
+                    out_bits,
+                    exp.to_bits()
+                );
+            }
+            Err(EvalExit::Deopt(_)) => prop_assert_eq!(st, STATUS_DEOPT),
+            Err(other) => prop_assert!(false, "unexpected opt exit {other:?}"),
         }
     }
 }

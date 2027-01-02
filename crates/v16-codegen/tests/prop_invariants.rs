@@ -6,7 +6,9 @@ use v16_codegen::{CompiledArtifact, TargetArch, compile_graph};
 use v16_codegen::{JitRuntime, LibmTable, STATUS_DEOPT, STATUS_OK};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use v16_codepool::CodePool;
-use v16_ir::{BinaryOp, CmpPred, Math1, PrimGraph, Terminator, UnaryOp, ValType};
+use v16_ir::{
+    BinaryOp, CmpPred, Math1, PrimGraph, Terminator, UnaryOp, ValType, optimize_graph, verify_graph,
+};
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use v16_ir::{EvalExit, EvalVal, Val, eval_reference};
 
@@ -52,7 +54,22 @@ fn compile_dual_deterministic(g: &PrimGraph, label: &str) -> [CompiledArtifact; 
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn run_host_unit(host_art: &CompiledArtifact, args: &[Val]) -> (i32, [u64; 8]) {
+fn return_arity(g: &PrimGraph) -> usize {
+    verify_graph(g).expect("verified graph");
+    g.blocks
+        .values()
+        .find_map(|b| match &b.term {
+            Terminator::Return(_) => Some(1),
+            Terminator::ReturnTuple(vs) => Some(vs.len()),
+            Terminator::Jump { .. } | Terminator::BranchIf { .. } | Terminator::Deopt { .. } => {
+                None
+            }
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn run_host_unit(host_art: &CompiledArtifact, args: &[Val], out_len: usize) -> (i32, Vec<u64>) {
     let pool = CodePool::new();
     let unit = pool
         .allocate(host_art.code(), host_art.prologue_cfi().cloned(), None)
@@ -65,7 +82,7 @@ fn run_host_unit(host_art: &CompiledArtifact, args: &[Val]) -> (i32, [u64; 8]) {
         libm_table: &tbl,
     };
     let raw_args: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
-    let mut out_bits = [0xDEAD_BEEF_CAFE_BABEu64; 8];
+    let mut out_bits = vec![0xDEAD_BEEF_CAFE_BABEu64; out_len];
     // SAFETY: `unit` stays alive across the call and obeys the declared C ABI.
     let f: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
         unsafe { std::mem::transmute(unit.rx_ptr()) };
@@ -86,7 +103,7 @@ fn check_host_oracle(
         TargetArch::X86_64 => &arts[0],
         TargetArch::AArch64 => &arts[1],
     };
-    let (st, out_bits) = run_host_unit(host_art, args);
+    let (st, out_bits) = run_host_unit(host_art, args, return_arity(g));
 
     match eval_reference(g, args, 10_000) {
         Ok(eval_val) => {
@@ -317,5 +334,101 @@ fn float_int_edge_const_both_isas() {
         (1, 2.25),
     ] {
         assert_host_matches_oracle(&arts, &g, &[Val::I64(xi), Val::F64(yf)], "edge_arith");
+    }
+}
+
+#[test]
+fn tuple_arity_over_8_dynamic_buf() {
+    let mut g = PrimGraph::new(vec![ValType::I64]);
+    let x = g.param(g.entry, 0);
+    let mut outs = Vec::with_capacity(12);
+    for k in 0..12i64 {
+        let c = g.const_i64(g.entry, k + 1);
+        outs.push(g.binary(g.entry, BinaryOp::Add, x, c));
+    }
+    g.set_term(g.entry, Terminator::ReturnTuple(outs.into_boxed_slice()));
+    let arts = compile_dual_deterministic(&g, "tuple_12");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    check_host_oracle(&arts, &g, &[Val::I64(10)], "tuple_12", false);
+}
+
+fn build_diamond_chain(n: usize) -> PrimGraph {
+    let mut g = PrimGraph::new(vec![ValType::I64, ValType::I64]);
+    let (a, b) = (g.param(g.entry, 0), g.param(g.entry, 1));
+    let mut cur = a;
+    let mut cur_bb = g.entry;
+    for k in 0..n {
+        let then_bb = g.add_block();
+        let else_bb = g.add_block();
+        let merge_bb = g.add_block();
+        let phi = g.add_block_param(merge_bb, ValType::I64);
+        let mask = g.const_i64(cur_bb, (k as i64) + 1);
+        let lhs = g.binary(cur_bb, BinaryOp::BitXor, cur, mask);
+        let cond = g.compare(cur_bb, CmpPred::Lt, lhs, b);
+        g.set_term(
+            cur_bb,
+            Terminator::BranchIf {
+                cond,
+                then_bb,
+                then_args: vec![],
+                else_bb,
+                else_args: vec![],
+            },
+        );
+        let c_t = g.const_i64(then_bb, (k % 7) as i64 + 1);
+        let vt = g.binary(then_bb, BinaryOp::Add, cur, c_t);
+        g.set_term(
+            then_bb,
+            Terminator::Jump {
+                target: merge_bb,
+                args: vec![vt],
+            },
+        );
+        let c_e = g.const_i64(else_bb, (k % 5) as i64 + 2);
+        let ve = g.binary(else_bb, BinaryOp::Sub, cur, c_e);
+        g.set_term(
+            else_bb,
+            Terminator::Jump {
+                target: merge_bb,
+                args: vec![ve],
+            },
+        );
+        cur = phi;
+        cur_bb = merge_bb;
+    }
+    g.set_term(cur_bb, Terminator::Return(cur));
+    g
+}
+
+#[test]
+fn geometric_cfg_bounds_100_400() {
+    use std::time::Instant;
+    for n in [100usize, 400usize] {
+        let mut g = build_diamond_chain(n);
+        verify_graph(&g).expect("verify pre-opt geometric CFG");
+        let t_opt = Instant::now();
+        let _stats = optimize_graph(&mut g);
+        let opt_dur = t_opt.elapsed();
+        verify_graph(&g).expect("verify post-opt geometric CFG");
+        let t_cg = Instant::now();
+        let arts = compile_dual_deterministic(&g, &format!("geom_{n}"));
+        let cg_dur = t_cg.elapsed();
+        assert!(
+            opt_dur.as_secs() < 10,
+            "geom_{n} optimize_graph took {opt_dur:?}"
+        );
+        assert!(
+            cg_dur.as_secs() < 15,
+            "geom_{n} compile_dual took {cg_dur:?}"
+        );
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        for (a, b) in [(0i64, 10), (17, 5), (-3, -1)] {
+            assert_host_matches_oracle(
+                &arts,
+                &g,
+                &[Val::I64(a), Val::I64(b)],
+                &format!("geom_{n}"),
+            );
+        }
     }
 }
