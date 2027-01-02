@@ -191,6 +191,7 @@ impl PrimGraph {
     }
 
     pub fn push(&mut self, bb: BlockId, op: PrimOp) -> ValueId {
+        self.domain_guards_lowered = false;
         let ty = self
             .op_result_type(&op)
             .expect("valid op types")

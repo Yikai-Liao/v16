@@ -221,8 +221,10 @@ fn guard_all_preds_and_invert() {
                 },
             );
             gi.set_term(e, Terminator::Return(x));
-            let _ = compile_graph(&gi, TargetArch::AArch64).expect("a64 i64 guard");
-            let _ = compile_graph(&gi, TargetArch::X86_64).expect("x86 i64 guard");
+            let _ = compile_graph(&gi, TargetArch::AArch64)
+                .unwrap_or_else(|e| panic!("a64 i64 guard pred={pred:?} invert={invert}: {e:?}"));
+            let _ = compile_graph(&gi, TargetArch::X86_64)
+                .unwrap_or_else(|e| panic!("x86 i64 guard pred={pred:?} invert={invert}: {e:?}"));
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             for (&a, &b) in i_vals.iter().zip([0, -1, 0, 3, 2, i64::MAX].iter()) {
                 assert_matches_ref(&gi, &[Val::I64(a), Val::I64(b)], 16);
@@ -240,8 +242,10 @@ fn guard_all_preds_and_invert() {
                 },
             );
             gf.set_term(fe, Terminator::Return(fx));
-            let _ = compile_graph(&gf, TargetArch::AArch64).expect("a64 f64 guard");
-            let _ = compile_graph(&gf, TargetArch::X86_64).expect("x86 f64 guard");
+            let _ = compile_graph(&gf, TargetArch::AArch64)
+                .unwrap_or_else(|e| panic!("a64 f64 guard pred={pred:?} invert={invert}: {e:?}"));
+            let _ = compile_graph(&gf, TargetArch::X86_64)
+                .unwrap_or_else(|e| panic!("x86 f64 guard pred={pred:?} invert={invert}: {e:?}"));
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             for &a in &f_vals {
                 for &b in &[f64::NAN, -0.0, 0.0, 1.5, f64::INFINITY] {
@@ -2603,5 +2607,24 @@ fn exp_copysign_tuple_ret_dual_isa() {
     assert_eq!(st10, STATUS_OK);
     for (k, &bits) in out10.iter().enumerate() {
         assert_eq!(bits as i64, 105 + k as i64 + 1);
+    }
+}
+
+#[test]
+fn post_opt_sqrt_still_guarded() {
+    let mut g = PrimGraph::new(vec![ValType::F64]);
+    let (e, x) = (g.entry, g.param(g.entry, 0));
+    g.set_term(e, Terminator::Return(x));
+    v16_ir::optimize_graph(&mut g);
+    assert!(g.domain_guards_lowered);
+    let s = g.unary(e, UnaryOp::Math(Math1::Sqrt), x);
+    g.set_term(e, Terminator::Return(s));
+    assert!(!g.domain_guards_lowered);
+    let _ = compile_graph(&g, TargetArch::AArch64).expect("a64 post-opt sqrt");
+    let _ = compile_graph(&g, TargetArch::X86_64).expect("x86 post-opt sqrt");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        assert_matches_ref(&g, &[Val::F64(-1.0)], 16);
+        assert_matches_ref(&g, &[Val::F64(4.0)], 16);
     }
 }

@@ -527,7 +527,44 @@ fn licm_zero_trip_may_deopt_body_vs_header() {
     let horig = hg.clone();
     let mut hopt = horig.clone();
     let hst = optimize_graph(&mut hopt);
-    assert_eq!(hst.guards_hoisted_licm, 1);
+    let div_blocks: Vec<_> = hopt
+        .blocks
+        .iter()
+        .filter(|(_, blk)| {
+            blk.insts.iter().any(|&id| {
+                matches!(
+                    hopt.insts[id].op,
+                    v16_ir::PrimOp::Binary {
+                        op: BinaryOp::FloorDiv,
+                        ..
+                    }
+                )
+            })
+        })
+        .map(|(b, _)| b)
+        .collect();
+    assert_eq!(
+        div_blocks.len(),
+        1,
+        "expected 1 FloorDiv, got {div_blocks:?}"
+    );
+    let div_bb = div_blocks[0];
+    let backedge_src = hopt
+        .blocks
+        .iter()
+        .find(|(_, blk)| {
+            matches!(&blk.term, Terminator::BranchIf { else_bb, .. } if *else_bb == hexit)
+        })
+        .map(|(b, _)| b);
+    assert_ne!(
+        Some(div_bb),
+        backedge_src,
+        "header FloorDiv stayed in loop header {backedge_src:?}; div_bb={div_bb:?} stats={hst:?}"
+    );
+    assert!(
+        hst.guards_hoisted_licm >= 2,
+        "expected guard and div hoisted, got {hst:?}"
+    );
     assert_eq!(verify_graph(&hopt), Ok(()));
     for n_val in [0, 2] {
         assert_eval_eq(
@@ -547,6 +584,54 @@ fn licm_zero_trip_may_deopt_body_vs_header() {
             64,
         );
     }
+    // Also verify safepoint before header division blocks hoisting.
+    let mut sg = PrimGraph::new_i64(3);
+    let (se, sn, sx, sy) = (
+        sg.entry,
+        sg.param(sg.entry, 0),
+        sg.param(sg.entry, 1),
+        sg.param(sg.entry, 2),
+    );
+    let sz = sg.const_i64(se, 0);
+    let sone = sg.const_i64(se, 1);
+    let shdr = sg.add_block();
+    let sbody = sg.add_block();
+    let sexit = sg.add_block();
+    let si = sg.add_block_param(shdr, ValType::I64);
+    sg.set_term(
+        se,
+        Terminator::Jump {
+            target: shdr,
+            args: vec![sz],
+        },
+    );
+    sg.safepoint(shdr);
+    let _strap = sg.binary(shdr, BinaryOp::FloorDiv, sx, sy);
+    let scond = sg.compare(shdr, CmpPred::Lt, si, sn);
+    sg.set_term(
+        shdr,
+        Terminator::BranchIf {
+            cond: scond,
+            then_bb: sbody,
+            then_args: vec![],
+            else_bb: sexit,
+            else_args: vec![],
+        },
+    );
+    let sni = sg.binary(sbody, BinaryOp::Add, si, sone);
+    sg.set_term(
+        sbody,
+        Terminator::Jump {
+            target: shdr,
+            args: vec![sni],
+        },
+    );
+    sg.set_term(sexit, Terminator::Return(si));
+    let sst = optimize_graph(&mut sg);
+    assert_eq!(
+        sst.guards_hoisted_licm, 0,
+        "safepoint must block div hoist: {sst:?}"
+    );
 }
 
 #[test]

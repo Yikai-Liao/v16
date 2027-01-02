@@ -139,6 +139,7 @@ struct ElabCtx {
     kids: SecondaryMap<BlockId, Vec<BlockId>>,
     loops: SecondaryMap<BlockId, Option<EntitySet<BlockId>>>,
     stack: Vec<LoopFrame>,
+    hoist_diamonds: Vec<(BlockId, BlockId, ValueId, BlockId, BlockId)>,
 }
 
 impl ElabCtx {
@@ -371,13 +372,69 @@ impl ElabCtx {
                 | Terminator::ReturnTuple(_)
                 | Terminator::Deopt { .. } => None,
             };
-            for f in &mut self.stack {
-                if f.prefix_bb == Some(bb) {
-                    f.prefix_bb = next.filter(|&t| {
-                        f.body.contains(t)
-                            && t != f.header
-                            && self.preds[t.index()].iter().all(|&p| p == bb.index())
+            let branch = match g.blocks[bb].term.clone() {
+                Terminator::BranchIf {
+                    cond,
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                } if then_args.is_empty() && else_args.is_empty() => Some((cond, then_bb, else_bb)),
+                Terminator::Jump { .. }
+                | Terminator::BranchIf { .. }
+                | Terminator::Return(_)
+                | Terminator::ReturnTuple(_)
+                | Terminator::Deopt { .. } => None,
+            };
+            for k in 0..self.stack.len() {
+                if self.stack[k].prefix_bb != Some(bb) {
+                    continue;
+                }
+                if let Some(t) = next {
+                    let f = &mut self.stack[k];
+                    f.prefix_bb = (f.body.contains(t)
+                        && t != f.header
+                        && self.preds[t.index()].iter().all(|&p| p == bb.index()))
+                    .then_some(t);
+                    continue;
+                }
+                self.stack[k].prefix_bb = None;
+                let Some((cond, then_bb, else_bb)) = branch else {
+                    continue;
+                };
+                let is_guard_diamond = {
+                    let f = &self.stack[k];
+                    let ph_dom = f.ph.or(self.idom[f.header]);
+                    let cond_inv = ph_dom.is_some_and(|pd| {
+                        self.def_b[cond]
+                            .is_some_and(|d| !f.body.contains(d) && self.dominates(d, pd))
                     });
+                    cond_inv
+                        && f.body.contains(then_bb)
+                        && f.body.contains(else_bb)
+                        && then_bb != f.header
+                        && else_bb != f.header
+                        && then_bb != else_bb
+                        && self.preds[then_bb.index()] == [bb.index()]
+                        && self.preds[else_bb.index()]
+                            .iter()
+                            .all(|&p| p == bb.index() || p == then_bb.index())
+                        && g.blocks[then_bb].params.is_empty()
+                        && g.blocks[else_bb].params.is_empty()
+                        && matches!(
+                            &g.blocks[then_bb].term,
+                            Terminator::Jump { target, args }
+                                if *target == else_bb && args.is_empty()
+                        )
+                        && !g.blocks[then_bb].insts.is_empty()
+                        && g.blocks[then_bb].insts.iter().all(|&ti| {
+                            matches!(g.insts[ti].op, PrimOp::Guard { .. })
+                                && self.inv_for(k, g.insts[ti].op)
+                        })
+                };
+                if is_guard_diamond {
+                    let ph = self.get_ph(g, k);
+                    self.hoist_diamonds.push((ph, bb, cond, then_bb, else_bb));
                 }
             }
         }
@@ -441,6 +498,7 @@ fn elaborate(g: &mut PrimGraph, mode: u8) -> (bool, u32) {
         kids,
         loops,
         stack: Vec::new(),
+        hoist_diamonds: Vec::new(),
     };
     let mut dom_stack = vec![DomStep::Enter(g.entry)];
     while let Some(step) = dom_stack.pop() {
@@ -475,6 +533,46 @@ fn elaborate(g: &mut PrimGraph, mode: u8) -> (bool, u32) {
     }
     if ctx.changed {
         apply_rep(g, &ctx.rep);
+        changed = true;
+    }
+    let mut spliced_ph = EntitySet::new();
+    for (ph, bb, cond, then_bb, else_bb) in ctx.hoist_diamonds {
+        if spliced_ph.contains(ph) {
+            continue;
+        }
+        let cond_r = resolve(&ctx.rep, cond);
+        let old_term = g.blocks[ph].term.clone();
+        if !matches!(old_term, Terminator::Jump { .. }) {
+            continue;
+        }
+        let ph_cont = g.add_block();
+        g.set_term(ph_cont, old_term);
+        g.set_term(
+            ph,
+            Terminator::BranchIf {
+                cond: cond_r,
+                then_bb,
+                then_args: vec![],
+                else_bb: ph_cont,
+                else_args: vec![],
+            },
+        );
+        g.set_term(
+            then_bb,
+            Terminator::Jump {
+                target: ph_cont,
+                args: vec![],
+            },
+        );
+        g.set_term(
+            bb,
+            Terminator::Jump {
+                target: else_bb,
+                args: vec![],
+            },
+        );
+        spliced_ph.insert(ph);
+        ctx.guards += 1;
         changed = true;
     }
     (changed | compact_cfg(g), ctx.guards)
@@ -559,7 +657,6 @@ pub fn lower_domain_guards(g: &mut PrimGraph) {
     if g.domain_guards_lowered {
         return;
     }
-    g.domain_guards_lowered = true;
     let mut const_i64 = SecondaryMap::<ValueId, Option<i64>>::new();
     for inst in g.insts.values() {
         if let (PrimOp::Constant { val: K::I64(c) }, Some((v, _))) = (inst.op, inst.result) {
@@ -631,6 +728,7 @@ pub fn lower_domain_guards(g: &mut PrimGraph) {
             g.blocks[cur].insts.push(iid);
         }
     }
+    g.domain_guards_lowered = true;
 }
 
 /// Run the fused Turboshaft/aegraph SSA reducer + CFG pruning + DCE to monotone fixed point.

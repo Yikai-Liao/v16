@@ -75,17 +75,31 @@ fn licm_hoists_const_divisor_only() {
                 .then_some(block_id)
         })
     };
-    assert_eq!(inst_block(rem_good), Some(entry));
-    assert_eq!(inst_block(shr), Some(entry));
+    assert_eq!(inst_block(rem_good), Some(entry), "rem_good block");
+    assert_eq!(inst_block(shr), Some(entry), "shr block");
     // Guarded `rem_zero` folds to `Terminator::Deopt` inside `body` (never hoisted).
-    assert_eq!(inst_block(rem_zero), None);
+    assert_eq!(inst_block(rem_zero), None, "rem_zero must be eliminated");
+    let terms: Vec<_> = g
+        .blocks
+        .iter()
+        .map(|(b, blk)| (b, blk.term.clone()))
+        .collect();
     assert!(
         g.blocks
             .values()
-            .any(|b| b.term == Terminator::Deopt { reason: 1 })
+            .any(|b| b.term == Terminator::Deopt { reason: 1 }),
+        "missing Deopt(1) terminator; remaining terminators={terms:?}"
     );
-    assert!(inst_block(rem_neg_one).is_some_and(|b| b != entry));
-    assert!(inst_block(rem_dynamic).is_some_and(|b| b != entry));
+    let neg_one_bb = inst_block(rem_neg_one);
+    assert!(
+        neg_one_bb.is_some_and(|b| b != entry),
+        "rem_neg_one expected outside {entry:?}, got {neg_one_bb:?}"
+    );
+    let dyn_bb = inst_block(rem_dynamic);
+    assert!(
+        dyn_bb.is_some_and(|b| b != entry),
+        "rem_dynamic expected outside {entry:?}, got {dyn_bb:?}"
+    );
     assert_eq!(
         eval_reference(&g, &[Val::I64(5), Val::I64(2), Val::I64(0)], 64)
             .expect("zero trip")
