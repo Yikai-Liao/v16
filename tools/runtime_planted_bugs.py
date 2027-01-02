@@ -22,6 +22,7 @@ for _rel in ("", "tests", "bench/tools", "tools"):
     if _cand not in sys.path:
         sys.path.insert(0, _cand)
 
+import asm_call_patterns
 import audit_conformance
 import honest_leaderboard
 import land_queue
@@ -47,7 +48,9 @@ def _planted_baseline_spin(n: int) -> int:
     return acc
 
 
-def _expect_assertion(label: str, expected_substr: str, fn: Callable[[], Any]) -> None:
+def _expect_assertion(
+    label: str, expected_substr: str, fn: Callable[[], Any], *, detail: str = ""
+) -> None:
     try:
         fn()
     except AssertionError as exc:
@@ -58,7 +61,10 @@ def _expect_assertion(label: str, expected_substr: str, fn: Callable[[], Any]) -
             ) from exc
         print(f"PASS [{label}] -> caught ({expected_substr})")
         return
-    raise AssertionError(f"MISS [{label}]: planted defect did NOT raise AssertionError")
+    ctx = f" ({detail})" if detail else ""
+    raise AssertionError(
+        f"MISS [{label}]{ctx}: planted defect did NOT raise AssertionError containing {expected_substr!r}"
+    )
 
 
 def _check_witness_and_leaderboard_mutations(base_info: dict[str, Any]) -> int:
@@ -188,23 +194,78 @@ def _check_disasm_and_call_smuggling_mutations(base_snap: dict[str, Any]) -> int
         ("dangling-ssa-id-call", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": 999999, "asm": "call rax"}, "invalid/dangling ssa_id", "invalid/dangling ssa_id"),
         ("dangling-ssa-id-noncall", "arm64", {"offset": 999, "py_line": 0, "ssa_id": 999999, "asm": "add\tx0, x0, #1"}, "invalid/dangling ssa_id", "invalid/dangling ssa_id"),
         ("bool-ssa-id-on-asm-row", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": True, "asm": "add rax, 1"}, "invalid/dangling ssa_id", "invalid/dangling ssa_id"),
+        ("smuggled-a64-upper-blr", "arm64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "BLR\tx16"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-a64-br-tail", "arm64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "br\tx16"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-a64-braa-tail", "arm64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "braa\tx16, x17"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-a64-svc", "arm64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "svc\t#0x0"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-upper-call", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "CALL rax"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-reg", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "notrack jmp rax"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-mem", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp qword ptr [r11+28h]"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-syscall", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "syscall"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-int", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "int 0x80"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-star-reg", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp *%rax"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmpq-star-reg", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmpq\t*%r11"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-star-paren", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp *(%rax)"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-star-brk", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp *[rax]"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-brk-space", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp [ r11+28h]"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-ds-brk", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp ds:[r11]"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-fs-brk", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp fs:[0x28]"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-cs-ptr", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp cs:qword ptr [r11]"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-jmp-r8d", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp r8d"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-lretq", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "lretq"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-retf", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "retf"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-x64-retfq", "x86_64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "retfq"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-a64-ret-x16", "arm64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "ret\tx16"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-a64-hvc", "arm64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "hvc\t#0"}, "emitted C/runtime call", "emitted smuggled C call"),
+        ("smuggled-a64-smc", "arm64", {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "smc\t#0"}, "emitted C/runtime call", "emitted smuggled C call"),
     )
     for name, arch, injected, ac_reason, conf_reason in call_smuggle_cases:
         bad_snap = copy.deepcopy(base_snap)
         bad_snap[arch]["asm"].append(injected)
+        case_detail = f"arch={arch} asm={injected.get('asm')!r}"
         _expect_assertion(
             f"{name}/anticheat",
             ac_reason,
             lambda s=bad_snap, a=arch, nm=name: _check_pure_loop_zero_c_calls(
                 s["flat_ssa"], s[a]["asm"], nm, a
             ),
+            detail=case_detail,
         )
         _expect_assertion(
             f"{name}/conformance",
             conf_reason,
             lambda s=bad_snap, nm=name: audit_conformance.verify_hot_loop_zero_c_calls(s, nm),
+            detail=case_detail,
         )
         passed += 1
+
+    # Direct regex case-insensitivity check catches removing re.IGNORECASE even though wrappers lowercase.
+    for arch, insn in (("arm64", "BLR\tx16"), ("x86_64", "CALL rax")):
+        if not asm_call_patterns.CALL_INSN_BY_ARCH[arch].search(insn):
+            raise AssertionError(
+                f"MISS [direct-case/{arch}]: CALL_INSN_BY_ARCH[{arch!r}] missed uppercase {insn!r}"
+            )
+    print("PASS [direct-case-insensitive] -> CALL_INSN_BY_ARCH matches raw uppercase BLR/CALL")
+    passed += 1
+
+    # Direct loop branches must remain allowed (zero false positives on clean jump encodings).
+    direct_snap = copy.deepcopy(base_snap)
+    direct_snap["x86_64"]["asm"].extend([
+        {"offset": 996, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp short 000000000000002Ch"},
+        {"offset": 997, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp near ptr 0000000000000100h"},
+        {"offset": 998, "py_line": 0, "ssa_id": binary_sid, "asm": "jmp 0000000000000100h"},
+    ])
+    direct_snap["arm64"]["asm"].extend([
+        {"offset": 996, "py_line": 0, "ssa_id": binary_sid, "asm": "b\t#0x10"},
+        {"offset": 997, "py_line": 0, "ssa_id": binary_sid, "asm": "b.lt\t#0x20"},
+        {"offset": 998, "py_line": 0, "ssa_id": binary_sid, "asm": "ret"},
+        {"offset": 999, "py_line": 0, "ssa_id": binary_sid, "asm": "ret\tx30"},
+    ])
+    for arch in ("arm64", "x86_64"):
+        _check_pure_loop_zero_c_calls(direct_snap["flat_ssa"], direct_snap[arch]["asm"], "direct_br", arch)
+    audit_conformance.verify_hot_loop_zero_c_calls(direct_snap, "direct_br")
+    print("PASS [direct-branches-allowed] -> direct jmp/b/b.lt accepted by anticheat & conformance")
+    passed += 1
 
     # Boolean id=True and duplicate IDs in flat_ssa must fail closed (preventing True == 1 aliasing).
     bool_ssa_snap = copy.deepcopy(base_snap)
