@@ -1461,7 +1461,7 @@ pub fn lift_function<'py, 'c>(
     }
     let (ret_arity, _) = ctx.ret_shape.ok_or_else(|| s_err("no reachable return"))?;
     verify_graph(&ctx.graph).map_err(|e| LiftErr::Structural(format!("verify_graph: {e:?}")))?;
-    let ret_kind = build_ret_kind(
+    let (ret_kind, _, _) = build_ret_kind_stats(
         &ctx.graph,
         &ctx.global_vals,
         &ctx.const_ids,
@@ -1634,9 +1634,21 @@ fn merge_epochs(dst: &mut Vec<(Arc<WatchedEpoch>, u64)>, src: &[(Arc<WatchedEpoc
     }
 }
 
+fn sig_or_arg_err(reason: &str, abs_eps: &[(Arc<WatchedEpoch>, u64)]) -> LiftErr {
+    if abs_eps.is_empty() {
+        LiftErr::UnsupportedArgTypes(reason.into())
+    } else {
+        LiftErr::UnsupportedSigGlobal {
+            reason: reason.into(),
+            watched_epochs: abs_eps.to_vec(),
+        }
+    }
+}
+
 fn global_err(
     global_vals: &BTreeMap<ValueId, Vec<(Arc<WatchedEpoch>, u64)>>,
     esc_globals: &[ValueId],
+    abs_eps: &[(Arc<WatchedEpoch>, u64)],
 ) -> LiftErr {
     let mut watched_epochs = Vec::new();
     for gv in esc_globals {
@@ -1644,48 +1656,33 @@ fn global_err(
             merge_epochs(&mut watched_epochs, eps);
         }
     }
+    merge_epochs(&mut watched_epochs, abs_eps);
     LiftErr::UnsupportedGlobal {
         reason: "global return identity".into(),
         watched_epochs,
     }
 }
 
-fn classify_scalar_orig(ty: ValType, sum: ScalarOrig) -> Result<RetSrc, LiftErr> {
+fn classify_scalar_orig(
+    ty: ValType,
+    sum: ScalarOrig,
+    abs_eps: &[(Arc<WatchedEpoch>, u64)],
+) -> Result<RetSrc, LiftErr> {
     if let Some(p) = sum.first_param {
         if !sum.multi_param && !sum.has_val && !sum.has_const && !sum.has_global {
             return Ok(RetSrc::Arg(p));
         }
         return match ty {
-            ValType::F64 => Err(LiftErr::UnsupportedArgTypes(
-                "ambiguous float return identity".into(),
-            )),
+            ValType::F64 => Err(sig_or_arg_err("ambiguous float return identity", abs_eps)),
             ValType::Bool => Ok(RetSrc::Box(ValType::Bool)),
-            ValType::I64 if sum.multi_param => Err(LiftErr::UnsupportedArgTypes(
-                "ambiguous multi-param return identity".into(),
+            ValType::I64 if sum.multi_param => Err(sig_or_arg_err(
+                "ambiguous multi-param return identity",
+                abs_eps,
             )),
             ValType::I64 => Ok(RetSrc::CheckSmallI64(p)),
         };
     }
     Ok(RetSrc::Box(ty))
-}
-
-fn build_ret_kind(
-    graph: &PrimGraph,
-    global_vals: &BTreeMap<ValueId, Vec<(Arc<WatchedEpoch>, u64)>>,
-    const_ids: &BTreeMap<ValueId, usize>,
-    fresh_vals: &BTreeSet<ValueId>,
-    abs_eps: &[(Arc<WatchedEpoch>, u64)],
-    ret_arity: usize,
-) -> Result<RetKind, LiftErr> {
-    build_ret_kind_stats(
-        graph,
-        global_vals,
-        const_ids,
-        fresh_vals,
-        abs_eps,
-        ret_arity,
-    )
-    .map(|(rk, _, _)| rk)
 }
 
 fn solve_scalar_origins(
@@ -1847,9 +1844,9 @@ fn build_ret_kind_stats(
                 s
             };
             if ty != ValType::Bool && sum.has_global {
-                return Err(global_err(global_vals, &esc_globals));
+                return Err(global_err(global_vals, &esc_globals, abs_eps));
             }
-            RetKind::Scalar(classify_scalar_orig(ty, sum)?)
+            RetKind::Scalar(classify_scalar_orig(ty, sum, abs_eps)?)
         } else {
             let mut slot_origs: BTreeMap<ValueId, BTreeSet<RetOrigin>> = BTreeMap::new();
             let mut esc_globals = Vec::new();
@@ -1903,14 +1900,7 @@ fn build_ret_kind_stats(
                     .into_iter()
                     .any(|t| param_tys[t as usize] && const_tys[t as usize])
             {
-                return Err(if abs_eps.is_empty() {
-                    LiftErr::UnsupportedArgTypes("ambiguous tuple return identity".into())
-                } else {
-                    LiftErr::UnsupportedSigGlobal {
-                        reason: "ambiguous tuple return identity".into(),
-                        watched_epochs: abs_eps.to_vec(),
-                    }
-                });
+                return Err(sig_or_arg_err("ambiguous tuple return identity", abs_eps));
             }
             let mut seen_consts: BTreeMap<ConstKey, u16> = BTreeMap::new();
             let mut seen_vals: BTreeMap<ValueId, u16> = BTreeMap::new();
@@ -1920,7 +1910,7 @@ fn build_ret_kind_stats(
                 let ty = graph.value_types[v];
                 let orig = &slot_origs[&v];
                 if ty != ValType::Bool && orig.contains(&RetOrigin::Global) {
-                    return Err(global_err(global_vals, &esc_globals));
+                    return Err(global_err(global_vals, &esc_globals, abs_eps));
                 }
                 let single = (orig.len() == 1).then(|| orig.first()).flatten();
                 let src = match single {
@@ -1946,16 +1936,10 @@ fn build_ret_kind_stats(
                                 && slot_origs.values().flatten().any(|o| {
                                     matches!(*o, RetOrigin::Val(w) if matches!(def_op[w.as_u32() as usize], DefKind::AbsI64(_)))
                                 });
-                            return Err(if abs_ambig {
-                                LiftErr::UnsupportedSigGlobal {
-                                    reason: "ambiguous tuple return identity".into(),
-                                    watched_epochs: abs_eps.to_vec(),
-                                }
-                            } else {
-                                LiftErr::UnsupportedArgTypes(
-                                    "ambiguous tuple return identity".into(),
-                                )
-                            });
+                            return Err(sig_or_arg_err(
+                                "ambiguous tuple return identity",
+                                if abs_ambig { abs_eps } else { &[] },
+                            ));
                         }
                         let mut sum = ScalarOrig::default();
                         for &o in orig {
@@ -1971,7 +1955,7 @@ fn build_ret_kind_stats(
                                 RetSrc::Share(prev)
                             } else {
                                 seen_vals.insert(v, slot_idx);
-                                classify_scalar_orig(ty, sum)?
+                                classify_scalar_orig(ty, sum, abs_eps)?
                             }
                         } else if let Some(&prev) = seen_vals.get(&v) {
                             RetSrc::Share(prev)
@@ -1990,8 +1974,9 @@ fn build_ret_kind_stats(
             }
         };
         if chosen.as_ref().is_some_and(|prev| prev != &rk) {
-            return Err(LiftErr::UnsupportedArgTypes(
-                "inconsistent return identity recipe".into(),
+            return Err(sig_or_arg_err(
+                "inconsistent return identity recipe",
+                abs_eps,
             ));
         }
         chosen = Some(rk);

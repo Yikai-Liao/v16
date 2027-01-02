@@ -1495,6 +1495,14 @@ fn unwait_rec(key: usize, rec: Option<WaitRec>) {
     }
 }
 
+fn register_wait(key: usize, fid: u64, eps: &[EpSnap]) -> bool {
+    let ok = eps.iter().all(|(e, s)| e.wait_if_eq(*s, (key, fid)));
+    if !ok {
+        unwait_rec(key, Some((fid, eps.to_vec())));
+    }
+    ok
+}
+
 fn take_wait(r: &mut FnRecord) -> Option<WaitRec> {
     (!r.blocked_epochs.is_empty()).then(|| (r.fn_id, std::mem::take(&mut r.blocked_epochs)))
 }
@@ -1597,13 +1605,9 @@ fn record_compile_failure(
         }
     };
     unwait_rec(key, old_wait);
-    let waited_ok = wait.as_ref().is_some_and(|(fid, eps)| {
-        let ok = eps.iter().all(|(e, s)| e.wait_if_eq(*s, (key, *fid)));
-        if !ok {
-            unwait_rec(key, Some((*fid, eps.clone())));
-        }
-        ok
-    });
+    let waited_ok = wait
+        .as_ref()
+        .is_some_and(|(fid, eps)| register_wait(key, *fid, eps));
     !in_verify && (veto || waited_ok)
 }
 
@@ -1649,9 +1653,12 @@ fn compile_and_install(
         }
         Err(BuildFail::Lift(err)) => {
             let rec_sig = sig_opt.or_else(|| {
-                matches!(err, LiftErr::UnsupportedSigGlobal { .. })
-                    .then(|| default_i64_sig(py, func))
-                    .flatten()
+                matches!(
+                    err,
+                    LiftErr::UnsupportedSigGlobal { .. } | LiftErr::UnsupportedArgTypes(_)
+                )
+                .then(|| default_i64_sig(py, func))
+                .flatten()
             });
             if record_compile_failure(key, start_epoch, rec_sig, err, count_fallback)
                 && let Some(orig_vc) = unhook_vc
@@ -2320,36 +2327,40 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
         return Ok(());
     };
     let enabled = eng.enabled.load(Ordering::Acquire);
-    let (restore_vc, removed) = {
+    let (restore_vc, removed, pend_wait) = {
         let mut reg = eng.registry.lock();
         if let Some(r) = reg.get_mut(&fk) {
             r.verify_depth = r.verify_depth.saturating_sub(1);
             if r.verify_depth == 0 {
                 r.uncompilable |= prev_u;
-                let keep_hook = enabled && r.can_hook();
+                let blk = enabled && !r.uncompilable && r.is_blocked();
+                let keep_hook = enabled && (r.can_hook() || (!is_gil() && blk));
+                let pw = (is_gil() && blk).then(|| (r.fn_id, r.blocked_epochs.clone()));
                 let vc = if keep_hook { hook_vc() } else { r.orig_vc };
-                let rem = if !had_rec && !enabled {
-                    reg.remove(&fk)
-                } else {
-                    None
-                };
+                let rem = (!had_rec && !enabled).then(|| reg.remove(&fk)).flatten();
                 if let Some(ref removed) = rem {
                     removed.counters.merge_into(&eng.retired);
                     removed.mark_specs_retired();
                 }
-                (vc, rem)
-            } else if !r.uncompilable {
-                (hook_vc(), None)
+                (vc, rem, pw)
             } else {
-                (r.orig_vc, None)
+                (
+                    if r.uncompilable { r.orig_vc } else { hook_vc() },
+                    None,
+                    None,
+                )
             }
         } else {
-            (non_hook_vc(prev_vc), None)
+            (non_hook_vc(prev_vc), None, None)
         }
     };
     island::hot_bump();
     drop(removed);
-    island::fn_set_vectorcall(fptr, restore_vc);
+    let vc = match pend_wait {
+        Some((fid, eps)) if !register_wait(fk, fid, &eps) => hook_vc(),
+        _ => restore_vc,
+    };
+    island::fn_set_vectorcall(fptr, vc);
     Ok(())
 }
 
@@ -2374,6 +2385,7 @@ fn compile_raw(py: Python<'_>, func: *mut PyObj) -> bool {
                 !r.specs.is_empty(),
                 r.uncompilable || r.is_blocked() || r.is_fuel_blocked(budget),
                 !r.blocked_sigs.is_empty()
+                    || !r.rejected_sigs.is_empty()
                     || (r.blocked_size_epoch == budget.bytes_epoch()
                         && !r.blocked_size_sigs.is_empty()),
             )
@@ -2387,7 +2399,11 @@ fn compile_raw(py: Python<'_>, func: *mut PyObj) -> bool {
             .registry
             .lock()
             .get(&(func as usize))
-            .is_some_and(|r| r.is_size_blocked(budget, &sig) || r.is_sig_blocked(&sig))
+            .is_some_and(|r| {
+                r.is_size_blocked(budget, &sig)
+                    || r.is_sig_blocked(&sig)
+                    || r.rejected_sigs.contains(&sig)
+            })
     {
         return false;
     }
@@ -3091,21 +3107,37 @@ mod tests {
         for n in [64u64, 512u64] {
             let mut max_len = 0usize;
             for idx in 0..n {
-                rec.record_sig_block(mk_key(idx), vec![(Arc::clone(&ep), ep.load())]);
+                let (sig, seq) = (mk_key(idx), ep.load());
+                rec.record_sig_block(sig.clone(), vec![(Arc::clone(&ep), seq)]);
                 max_len = max_len.max(rec.blocked_sigs.len());
+                assert!(
+                    rec.blocked_sigs.len() <= MAX_SPECS_PER_FN,
+                    "batch={n} idx={idx} sig={sig:?} ep={seq} want<={MAX_SPECS_PER_FN} got={}",
+                    rec.blocked_sigs.len()
+                );
             }
             max_lens.push(max_len);
         }
-        assert!(
-            max_lens.iter().all(|&len| len <= MAX_SPECS_PER_FN),
-            "blocked_sigs exceeded cap {MAX_SPECS_PER_FN}: {max_lens:?}"
-        );
         let float_sig = mk_key(0xfff);
-        assert!(!rec.is_sig_blocked(&float_sig));
-        let _ = ep.bump();
-        assert!(!rec.is_sig_blocked(&mk_key(511)));
-        rec.record_sig_block(float_sig, vec![(Arc::clone(&ep), ep.load())]);
-        assert!(rec.blocked_sigs.len() <= MAX_SPECS_PER_FN);
+        assert!(
+            !rec.is_sig_blocked(&float_sig),
+            "sig={float_sig:?} ep={} want=unblocked got=blocked max_lens={max_lens:?}",
+            ep.load()
+        );
+        let bumped = ep.bump();
+        let prev_sig = mk_key(511);
+        assert!(
+            !rec.is_sig_blocked(&prev_sig),
+            "sig={prev_sig:?} ep={} bumped={bumped:?} want=unblocked got=blocked",
+            ep.load()
+        );
+        let post_seq = ep.load();
+        rec.record_sig_block(float_sig.clone(), vec![(Arc::clone(&ep), post_seq)]);
+        assert!(
+            rec.blocked_sigs.len() <= MAX_SPECS_PER_FN,
+            "post-rebind sig={float_sig:?} ep={post_seq} want<={MAX_SPECS_PER_FN} got={}",
+            rec.blocked_sigs.len()
+        );
     }
 
     #[test]

@@ -105,17 +105,22 @@ class TestRustSlice1B(unittest.TestCase):
         def octet_box(a, b, c):
             return a + 1, b + 1.0, not c, a + 2, b + 2.0, not c, a + 3, b + 3.0
 
+        want_box_tys = (int, float, bool, int, float, bool, int, float)
         for _ in range(16):
             self.assertEqual(octet(1, 2.5, True), (1, 2.5, True, 1, 2.5, True, 1, 2.5))
-            got_box = octet_box(1, 2.5, True)
-            self.assertEqual(got_box, (2, 3.5, False, 3, 4.5, False, 4, 5.5))
-            self.assertIs(type(got_box[7]), float)
+            for flag in (True, False):
+                got_box = octet_box(1, 2.5, flag)
+                want_box = (2, 3.5, not flag, 3, 4.5, not flag, 4, 5.5)
+                self.assertEqual(got_box, want_box)
+                self.assertEqual(tuple(map(type, got_box)), want_box_tys, got_box)
         assert_native_witness(self, v16.inspect(octet))
         dh_pre = _v16.stats()["direct_hot_hits"]
-        for _ in range(8):
-            got_box = octet_box(1, 2.5, True)
-            self.assertIs(type(got_box[7]), float)
-            self.assertEqual(got_box[7], 5.5)
+        for i in range(8):
+            flag = (i & 1) == 0
+            got_box = octet_box(1, 2.5, flag)
+            want_box = (2, 3.5, not flag, 3, 4.5, not flag, 4, 5.5)
+            self.assertEqual(got_box, want_box)
+            self.assertEqual(tuple(map(type, got_box)), want_box_tys, got_box)
         dh_post = _v16.stats()["direct_hot_hits"]
         assert_native_witness(self, v16.inspect(octet_box))
         if not sys._is_gil_enabled():
@@ -1625,6 +1630,56 @@ class TestReturnIdentityAndCredit(unittest.TestCase):
         pcr_a, pcr_b = _v16.call(pair_c, 100000)  # type: ignore[arg-type]
         self.assertIs(pcr_a, pcr_b)
         self.assertEqual(_v16.inspect(pair_c)["native_ok_returns"], 1)
+        # LWsBP: plain mixed-const tuple caches default-sig refusal across explicit _v16.call.
+        def plain_mc(x: int) -> tuple[int, int]:
+            return x, 100001
+
+        pm_val = next(c for c in plain_mc.__code__.co_consts if c == 100001)
+        lifts_pm = _v16.stats()["lift_attempts"]
+        for k in range(12):
+            pma, pmb = _v16.call(plain_mc, pm_val)
+            self.assertIs(pma, pmb, f"plain_mc call={k} got=({pma!r}, {pmb!r})")
+        self.assertLessEqual(_v16.stats()["lift_attempts"] - lifts_pm, 2)
+        self.assertEqual(_v16.inspect(plain_mc)["native_ok_returns"], 0)
+        # LWsBK: scalar identity refusals retain callable op epoch (no retry on unrelated writes).
+        sc_ns: dict[str, object] = {"G": int("100001"), "op_g": int, "UNREL": 0, "op_alt": abs}
+        exec(
+            "def conv_g():\n    return op_g(G)\n"
+            "def alt_op(x: int, flag: bool) -> int:\n"
+            "    if flag:\n        return x\n    return op_alt(x)\n",
+            sc_ns,
+        )
+        conv_g, alt_op = sc_ns["conv_g"], sc_ns["alt_op"]
+        self.assertIs(conv_g(), sc_ns["G"])  # type: ignore[operator]
+        cg_lifts = _v16.stats()["lift_attempts"]
+        sc_ns["UNREL"] = 1
+        self.assertIs(conv_g(), sc_ns["G"])  # type: ignore[operator]
+        self.assertEqual(_v16.stats()["lift_attempts"], cg_lifts)
+        self.assertEqual(_v16.inspect(conv_g)["native_ok_returns"], 0)
+        sc_ns["op_g"] = float
+        self.assertEqual(conv_g(), 100001.0)  # type: ignore[operator]
+        self.assertEqual(_v16.inspect(conv_g)["native_ok_returns"], 1)
+        self.assertIs(alt_op(sc_ns["G"], True), sc_ns["G"])  # type: ignore[operator]
+        ao_lifts = _v16.stats()["lift_attempts"]
+        sc_ns["UNREL"] = 2
+        self.assertIs(alt_op(sc_ns["G"], True), sc_ns["G"])  # type: ignore[operator]
+        self.assertEqual(_v16.stats()["lift_attempts"], ao_lifts)
+        sc_ns["op_alt"] = int
+        self.assertIs(alt_op(sc_ns["G"], True), sc_ns["G"])  # type: ignore[operator]
+        self.assertEqual(_v16.inspect(alt_op)["native_ok_returns"], 1)
+        # LWsBL: verify() while enabled leaves a retry path for numeric -> bool global recovery.
+        vf_ns: dict[str, object] = {"VFLAG": int("100001")}
+        exec("def vflag_fn():\n    return VFLAG\n", vf_ns)
+        vflag_fn = vf_ns["vflag_fn"]
+        tok = _v16._begin_verify(vflag_fn)
+        try:
+            self.assertIs(vflag_fn(), vf_ns["VFLAG"])  # type: ignore[operator]
+        finally:
+            _v16._end_verify(vflag_fn, tok)
+        self.assertEqual(_v16.inspect(vflag_fn)["native_ok_returns"], 0)
+        vf_ns["VFLAG"] = True
+        self.assertIs(vflag_fn(), True)  # type: ignore[operator]
+        self.assertEqual(_v16.inspect(vflag_fn)["native_ok_returns"], 1)
 
     def test_ret_fresh_float_and_range(self) -> None:
         def two_nan() -> tuple[float, float]:
