@@ -611,12 +611,49 @@ def run_self_test(scratch_root: Path | None = None) -> int:
                 eq("s2 push_for_audit pushed", res_ra.pushed, True)
                 eq("s2 push_for_audit pending_audit", res_ra.pending_audit, True)
                 eq("s2 push_for_audit new sha", res_ra.head_sha != s2_sha, True)
+                def assert_grouping(
+                    payload: dict[str, object], *, sha: str, pending: bool
+                ) -> None:
+                    landed_shas = [r["head_sha"] for r in payload.get("landed", [])]  # type: ignore[union-attr]
+                    pending_shas = [r["head_sha"] for r in payload.get("pending_audit", [])]  # type: ignore[union-attr]
+                    want_landed, want_pending = ([], [sha]) if pending else ([sha], [])
+                    if (
+                        landed_shas != want_landed
+                        or pending_shas != want_pending
+                        or (not pending and "pending_audit" in payload)
+                    ):
+                        raise AssertionError(
+                            f"wrong queue output grouping for head_sha={sha} pending_audit={pending}: "
+                            f"expected landed={want_landed} pending_audit={want_pending} "
+                            f"(absent={not pending}), actual={payload!r}"
+                        )
+
                 out_ra = _format_queue_output([res_ra])
-                eq("pending_audit output landed empty", out_ra["landed"], [])
-                eq("pending_audit output contains sha", [r["head_sha"] for r in out_ra["pending_audit"]], [res_ra.head_sha])  # type: ignore[index]
+                assert_grouping(out_ra, sha=res_ra.head_sha, pending=True)
                 out_ok = _format_queue_output([res_s2])
-                eq("completed output has no pending_audit", "pending_audit" in out_ok, False)
-                eq("completed output landed sha", [r["head_sha"] for r in out_ok["landed"]], [res_s2.head_sha])  # type: ignore[index]
+                assert_grouping(out_ok, sha=res_s2.head_sha, pending=False)
+                # Diagnostic self-checks for missing pending list and completed candidate misgrouped as pending (LWJuL).
+                for bad_label, bad_payload, sha, pend in (
+                    ("missing-pending", {"ok": True, "landed": []}, res_ra.head_sha, True),
+                    (
+                        "completed-in-pending",
+                        {"ok": True, "landed": [], "pending_audit": [{"head_sha": res_s2.head_sha}]},
+                        res_s2.head_sha,
+                        False,
+                    ),
+                ):
+                    try:
+                        assert_grouping(bad_payload, sha=sha, pending=pend)
+                    except AssertionError as exc:
+                        msg = str(exc)
+                        if sha not in msg or str(bad_payload) not in msg or f"pending_audit={pend}" not in msg:
+                            raise AssertionError(
+                                f"incomplete grouping diagnostic [{bad_label}]: {msg!r}"
+                            ) from exc
+                    else:
+                        raise AssertionError(
+                            f"MISS [{bad_label}]: accepted bad payload={bad_payload!r} for head_sha={sha}"
+                        )
                 # Verify remote ref actually moved to the exact rebased SHA (LWBIz).
                 rem_s2 = _git_capture(s2_wt, "ls-remote", "--heads", "origin", "refs/heads/feat/s2-consumer", env=push_env).split()[0]
                 eq("origin/feat/s2-consumer", rem_s2, res_ra.head_sha)
