@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{TokenStream, TokenTree};
+use quote::ToTokens;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
@@ -1257,6 +1258,610 @@ fn audit_orthogonality_types(files: &[(&str, &str)]) -> (bool, bool, Vec<String>
     }
 
     (seen_val_type, seen_sig_key, errors)
+}
+
+const INERT_MOD_ATTRS: &[&str] = &["allow", "expect", "warn", "deny", "forbid", "doc"];
+const MAX_RUST_TEST_NAME: usize = 40;
+
+fn is_stdlib_rs(rel: &str) -> bool {
+    let Some(rest) = rel.strip_prefix("crates/") else {
+        return false;
+    };
+    let Some((_, tail)) = rest.split_once("/src/") else {
+        return false;
+    };
+    tail.ends_with(".rs") && (tail.starts_with("stdlib/") || tail.starts_with("stdlib_"))
+}
+
+fn strip_c_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let nxt = bytes.get(i + 1).copied().unwrap_or(0);
+        if b == b'/' && nxt == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && nxt == b'*' {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+        let ch = src[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn walk_ext(dir: &Path, root: &Path, exts: &[&str], out: &mut Vec<(String, PathBuf)>) {
+    for p in sorted_dir(dir) {
+        if p.is_dir() {
+            walk_ext(&p, root, exts, out);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| exts.contains(&e))
+        {
+            let rel = p.strip_prefix(root).expect("under root").to_string_lossy();
+            out.push((rel.replace('\\', "/"), p));
+        }
+    }
+}
+
+fn is_strict_cfg_test_attr(attr: &Attribute) -> bool {
+    if !matches!(attr.style, AttrStyle::Outer) {
+        return false;
+    }
+    let Meta::List(list) = &attr.meta else {
+        return false;
+    };
+    if list.path.leading_colon.is_some() || list.path.segments.len() != 1 {
+        return false;
+    }
+    let seg = list.path.segments[0].ident.to_string();
+    seg == "cfg"
+        && list
+            .tokens
+            .to_string()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            == "test"
+}
+
+fn is_inert_mod_attr(attr: &Attribute) -> bool {
+    if !matches!(attr.style, AttrStyle::Outer) {
+        return false;
+    }
+    let path = attr.meta.path();
+    if path.leading_colon.is_some() || path.segments.len() != 1 {
+        return false;
+    }
+    let seg = path.segments[0].ident.to_string();
+    !seg.starts_with("r#") && INERT_MOD_ATTRS.contains(&seg.as_str())
+}
+
+fn is_excluded_cfg_test_mod(item: &Item) -> bool {
+    let Item::Mod(m) = item else {
+        return false;
+    };
+    m.content.is_some()
+        && m.attrs.iter().any(is_strict_cfg_test_attr)
+        && m.attrs
+            .iter()
+            .all(|a| is_strict_cfg_test_attr(a) || is_inert_mod_attr(a))
+}
+
+fn record_span_lines(span: proc_macro2::Span, src_lines: &[&str], out: &mut BTreeSet<usize>) {
+    let start = span.start().line.max(1);
+    let end = span.end().line.min(src_lines.len());
+    for ln in start..=end {
+        if !src_lines[ln - 1].trim().is_empty() {
+            out.insert(ln);
+        }
+    }
+}
+
+fn collect_token_lines(ts: TokenStream, src_lines: &[&str], out: &mut BTreeSet<usize>) {
+    for tt in ts {
+        match tt {
+            TokenTree::Group(g) => {
+                record_span_lines(g.span_open(), src_lines, out);
+                collect_token_lines(g.stream(), src_lines, out);
+                record_span_lines(g.span_close(), src_lines, out);
+            }
+            TokenTree::Ident(id) => record_span_lines(id.span(), src_lines, out),
+            TokenTree::Punct(p) => record_span_lines(p.span(), src_lines, out),
+            TokenTree::Literal(lit) => record_span_lines(lit.span(), src_lines, out),
+        }
+    }
+}
+
+/// Exact `syn`/`proc-macro2` production SLOC counter: returns `(code_all, code_prod, excluded)`.
+fn count_rust_prod_sloc(src: &str, rel: &str) -> Result<(usize, usize, usize), String> {
+    let file = syn::parse_file(src).map_err(|e| format!("anti-magic[sloc-parse] {rel}: {e}"))?;
+    let raw_ts: TokenStream = src
+        .parse()
+        .map_err(|e| format!("anti-magic[sloc-parse] {rel}: {e}"))?;
+    let src_lines: Vec<&str> = src.lines().collect();
+    // Filter `///`/`//!` doc-comment sugar lines while preserving exact Rust lexing.
+    let mut all_code = BTreeSet::new();
+    collect_token_lines(raw_ts, &src_lines, &mut all_code);
+    all_code.retain(|&ln| {
+        let t = src_lines[ln - 1].trim_start();
+        !(t.starts_with("///") || t.starts_with("//!"))
+    });
+    let mut prod_lines = BTreeSet::new();
+    let mut test_lines = BTreeSet::new();
+    for attr in &file.attrs {
+        collect_token_lines(attr.to_token_stream(), &src_lines, &mut prod_lines);
+    }
+    for item in &file.items {
+        let target = if is_excluded_cfg_test_mod(item) {
+            &mut test_lines
+        } else {
+            &mut prod_lines
+        };
+        collect_token_lines(item.to_token_stream(), &src_lines, target);
+    }
+    let code_prod = prod_lines.intersection(&all_code).count();
+    let code_all = all_code.len();
+    Ok((code_all, code_prod, code_all - code_prod))
+}
+
+fn norm_ident_str(raw: &str) -> &str {
+    raw.strip_prefix("r#").unwrap_or(raw)
+}
+
+fn meta_is_test_attr(meta: &Meta) -> bool {
+    let Some(last) = last_id(meta.path()) else {
+        return false;
+    };
+    let seg = last.to_string();
+    let name = norm_ident_str(&seg);
+    if name == "test" {
+        return true;
+    }
+    if name == "cfg_attr"
+        && let Meta::List(list) = meta
+        && let Ok(args) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+    {
+        return args.iter().skip(1).any(meta_is_test_attr);
+    }
+    false
+}
+
+fn has_banned_test_name_pattern(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if let Some(pos) = lower.find("_and_")
+        && lower[pos + 5..].contains("_and_")
+    {
+        return true;
+    }
+    if lower.starts_with("adversarial_catches_") || lower.starts_with("test_adversarial_catches_") {
+        return true;
+    }
+    let check_tag = |prefix: &str, needle: &str| {
+        let mut rest = lower.as_str();
+        while let Some(idx) = rest.find(prefix) {
+            let at_boundary = idx == 0 || rest.as_bytes()[idx - 1] == b'_';
+            let after = &rest[idx + prefix.len()..];
+            if at_boundary && after.contains(needle) {
+                return true;
+            }
+            rest = &rest[idx + 1..];
+        }
+        false
+    };
+    check_tag("review", "_p") || check_tag("addendum", "_bug")
+}
+
+fn audit_rust_test_name(rel: &str, ln: usize, raw_name: &str, out: &mut Vec<String>) {
+    let name = norm_ident_str(raw_name);
+    let char_len = name.chars().count();
+    if char_len > MAX_RUST_TEST_NAME {
+        out.push(format!(
+            "test-naming[too-long] {rel}:{ln}: {name} (len={char_len} > {MAX_RUST_TEST_NAME})"
+        ));
+    }
+    if name.split('_').filter(|p| !p.is_empty()).count() < 2 {
+        out.push(format!(
+            "test-naming[too-short] {rel}:{ln}: {name} (use <subject>_<behavior> with >=2 components)"
+        ));
+    }
+    if has_banned_test_name_pattern(name) {
+        out.push(format!(
+            "test-naming[banned-pattern] {rel}:{ln}: {name} (avoid chained _and_ or process tags)"
+        ));
+    }
+}
+
+struct TestNameVisitor<'a> {
+    rel: &'a str,
+    errors: &'a mut Vec<String>,
+}
+
+impl TestNameVisitor<'_> {
+    fn check_fn(&mut self, attrs: &[Attribute], ident: &Ident) {
+        if attrs.iter().any(|a| meta_is_test_attr(&a.meta)) {
+            audit_rust_test_name(
+                self.rel,
+                ident.span().start().line,
+                &ident.to_string(),
+                self.errors,
+            );
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for TestNameVisitor<'_> {
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        self.check_fn(&node.attrs, &node.sig.ident);
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
+        self.check_fn(&node.attrs, &node.sig.ident);
+        visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast TraitItemFn) {
+        self.check_fn(&node.attrs, &node.sig.ident);
+        visit::visit_trait_item_fn(self, node);
+    }
+}
+
+fn check_rust_test_names(src: &str, rel: &str) -> Result<Vec<String>, String> {
+    let file = syn::parse_file(src).map_err(|e| format!("test-naming[parse] {rel}: {e}"))?;
+    let mut errors = Vec::new();
+    let mut v = TestNameVisitor {
+        rel,
+        errors: &mut errors,
+    };
+    v.visit_file(&file);
+    Ok(errors)
+}
+
+#[test]
+fn workspace_sloc_and_rust_test_names() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("repo root");
+    let ratchet = fs::read_to_string(root.join("bench/ratchet.json")).expect("read ratchet.json");
+    let max_core = ratchet_u64(&ratchet, "max_core_sloc");
+    let max_stdlib = ratchet_u64(&ratchet, "max_stdlib_sloc");
+    let mut core_sloc = 0usize;
+    let mut stdlib_sloc = 0usize;
+    let mut excl_core = 0usize;
+    let mut excl_stdlib = 0usize;
+    let mut errors = Vec::new();
+
+    for cdir in sorted_dir(&root.join("crates")) {
+        if !cdir.is_dir() {
+            continue;
+        }
+        let mut src_rs = Vec::new();
+        walk_rs(&cdir.join("src"), root, &mut src_rs);
+        for (rel, path) in src_rs {
+            let src = fs::read_to_string(path).expect("read rs");
+            match count_rust_prod_sloc(&src, &rel) {
+                Ok((_, prod, excl)) => {
+                    if is_stdlib_rs(&rel) {
+                        stdlib_sloc += prod;
+                        excl_stdlib += excl;
+                    } else {
+                        core_sloc += prod;
+                        excl_core += excl;
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        let mut c_files = Vec::new();
+        walk_ext(&cdir.join("c_island"), root, &["c", "h"], &mut c_files);
+        for (_rel, path) in c_files {
+            let src = fs::read_to_string(path).expect("read c/h");
+            core_sloc += strip_c_comments(&src)
+                .lines()
+                .filter(|ln| !ln.trim().is_empty())
+                .count();
+        }
+        let mut all_rs = Vec::new();
+        walk_rs(&cdir, root, &mut all_rs);
+        for (rel, path) in all_rs {
+            let src = fs::read_to_string(path).expect("read crate rs");
+            match check_rust_test_names(&src, &rel) {
+                Ok(errs) => errors.extend(errs),
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+    if core_sloc > max_core {
+        errors.push(format!(
+            "anti-magic[core-sloc]: {core_sloc} > max_core_sloc {max_core}"
+        ));
+    }
+    if stdlib_sloc > max_stdlib {
+        errors.push(format!(
+            "anti-magic[stdlib-sloc]: {stdlib_sloc} > max_stdlib_sloc {max_stdlib}"
+        ));
+    }
+    assert!(
+        errors.is_empty(),
+        "syn governance violations (core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} excl={excl_core}/{excl_stdlib}):\n{}",
+        errors.join("\n")
+    );
+    eprintln!(
+        "governance_sloc: core={core_sloc}/{max_core} stdlib={stdlib_sloc}/{max_stdlib} cfg_test_ex={excl_core} core / {excl_stdlib} stdlib"
+    );
+}
+
+#[test]
+fn cfg_test_mod_sloc_accounting() {
+    let core_src = concat!(
+        "// SPDX-License-Identifier: MIT\n",
+        "pub fn before_tests() -> u32 { 1 }\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    mod inner {\n",
+        "        fn helper() -> &'static str {\n",
+        "            let _ = (\"}\", r#\"}\"# , br#\"}\"# , cr#\"}\"# , '}', b'}', ('\\'', '}'));\n",
+        "            /* } /* nested } */ still comment */\n",
+        "            // }\n",
+        "            \"ok\"\n",
+        "        }\n",
+        "    }\n",
+        "    #[cfg(test)]\n",
+        "    mod nested_cfg {\n",
+        "        #[test]\n",
+        "        fn nested_check_ok() { assert_eq!(1, 1); }\n",
+        "    }\n",
+        "    #[test]\n",
+        "    fn cfg_mod_passes() { assert_eq!(inner::helper(), \"ok\"); }\n",
+        "}\n",
+        "pub fn after_tests() -> u32 { 2 }\n",
+        "#[cfg(test)]\n",
+        "mod decl_only;\n",
+        "pub fn after_decl() -> u32 { 3 }\n",
+        "#[cfg(test)]\n",
+        "fn standalone_helper() -> u32 { 4 }\n",
+        "#[cfg(not(test))]\n",
+        "mod prod_only {\n",
+        "    pub fn prod_fn() -> u32 { 5 }\n",
+        "}\n",
+        "#[cfg(any(test, feature = \"extra\"))]\n",
+        "mod any_cfg {\n",
+        "    pub fn any_fn() -> u32 { 6 }\n",
+        "}\n",
+        "#[cfg(all(test, unix))]\n",
+        "mod all_cfg {\n",
+        "    pub fn all_fn() -> u32 { 7 }\n",
+        "}\n",
+        "#[cfg(test)]\n",
+        "#[cfg(not(test))]\n",
+        "mod mixed_cfg {\n",
+        "    pub fn mixed_fn() -> u32 { 8 }\n",
+        "}\n",
+        "#[cfg(test)]\n",
+        "#[cfg_attr(not(test), path = \"prod.rs\")]\n",
+        "mod mixed_cfg_attr {\n",
+        "    pub fn attr_fn() -> u32 { 9 }\n",
+        "}\n",
+        "#[cfg(test)]\n",
+        "#[core::cfg_attr(not(test), path = \"prod.rs\")]\n",
+        "mod qual_cfg_attr {\n",
+        "    pub fn q_fn() -> u32 { 11 }\n",
+        "}\n",
+        "#[cfg(test)]\n",
+        "#[allow(dead_code)]\n",
+        "mod allowed_tests {\n",
+        "    #[test]\n",
+        "    fn allowed_check_ok() { assert!(true); }\n",
+        "}\n",
+        "pub fn tail_fn() -> u32 { 10 }\n",
+        "pub fn inline_prefix() {} #[cfg(test)] mod inline_t { #[test] fn inline_check_ok() {} } pub fn inline_suffix() {}\n",
+    );
+    let (_, prod, excl) = count_rust_prod_sloc(core_src, "cfg_sloc.rs").expect("parse ok");
+    assert_eq!((prod, excl), (36, 22));
+    let std_src = concat!(
+        "// SPDX-License-Identifier: MIT\n",
+        "pub fn std_prod() -> u32 { 1 }\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    #[test]\n",
+        "    fn std_check_ok() { assert_eq!(1, 1); }\n",
+        "}\n",
+    );
+    let (_, sp, se) = count_rust_prod_sloc(std_src, "stdlib_cfg.rs").expect("parse ok");
+    assert_eq!((sp, se), (1, 5));
+}
+
+#[test]
+fn cfg_test_quote_span_isolated() {
+    let src = concat!(
+        "// SPDX-License-Identifier: MIT\n",
+        "pub const QUOTE: char = '\"';\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    #[test]\n",
+        "    fn quote_matches() { assert_eq!(super::QUOTE, '\"'); }\n",
+        "}\n",
+        "pub const OPEN: &str = \"/*\";\n",
+        "pub fn live() -> u32 { let _ = ([1]); 42 }\n",
+    );
+    let (_, prod, excl) = count_rust_prod_sloc(src, "quote_span.rs").expect("parse ok");
+    assert_eq!((prod, excl), (3, 5));
+}
+
+#[test]
+fn sloc_rejects_bad_and_sneaky_cfg() {
+    for (name, bad) in [
+        (
+            "unbalanced-open",
+            "#[cfg(test)]\nmod tests {\n fn f() { let x = 1;\n}\n",
+        ),
+        ("extra-close", "#[cfg(test)]\nmod tests {}\n}\n"),
+        (
+            "unclosed-str",
+            "#[cfg(test)]\nmod tests {}\nconst S: &str = \"unclosed;\n",
+        ),
+        (
+            "unclosed-raw",
+            "#[cfg(test)]\nmod tests {}\nconst S: &str = r#\"unclosed;\n",
+        ),
+        ("unclosed-cmt", "#[cfg(test)]\nmod tests {}\n/* unclosed\n"),
+        (
+            "cross-pk",
+            "#[cfg(test)]\nmod tests { fn f() { let _ = ([)]; } }\n",
+        ),
+        (
+            "cross-bp",
+            "#[cfg(test)]\nmod tests { fn f() { let _ = {(}); } }\n",
+        ),
+        ("unclosed-paren", "#[cfg(test)]\nmod tests {}\nfn f(\n"),
+    ] {
+        let err = count_rust_prod_sloc(bad, name).expect_err(name);
+        assert!(err.contains("anti-magic[sloc-parse]"), "{name}: {err}");
+    }
+    for (name, sneaky) in [
+        (
+            "raw-allow",
+            "#[r#allow]\n#[cfg(test)]\nmod prod { pub fn x() -> u32 { 1 } }\n",
+        ),
+        (
+            "cfg-not",
+            "#[cfg(not(test))]\nmod prod { pub fn x() -> u32 { 1 } }\n",
+        ),
+        (
+            "cfg-any",
+            "#[cfg(any(test, feature = \"prod\"))]\nmod prod { pub fn x() -> u32 { 1 } }\n",
+        ),
+        ("cfg-fn", "#[cfg(test)]\nfn huge() { let _ = 1; }\n"),
+        (
+            "mixed-cfg",
+            "#[cfg(test)]\n#[cfg(not(test))]\nmod prod { pub fn x() -> u32 { 1 } }\n",
+        ),
+        (
+            "macro-paren",
+            "unwrap_mod!(#[cfg(test)] mod p { pub fn x() -> u32 { 1 } });\n",
+        ),
+        (
+            "macro-brace",
+            "unwrap_mod! { #[cfg(test)] mod p { pub fn x() -> u32 { 1 } } }\n",
+        ),
+        (
+            "macro-bracket",
+            "unwrap_mod![#[cfg(test)] mod p { pub fn x() -> u32 { 1 } }];\n",
+        ),
+        (
+            "custom-attr",
+            "#[custom_attr]\n#[cfg(test)]\nmod prod { pub fn x() -> u32 { 1 } }\n",
+        ),
+        (
+            "qual-allow",
+            "#[evil::allow]\n#[cfg(test)]\nmod prod { pub fn x() -> u32 { 1 } }\n",
+        ),
+    ] {
+        let (_, prod, excl) = count_rust_prod_sloc(sneaky, name).expect(name);
+        assert!(prod > 0 && excl == 0, "{name}: prod={prod} excl={excl}");
+    }
+}
+
+#[test]
+fn rust_test_naming_rules() {
+    let ok_src = concat!(
+        "// #[test] fn adversarial_catches_index() {}\n",
+        "const DOC: &str = \"#[test] fn smoke() {}\";\n",
+        "#[test]\n#[should_panic(expected = \"missing [0]\")]\nfn parser_rejects_empty() {}\n",
+        "#[test]\nfn caf\u{00e9}_parses() {}\n",
+        "#[cfg_attr(all(test, unix), test)]\nfn unix_guard_passes() {}\n",
+        "#[cfg_attr(all(test, unix), inline)]\nfn smoke() {}\n",
+    );
+    assert_eq!(
+        check_rust_test_names(ok_src, "ok.rs").expect("parse ok"),
+        Vec::<String>::new()
+    );
+    for (src, tag) in [
+        (
+            "#[test]\nfn this_rust_test_name_exceeds_forty_one_chr() {}\n",
+            "too-long",
+        ),
+        (
+            "#[test]\nfn adversarial_catches_foo() {}\n",
+            "banned-pattern",
+        ),
+        (
+            "#[test]\nfn r#adversarial_catches_foo() {}\n",
+            "banned-pattern",
+        ),
+        (
+            "#[test]\n#[should_panic(expected = \"missing [0]\")]\nfn adversarial_catches_index() {}\n",
+            "banned-pattern",
+        ),
+        ("#[test]\nfn smoke() {}\n", "too-short"),
+        (
+            "#[test]\nfn adversarial_catches_caf\u{00e9}() {}\n",
+            "banned-pattern",
+        ),
+        (
+            "#[test]\nfn caf\u{00e9}_parser_name_exceeds_forty_one_chars_x() {}\n",
+            "too-long",
+        ),
+        (
+            "#[cfg_attr(all(test, unix), test)]\nfn adversarial_catches_index() {}\n",
+            "banned-pattern",
+        ),
+        (
+            "#[test]\nfn parser_cafe\u{0301}_and_empty_and_invalid() {}\n",
+            "banned-pattern",
+        ),
+        (
+            "#[r#test]\nfn adversarial_catches_index() {}\n",
+            "banned-pattern",
+        ),
+        (
+            "#[cfg_attr(all(test, unix), r#test)]\nfn adversarial_catches_index() {}\n",
+            "banned-pattern",
+        ),
+    ] {
+        let errs = check_rust_test_names(src, "bad.rs").expect("parse ok");
+        assert!(
+            errs.iter().any(|e| e.contains(tag)),
+            "{src:?}: got {errs:?}"
+        );
+    }
 }
 
 #[test]
