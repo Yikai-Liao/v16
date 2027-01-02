@@ -29,8 +29,8 @@ use v16_ir::{
 use crate::ffi_guard;
 use crate::island::{self, DictKeyKind, PyScalar, V16Mutex, VectorcallFn, assert_unlocked};
 use crate::lifter::{
-    CanonicalBuiltins, LiftErr, LiftedFn, RetKind, WatchFn, WatchedEpoch, is_scalar_candidate,
-    lift_function,
+    CanonicalBuiltins, LiftErr, LiftedFn, RetKind, RetSrc, WatchFn, WatchedEpoch,
+    is_scalar_candidate, lift_function,
 };
 
 const PY_VECTORCALL_ARGUMENTS_OFFSET: usize = 1usize << (usize::BITS - 1);
@@ -354,13 +354,53 @@ const _: () = {
     assert!(std::mem::offset_of!(HotSlotView, has_safepoint) == 60);
 };
 
+/// # Safety
+/// Caller must be attached to Python outside any `V16Mutex`.
+unsafe fn box_scalar(bits: u64, ty: ValType) -> *mut PyObj {
+    // SAFETY: Caller is attached outside any `V16Mutex`.
+    unsafe {
+        match ty {
+            ValType::I64 => ffi::PyLong_FromLongLong(bits as i64),
+            ValType::F64 => ffi::PyFloat_FromDouble(f64::from_bits(bits)),
+            ValType::Bool => ffi::PyBool_FromLong(std::ffi::c_long::from(bits != 0)),
+        }
+    }
+}
+
+/// # Safety
+/// Caller must be attached outside locks, with `out.len() >= usize::from(ret_arity)`
+/// and `ret_arity >= 1`.
+unsafe fn box_hot_result(out: &[u64], ret_tags: u16, ret_arity: u8) -> *mut PyObj {
+    let tag_ty = |k: usize| match (ret_tags >> (2 * k)) & 3 {
+        0 | 1 => ValType::I64,
+        2 => ValType::F64,
+        _ => ValType::Bool,
+    };
+    // SAFETY: Caller is attached outside locks with `out.len() >= ret_arity`.
+    unsafe {
+        if ret_arity == 1 {
+            return box_scalar(out[0], tag_ty(0));
+        }
+        let tup = ffi::PyTuple_New(ffi::Py_ssize_t::from(ret_arity));
+        if tup.is_null() {
+            return ptr::null_mut();
+        }
+        for (k, &bits) in out.iter().enumerate().take(usize::from(ret_arity)) {
+            let item = box_scalar(bits, tag_ty(k));
+            if item.is_null() || ffi::PyTuple_SetItem(tup, k as ffi::Py_ssize_t, item) != 0 {
+                ffi::Py_DECREF(tup);
+                return ptr::null_mut();
+            }
+        }
+        tup
+    }
+}
+
 extern "C" fn hot_exec_315t(
     slot_ptr: *const std::ffi::c_void,
     raw: *const u64,
     rt: *const std::ffi::c_void,
-    out: *mut u64,
-    ret_tags: *mut u16,
-    ret_arity: *mut u8,
+    out_res: *mut *mut PyObj,
 ) -> i32 {
     ffi_guard!(island::HOT_MISS, {
         // Enter seize SMR before rechecking global_epoch or dereferencing any PublishedSpec field.
@@ -377,14 +417,23 @@ extern "C" fn hot_exec_315t(
                 return island::HOT_MISS;
             }
             let entry: island::JitEntryFn = std::mem::transmute(slot.entry);
-            let st = entry(raw, rt, out);
+            let mut out = [0u64; 8];
+            let st = entry(raw, rt, out.as_mut_ptr());
             if st == 0 {
-                (*slot.counters).inc(C_NATIVE);
-                engine()
-                    .stat_direct_hot_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                *ret_tags = slot.ret_tags;
-                *ret_arity = slot.ret_arity;
+                if slot.ret_arity == 1
+                    && (slot.ret_tags & 3) == 0
+                    && out[0] == *raw.add(usize::from((slot.ret_tags >> 2) & 31))
+                {
+                    return STATUS_DEOPT;
+                }
+                let res = box_hot_result(&out, slot.ret_tags, slot.ret_arity);
+                if !res.is_null() {
+                    (*slot.counters).inc(C_NATIVE);
+                    engine()
+                        .stat_direct_hot_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                *out_res = res;
             }
             st
         }
@@ -473,6 +522,7 @@ pub struct FnRecord {
     pub specs: Vec<Arc<CompiledFn>>,
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
+    pub blocked_sigs: FlatMap<SigKey, Vec<(Arc<WatchedEpoch>, u64)>>,
     pub retry_math_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
     pub blocked_fuel_epoch: Option<u64>,
     pub blocked_size_epoch: u64,
@@ -489,6 +539,19 @@ pub struct FnRecord {
 impl FnRecord {
     fn is_blocked(&self) -> bool {
         !self.blocked_epochs.is_empty() && epochs_valid(&self.blocked_epochs)
+    }
+
+    fn is_sig_blocked(&self, sig: &SigKey) -> bool {
+        self.blocked_sigs
+            .get(sig)
+            .is_some_and(|deps| epochs_valid(deps))
+    }
+
+    fn record_sig_block(&mut self, sig: SigKey, deps: Vec<EpSnap>) {
+        if self.blocked_sigs.len() >= MAX_SPECS_PER_FN && !self.blocked_sigs.contains_key(&sig) {
+            self.blocked_sigs.clear();
+        }
+        self.blocked_sigs.insert(sig, deps);
     }
 
     fn retry_math_blocked(&self, math_exact: bool) -> bool {
@@ -510,6 +573,7 @@ impl FnRecord {
 
     fn should_compile_sig(&self, budget: &CompileBudget, sig: &SigKey) -> bool {
         !self.is_blocked()
+            && !self.is_sig_blocked(sig)
             && !self.is_fuel_blocked(budget)
             && !self.is_size_blocked(budget, sig)
             && !self.rejected_sigs.contains(sig)
@@ -596,6 +660,7 @@ impl FnRecord {
         }
         self.qualname.get_or_insert_with(|| qname.to_owned());
         self.blocked_epochs.clear();
+        self.blocked_sigs.remove(&new_c.sig);
         self.retry_math_epochs.clear();
         self.blocked_fuel_epoch = None;
         self.remove_size_block(budget, &new_c.sig);
@@ -978,36 +1043,103 @@ fn watch_dict_key(
     Ok((ep, snap))
 }
 
+enum BoxErr {
+    PyErr,
+    Fallback,
+}
+
+/// # Safety
+/// Caller must be attached outside locks; `cf.args[..nargs]` and `prev_objs` must stay
+/// live, and any `RetSrc::Share(prev)` must satisfy `usize::from(prev) < prev_objs.len()`.
+unsafe fn box_src(
+    src: RetSrc,
+    bits: u64,
+    raw_args: &[u64],
+    cf: CallFrame,
+    nargs: usize,
+    prev_objs: &[*mut PyObj],
+) -> Result<*mut PyObj, BoxErr> {
+    // SAFETY: Caller is attached outside locks; `cf.args[..nargs]` and `prev_objs` stay live.
+    unsafe {
+        match src {
+            RetSrc::Arg(idx) => {
+                let i = usize::from(idx);
+                if i < nargs {
+                    Ok(ffi::Py_NewRef(*cf.args.add(i)))
+                } else {
+                    Err(BoxErr::Fallback)
+                }
+            }
+            RetSrc::Box(ty) => {
+                let p = box_scalar(bits, ty);
+                if p.is_null() {
+                    Err(BoxErr::PyErr)
+                } else {
+                    Ok(p)
+                }
+            }
+            RetSrc::CheckSmallI64(p) => {
+                if usize::from(p) < raw_args.len() && bits != raw_args[usize::from(p)] {
+                    let obj = ffi::PyLong_FromLongLong(bits as i64);
+                    if obj.is_null() {
+                        Err(BoxErr::PyErr)
+                    } else {
+                        Ok(obj)
+                    }
+                } else {
+                    Err(BoxErr::Fallback)
+                }
+            }
+            RetSrc::Share(prev) => {
+                let p = prev_objs[usize::from(prev)];
+                Ok(ffi::Py_NewRef(p))
+            }
+        }
+    }
+}
+
 #[inline]
-fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
+fn box_result(
+    out_bits: &[u64],
+    raw_args: &[u64],
+    ret_kind: &RetKind,
+    cf: CallFrame,
+    nargs: usize,
+) -> Result<*mut PyObj, BoxErr> {
     assert_unlocked();
     // SAFETY: Invoked outside locks with active Python thread state; `PyTuple_SetItem` steals refs.
     unsafe {
-        let mk = |bits: u64, ty: ValType| match ty {
-            ValType::I64 => ffi::PyLong_FromLongLong(bits as i64),
-            ValType::F64 => ffi::PyFloat_FromDouble(f64::from_bits(bits)),
-            ValType::Bool => ffi::PyBool_FromLong(std::ffi::c_long::from(bits != 0)),
-        };
         match ret_kind {
-            RetKind::Scalar(t) => mk(out_bits[0], *t),
-            RetKind::Tuple(tys) => {
-                let tup = ffi::PyTuple_New(tys.len() as ffi::Py_ssize_t);
+            RetKind::Scalar(src) => box_src(*src, out_bits[0], raw_args, cf, nargs, &[]),
+            RetKind::Tuple(srcs) => {
+                let tup = ffi::PyTuple_New(srcs.len() as ffi::Py_ssize_t);
                 if tup.is_null() {
-                    return ptr::null_mut();
+                    return Err(BoxErr::PyErr);
                 }
-                for (i, (&bits, &ty)) in out_bits.iter().zip(tys.iter()).enumerate() {
-                    let item = mk(bits, ty);
-                    if item.is_null() {
-                        ffi::Py_DECREF(tup);
-                        return ptr::null_mut();
-                    }
+                let mut stack_ptrs = [ptr::null_mut(); 8];
+                let mut heap_ptrs;
+                let ptrs: &mut [*mut PyObj] = if srcs.len() <= 8 {
+                    &mut stack_ptrs[..srcs.len()]
+                } else {
+                    heap_ptrs = vec![ptr::null_mut(); srcs.len()];
+                    &mut heap_ptrs
+                };
+                for (i, (&bits, &src)) in out_bits.iter().zip(srcs.iter()).enumerate() {
+                    let item = match box_src(src, bits, raw_args, cf, nargs, &ptrs[..i]) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            ffi::Py_DECREF(tup);
+                            return Err(e);
+                        }
+                    };
+                    ptrs[i] = item;
                     // `PyTuple_SetItem` steals `item` even on error; decref only `tup`.
                     if ffi::PyTuple_SetItem(tup, i as ffi::Py_ssize_t, item) != 0 {
                         ffi::Py_DECREF(tup);
-                        return ptr::null_mut();
+                        return Err(BoxErr::PyErr);
                     }
                 }
-                tup
+                Ok(tup)
             }
         }
     }
@@ -1354,6 +1486,53 @@ fn build_compiled(
     Ok((Arc::new(comp), fn_qualname(py, f), ticket))
 }
 
+type EpSnap = (Arc<WatchedEpoch>, u64);
+type WaitRec = (u64, Vec<EpSnap>);
+
+fn unwait_rec(key: usize, rec: Option<WaitRec>) {
+    if let Some((fid, eps)) = rec {
+        eps.iter().for_each(|(ep, _)| ep.unwait((key, fid)));
+    }
+}
+
+fn register_wait(key: usize, fid: u64, eps: &[EpSnap]) -> bool {
+    let ok = eps.iter().all(|(e, s)| e.wait_if_eq(*s, (key, fid)));
+    if !ok {
+        unwait_rec(key, Some((fid, eps.to_vec())));
+    }
+    ok
+}
+
+fn take_wait(r: &mut FnRecord) -> Option<WaitRec> {
+    (!r.blocked_epochs.is_empty()).then(|| (r.fn_id, std::mem::take(&mut r.blocked_epochs)))
+}
+
+fn reject_sig(r: &mut FnRecord, sig: Option<SigKey>) {
+    if let Some(s) = sig
+        && !r.rejected_sigs.contains(&s)
+        && r.rejected_sigs.len() < MAX_SPECS_PER_FN
+    {
+        r.rejected_sigs.push(s);
+    }
+}
+
+fn handle_func_destroy(
+    reg: &V16Mutex<FlatMap<usize, FnRecord>>,
+    retired: &FnCounters,
+    bump: impl FnOnce(),
+    key: usize,
+) {
+    let rem = reg.lock().remove(&key);
+    if let Some(ref r) = rem {
+        r.counters.merge_into(retired);
+        r.mark_specs_retired();
+    }
+    bump();
+    if let Some(mut r) = rem {
+        unwait_rec(key, take_wait(&mut r));
+    }
+}
+
 fn record_compile_failure(
     key: usize,
     start_epoch: u64,
@@ -1361,7 +1540,7 @@ fn record_compile_failure(
     err: LiftErr,
     auto: bool,
 ) -> bool {
-    let (veto, in_verify, wait) = {
+    let (veto, in_verify, wait, old_wait) = {
         let mut reg = engine().registry.lock();
         let Some(r) = reg.get_mut(&key) else {
             return false;
@@ -1382,48 +1561,54 @@ fn record_compile_failure(
                     island::hot_bump();
                     drop(stale);
                 }
-                (true, in_v, None)
+                (true, in_v, None, take_wait(r))
             }
             // Static per-code liveness DoS ceiling (`MAX_LIVENESS_BYTES`), distinct from dynamic
             // engine budgets (`BuildFail::Budget`); unhooks monsters.
             LiftErr::BudgetExhausted(_) => {
                 if r.specs.is_empty() {
                     r.uncompilable = true;
-                    (true, in_v, None)
+                    (true, in_v, None, take_wait(r))
                 } else {
-                    (false, in_v, None)
+                    (false, in_v, None, None)
                 }
             }
             LiftErr::UnsupportedArgTypes(_) => {
-                if let Some(s) = sig
-                    && !r.rejected_sigs.contains(&s)
-                    && r.rejected_sigs.len() < MAX_SPECS_PER_FN
-                {
-                    r.rejected_sigs.push(s);
-                }
+                reject_sig(r, sig);
                 let unhook = auto && r.bump_unsupported_miss(false);
-                (unhook, in_v, None)
+                (unhook, in_v, None, None)
             }
             LiftErr::Retryable { watched_epochs, .. } => {
                 r.retry_math_epochs = watched_epochs;
-                (false, in_v, None)
+                (false, in_v, None, None)
+            }
+            LiftErr::UnsupportedSigGlobal { watched_epochs, .. } => {
+                if watched_epochs.is_empty() {
+                    reject_sig(r, sig);
+                } else if let Some(s) = sig {
+                    r.record_sig_block(s, watched_epochs);
+                }
+                (false, in_v, None, None)
             }
             LiftErr::UnsupportedGlobal { watched_epochs, .. } => {
                 r.recompiles = r.recompiles.saturating_add(1);
                 if r.recompiles >= MAX_RECOMPILES_PER_FN || watched_epochs.is_empty() {
                     r.uncompilable = true;
-                    (true, in_v, None)
+                    (true, in_v, None, take_wait(r))
                 } else {
                     let wait = (is_gil() && !in_v).then(|| (r.fn_id, watched_epochs.clone()));
+                    let old = take_wait(r);
                     r.blocked_epochs = watched_epochs;
-                    (false, in_v, wait)
+                    (false, in_v, wait, old)
                 }
             }
         }
     };
-    !in_verify
-        && (veto
-            || wait.is_some_and(|(fid, eps)| eps.iter().all(|(e, s)| e.wait_if_eq(*s, (key, fid)))))
+    unwait_rec(key, old_wait);
+    let waited_ok = wait
+        .as_ref()
+        .is_some_and(|(fid, eps)| register_wait(key, *fid, eps));
+    !in_verify && (veto || waited_ok)
 }
 
 fn log_budget_block(block: &BudgetBlock) {
@@ -1467,7 +1652,15 @@ fn compile_and_install(
             return None;
         }
         Err(BuildFail::Lift(err)) => {
-            if record_compile_failure(key, start_epoch, sig_opt, err, count_fallback)
+            let rec_sig = sig_opt.or_else(|| {
+                matches!(
+                    err,
+                    LiftErr::UnsupportedSigGlobal { .. } | LiftErr::UnsupportedArgTypes(_)
+                )
+                .then(|| default_i64_sig(py, func))
+                .flatten()
+            });
+            if record_compile_failure(key, start_epoch, rec_sig, err, count_fallback)
                 && let Some(orig_vc) = unhook_vc
             {
                 island::fn_set_vectorcall(func, orig_vc);
@@ -1550,9 +1743,12 @@ fn dispatch_slow(
         .get()
         .and_then(|c| c.math_mod.as_ref())
         .is_none_or(|m| island::is_exact_module(m.bind(py)));
+    let mut in_verify = false;
+    let mut stale_wait = None;
     let (found, compile_args, orig_vc, restore) = {
         let mut reg = eng.registry.lock();
         if let Some(rec) = reg.get_mut(&key) {
+            in_verify = rec.verify_depth > 0;
             let orig = if explicit {
                 non_hook_vc(rec.orig_vc)
             } else {
@@ -1596,7 +1792,8 @@ fn dispatch_slow(
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                             .is_ok()
                         {
-                            rec.blocked_epochs.clear();
+                            stale_wait = take_wait(rec);
+                            rec.blocked_sigs.remove(&s);
                             rec.retry_math_epochs.clear();
                             rec.blocked_fuel_epoch = None;
                             rec.remove_size_block(&eng.budget, &s);
@@ -1631,6 +1828,7 @@ fn dispatch_slow(
             (None, None, island::fn_stock_vectorcall(), false)
         }
     };
+    unwait_rec(key, stale_wait);
     let was_found = found.is_some();
     let (comp, counters) = match (found, compile_args) {
         (Some(pair), _) => pair,
@@ -1669,24 +1867,18 @@ fn dispatch_slow(
 
     let guard = comp.unit.guard();
     let entry_addr = guard.rx_ptr() as usize;
-    let ret_types = match &comp.ret_kind {
-        RetKind::Scalar(ty) => std::slice::from_ref(ty),
-        RetKind::Tuple(tys) => tys,
-    };
-    if let Some(pub_h) = comp.published.get()
+    if enabled
+        && !paused
+        && !in_verify
+        && let Some(pub_h) = comp.published.get()
         && !pub_h.is_retired()
         && !explicit
         && !comp.uses_math_attr
         && nargs <= 32
-        && ret_types.len() <= 8
         && no_forced_deopt
+        && let Some((ret_tags, ret_arity)) = comp.ret_kind.hot_ret_tags(nargs, val_type_tag)
     {
         let (fn_ep_ptr, pub_epoch, pub_entry, pub_cnt) = pub_h.hot_fields();
-        let ret_tags = ret_types.iter().enumerate().fold(0u16, |bits, (i, ty)| {
-            let tag = u16::from(val_type_tag(*ty));
-            bits | (tag << (2 * i))
-        });
-        let ret_arity = ret_types.len() as u8;
         island::hot_put(
             key,
             (comp.sig.inline_tags, nargs as u8),
@@ -1743,10 +1935,21 @@ fn dispatch_slow(
     };
     let math_ok = is_gil() || math_guard_mod.is_none_or(|m| island::is_exact_module(m.bind(py)));
     if status == STATUS_OK && math_ok {
-        counters.inc(C_NATIVE);
-        let res = box_result(out_slice, &comp.ret_kind);
-        drop(smr);
-        res
+        match box_result(out_slice, raw, &comp.ret_kind, cf, nargs) {
+            Ok(res) => {
+                counters.inc(C_NATIVE);
+                drop(smr);
+                res
+            }
+            Err(BoxErr::PyErr) => {
+                drop(smr);
+                ptr::null_mut()
+            }
+            Err(BoxErr::Fallback) => {
+                drop(smr);
+                finish_non_ok_exit(cf, STATUS_DEOPT, Some(&counters), orig_vc)
+            }
+        }
     } else {
         // Release `LocalGuard` before invoking arbitrary Python via `orig_vc`.
         drop(smr);
@@ -1905,16 +2108,10 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                 attach_function(unsafe { Python::assume_attached() }, fptr);
             }
             island::FUNC_EV_DESTROY => {
-                let rem = eng.registry.lock().remove(&key);
-                if let Some(ref r) = rem {
-                    r.counters.merge_into(&eng.retired);
-                    r.mark_specs_retired();
-                }
-                island::hot_bump();
-                drop(rem);
+                handle_func_destroy(&eng.registry, &eng.retired, island::hot_bump, key);
             }
             island::FUNC_EV_INVALIDATE => {
-                let (restore, stale) = match eng.registry.lock().get_mut(&key) {
+                let (restore, stale, old_wait) = match eng.registry.lock().get_mut(&key) {
                     Some(r) => {
                         r.fn_epoch = r.fn_epoch.wrapping_add(1);
                         let stale = if !r.specs.is_empty() {
@@ -1925,17 +2122,19 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                         } else {
                             Vec::new()
                         };
-                        r.blocked_epochs.clear();
+                        let old = take_wait(r);
+                        r.blocked_sigs.clear();
                         r.retry_math_epochs.clear();
                         r.clear_budget_blocks();
                         r.rejected_sigs.clear();
                         r.unsupported_misses = 0;
                         r.uncompilable = true;
-                        (Some(r.orig_vc), stale)
+                        (Some(r.orig_vc), stale, old)
                     }
-                    None => (None, Vec::new()),
+                    None => (None, Vec::new(), None),
                 };
                 island::hot_bump();
+                unwait_rec(key, old_wait);
                 drop(stale);
                 if let Some(orig_vc) = restore {
                     island::fn_set_vectorcall(fptr, orig_vc);
@@ -1980,6 +2179,7 @@ extern "C" fn dict_watcher_cb(event: u32, dict: *mut PyObj, key_obj: *mut PyObj)
             island::hot_bump();
         }
         if !waiters.is_empty() && is_gil() && eng.enabled.load(Ordering::Acquire) {
+            let mut old_waits = Vec::new();
             let to_rehook: Vec<_> = {
                 let mut reg = eng.registry.lock();
                 waiters
@@ -1987,12 +2187,13 @@ extern "C" fn dict_watcher_cb(event: u32, dict: *mut PyObj, key_obj: *mut PyObj)
                     .filter_map(|(fk, fid)| {
                         let r = reg.get_mut(&fk)?;
                         (r.fn_id == fid && !r.uncompilable).then(|| {
-                            r.blocked_epochs.clear();
+                            old_waits.push((fk, take_wait(r)));
                             (fk, hook_vc())
                         })
                     })
                     .collect()
             };
+            old_waits.into_iter().for_each(|(fk, w)| unwait_rec(fk, w));
             apply_vectorcalls(to_rehook);
         }
     })
@@ -2019,17 +2220,19 @@ pub(crate) fn enable(
     eng.enabled.store(true, Ordering::Release);
 
     if is_gil() {
+        let mut old_waits = Vec::new();
         let rehook: Vec<_> = eng
             .registry
             .lock()
             .iter_mut()
             .filter_map(|(&k, r)| {
                 if !r.is_blocked() {
-                    r.blocked_epochs.clear();
+                    old_waits.push((k, take_wait(r)));
                 }
                 r.can_hook().then_some((k, hook_vc()))
             })
             .collect();
+        old_waits.into_iter().for_each(|(k, w)| unwait_rec(k, w));
         apply_vectorcalls(rehook);
     }
     let cg = caller_globals.map_or(ptr::null_mut(), Bound::as_ptr);
@@ -2124,36 +2327,40 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
         return Ok(());
     };
     let enabled = eng.enabled.load(Ordering::Acquire);
-    let (restore_vc, removed) = {
+    let (restore_vc, removed, pend_wait) = {
         let mut reg = eng.registry.lock();
         if let Some(r) = reg.get_mut(&fk) {
             r.verify_depth = r.verify_depth.saturating_sub(1);
             if r.verify_depth == 0 {
                 r.uncompilable |= prev_u;
-                let keep_hook = enabled && r.can_hook();
+                let blk = enabled && !r.uncompilable && r.is_blocked();
+                let keep_hook = enabled && (r.can_hook() || (!is_gil() && blk));
+                let pw = (is_gil() && blk).then(|| (r.fn_id, r.blocked_epochs.clone()));
                 let vc = if keep_hook { hook_vc() } else { r.orig_vc };
-                let rem = if !had_rec && !enabled {
-                    reg.remove(&fk)
-                } else {
-                    None
-                };
+                let rem = (!had_rec && !enabled).then(|| reg.remove(&fk)).flatten();
                 if let Some(ref removed) = rem {
                     removed.counters.merge_into(&eng.retired);
                     removed.mark_specs_retired();
                 }
-                (vc, rem)
-            } else if !r.uncompilable {
-                (hook_vc(), None)
+                (vc, rem, pw)
             } else {
-                (r.orig_vc, None)
+                (
+                    if r.uncompilable { r.orig_vc } else { hook_vc() },
+                    None,
+                    None,
+                )
             }
         } else {
-            (non_hook_vc(prev_vc), None)
+            (non_hook_vc(prev_vc), None, None)
         }
     };
     island::hot_bump();
     drop(removed);
-    island::fn_set_vectorcall(fptr, restore_vc);
+    let vc = match pend_wait {
+        Some((fid, eps)) if !register_wait(fk, fid, &eps) => hook_vc(),
+        _ => restore_vc,
+    };
+    island::fn_set_vectorcall(fptr, vc);
     Ok(())
 }
 
@@ -2170,26 +2377,33 @@ fn compile_raw(py: Python<'_>, func: *mut PyObj) -> bool {
     let _ = ensure_watchers();
     let budget = &engine().budget;
     let orig = non_hook_vc(island::fn_get_vectorcall(func));
-    let (start_epoch, ready, blocked, has_size_blocks) =
+    let (start_epoch, ready, blocked, has_sig_blocks) =
         get_or_insert_record(func as usize, orig, |r, _| {
             retire_stale_specs(r);
             (
                 r.fn_epoch,
                 !r.specs.is_empty(),
-                r.uncompilable || r.is_fuel_blocked(budget),
-                r.blocked_size_epoch == budget.bytes_epoch() && !r.blocked_size_sigs.is_empty(),
+                r.uncompilable || r.is_blocked() || r.is_fuel_blocked(budget),
+                !r.blocked_sigs.is_empty()
+                    || !r.rejected_sigs.is_empty()
+                    || (r.blocked_size_epoch == budget.bytes_epoch()
+                        && !r.blocked_size_sigs.is_empty()),
             )
         });
     if ready || blocked {
         return ready;
     }
-    if has_size_blocks
+    if has_sig_blocks
         && let Some(sig) = default_i64_sig(py, func)
         && engine()
             .registry
             .lock()
             .get(&(func as usize))
-            .is_some_and(|r| r.is_size_blocked(budget, &sig))
+            .is_some_and(|r| {
+                r.is_size_blocked(budget, &sig)
+                    || r.is_sig_blocked(&sig)
+                    || r.rejected_sigs.contains(&sig)
+            })
     {
         return false;
     }
@@ -2222,7 +2436,10 @@ pub(crate) fn call<'py>(
             .lock()
             .get(&(fptr as usize))
             .is_none_or(|r| {
-                r.specs.is_empty() && !r.uncompilable && !r.is_fuel_blocked(&engine().budget)
+                r.specs.is_empty()
+                    && !r.uncompilable
+                    && !r.is_blocked()
+                    && !r.is_fuel_blocked(&engine().budget)
             })
     {
         let _ = compile_raw(py, fptr);
@@ -2475,7 +2692,7 @@ mod tests {
             unit,
             published: OnceLock::new(),
             sig,
-            ret_kind: RetKind::Scalar(ValType::I64),
+            ret_kind: RetKind::Scalar(RetSrc::Box(ValType::I64)),
             has_safepoint: false,
             uses_math_attr: false,
             epoch_checks,
@@ -2872,6 +3089,112 @@ mod tests {
         );
         budget.set_max_code_bytes(None);
         assert!(rec.should_compile_sig(&budget, &mk_key(0, 1)));
+    }
+
+    #[test]
+    fn blocked_sigs_bounded_retention() {
+        let ep = Arc::new(WatchedEpoch::default());
+        let mk_key = |idx: u64| SigKey {
+            arity: 12,
+            inline_tags: (0..12).fold(0u64, |acc, i| {
+                let tag = if (idx >> i) & 1 == 0 { 1 } else { 2 };
+                acc | (tag << (2 * i))
+            }),
+            overflow: None,
+        };
+        let mut rec = FnRecord::default();
+        let mut max_lens = Vec::new();
+        for n in [64u64, 512u64] {
+            let mut max_len = 0usize;
+            for idx in 0..n {
+                let (sig, seq) = (mk_key(idx), ep.load());
+                rec.record_sig_block(sig.clone(), vec![(Arc::clone(&ep), seq)]);
+                max_len = max_len.max(rec.blocked_sigs.len());
+                assert!(
+                    rec.blocked_sigs.len() <= MAX_SPECS_PER_FN,
+                    "batch={n} idx={idx} sig={sig:?} ep={seq} want<={MAX_SPECS_PER_FN} got={}",
+                    rec.blocked_sigs.len()
+                );
+            }
+            max_lens.push(max_len);
+        }
+        let float_sig = mk_key(0xfff);
+        assert!(
+            !rec.is_sig_blocked(&float_sig),
+            "sig={float_sig:?} ep={} want=unblocked got=blocked max_lens={max_lens:?}",
+            ep.load()
+        );
+        let bumped = ep.bump();
+        let prev_sig = mk_key(511);
+        assert!(
+            !rec.is_sig_blocked(&prev_sig),
+            "sig={prev_sig:?} ep={} bumped={bumped:?} want=unblocked got=blocked",
+            ep.load()
+        );
+        let post_seq = ep.load();
+        rec.record_sig_block(float_sig.clone(), vec![(Arc::clone(&ep), post_seq)]);
+        assert!(
+            rec.blocked_sigs.len() <= MAX_SPECS_PER_FN,
+            "post-rebind sig={float_sig:?} ep={post_seq} want<={MAX_SPECS_PER_FN} got={}",
+            rec.blocked_sigs.len()
+        );
+    }
+
+    #[test]
+    fn watched_epoch_churn_no_leak() {
+        let (ep_a, ep_b) = (
+            Arc::new(WatchedEpoch::default()),
+            Arc::new(WatchedEpoch::default()),
+        );
+        let (survivor_key, survivor_id) = (0xdead_0001usize, 42_000u64);
+        assert!(
+            ep_a.wait_if_eq(0, (survivor_key, survivor_id)),
+            "survivor ep_a key={survivor_key:#x} fid={survivor_id} expected=0 got={}",
+            ep_a.load()
+        );
+        assert!(
+            ep_b.wait_if_eq(0, (survivor_key, survivor_id)),
+            "survivor ep_b key={survivor_key:#x} fid={survivor_id} expected=0 got={}",
+            ep_b.load()
+        );
+        let (reg, retired) = (
+            V16Mutex::<FlatMap<usize, FnRecord>>::default(),
+            FnCounters::default(),
+        );
+        let mut counts = Vec::new();
+        for n in [200usize, 1000usize] {
+            for i in 0..n {
+                let (k, fid) = (0xbeef_0000usize + i, 50_000u64 + i as u64);
+                let deps = vec![(Arc::clone(&ep_a), 0), (Arc::clone(&ep_b), 0)];
+                reg.lock().insert(
+                    k,
+                    FnRecord {
+                        fn_id: fid,
+                        blocked_epochs: deps,
+                        ..FnRecord::default()
+                    },
+                );
+                assert!(
+                    ep_a.wait_if_eq(0, (k, fid)),
+                    "ep_a batch={n} i={i} key={k:#x} fid={fid} expected=0 got={}",
+                    ep_a.load()
+                );
+                assert!(
+                    ep_b.wait_if_eq(0, (k, fid)),
+                    "ep_b batch={n} i={i} key={k:#x} fid={fid} expected=0 got={}",
+                    ep_b.load()
+                );
+                handle_func_destroy(&reg, &retired, || {}, k);
+            }
+            counts.push((ep_a.waiter_len(), ep_b.waiter_len()));
+        }
+        assert_eq!(counts, vec![(1, 1), (1, 1)]);
+        assert_eq!(ep_a.bump(), vec![(survivor_key, survivor_id)]);
+        unwait_rec(
+            survivor_key,
+            Some((survivor_id, vec![(Arc::clone(&ep_b), 0)])),
+        );
+        assert_eq!((ep_a.waiter_len(), ep_b.waiter_len()), (0, 0));
     }
 
     #[test]

@@ -457,8 +457,9 @@ static inline size_t hot_slot_idx(uintptr_t key, uint64_t sig, uint8_t arity) {
     return ((key >> 6) ^ (key >> 14) ^ (size_t)h ^ (size_t)(h >> 16) ^
             ((size_t)arity << 3)) & 255u;
 }
+#ifndef Py_GIL_DISABLED
 static inline PyObject *box_hot_scalar(uint64_t bits, uint8_t tag) {
-    if (tag == V16_SCALAR_I64) {
+    if (tag == V16_SCALAR_I64 || tag == V16_SCALAR_OTHER) {
         int64_t iv = (int64_t)bits;
         if (g_small_ints != NULL && _PY_IS_SMALL_INT(iv)) {
             PyObject *obj = (PyObject *)&g_small_ints[iv];
@@ -493,6 +494,7 @@ static V16_NOINLINE PyObject *box_hot_tuple(
     }
     return tup;
 }
+#endif
 
 static inline PyObject *run_hot_slot(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames,
@@ -508,24 +510,16 @@ static inline PyObject *run_hot_slot(
         const uintptr_t *eb_ptr = NULL;
         uint64_t clean_val = 0u;
         if (!slot->has_safepoint || v16_eval_breaker_snapshot(&eb_ptr, &clean_val)) {
-            uint64_t out_bits[8];
-            uint16_t ret_tags = 0u;
-            uint8_t ret_arity = 0u;
             const V16JitRuntime rt = {eb_ptr, (uintptr_t)clean_val, g_libm_table};
             V16HotExecFn exec_fn = atomic_load_explicit(&g_hot_exec, memory_order_acquire);
             if (exec_fn != NULL) {
-                const int32_t st = exec_fn(slot, raw, &rt, out_bits, &ret_tags, &ret_arity);
-                if (st == V16_HOT_MISS)
-                    return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
-                        func, args, nargsf, kwnames, 0
-                    );
+                PyObject *res = NULL;
+                const int32_t st = exec_fn(slot, raw, &rt, &res);
                 if (st != 0)
                     return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
-                        func, args, nargsf, kwnames, st
+                        func, args, nargsf, kwnames, st == V16_HOT_MISS ? 0 : st
                     );
-                return ret_arity == 1u
-                    ? box_hot_scalar(out_bits[0], (uint8_t)(ret_tags & 3u))
-                    : box_hot_tuple(out_bits, ret_tags, ret_arity);
+                return res;
             }
         }
     }
@@ -547,19 +541,25 @@ static inline PyObject *run_hot_slot(
                 return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
                     func, args, nargsf, kwnames, st
                 );
-            /* GIL-serialized single writer (#ifndef Py_GIL_DISABLED): relaxed atomic R/W
-             * avoids C11/Rust data-race UB with AtomicU64 readers without hot LOCK XADD. */
-            atomic_store_explicit(
-                &slot->counters[0],
-                atomic_load_explicit(&slot->counters[0], memory_order_relaxed) + 1u,
-                memory_order_relaxed
-            );
             // Copy metadata before boxing so slot is never read after any Python allocation/GC.
             const uint8_t ret_arity = slot->ret_arity;
             const uint16_t ret_tags = slot->ret_tags;
-            return ret_arity == 1u
+            if (ret_arity == 1u && (ret_tags & 3u) == 0u && out_bits[0] == raw[(ret_tags >> 2) & 31u])
+                return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(func, args, nargsf, kwnames, 1);
+            _Atomic(uint64_t) *const cnt = slot->counters;
+            PyObject *res = ret_arity == 1u
                 ? box_hot_scalar(out_bits[0], (uint8_t)(ret_tags & 3u))
                 : box_hot_tuple(out_bits, ret_tags, ret_arity);
+            if (res != NULL) {
+                /* GIL-serialized single writer (#ifndef Py_GIL_DISABLED): relaxed atomic R/W
+                 * avoids C11/Rust data-race UB with AtomicU64 readers without hot LOCK XADD. */
+                atomic_store_explicit(
+                    &cnt[0],
+                    atomic_load_explicit(&cnt[0], memory_order_relaxed) + 1u,
+                    memory_order_relaxed
+                );
+            }
+            return res;
         }
     }
 #endif

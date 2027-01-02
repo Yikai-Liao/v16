@@ -200,7 +200,7 @@ pub type FuncEventCb = extern "C" fn(u32, *mut PyObj);
 pub type DictEventCb = extern "C" fn(u32, *mut PyObj, *mut PyObj);
 pub type JitEntryFn = extern "C" fn(*const u64, *const c_void, *mut u64) -> i32;
 pub type HotExecFn =
-    extern "C" fn(*const c_void, *const u64, *const c_void, *mut u64, *mut u16, *mut u8) -> i32;
+    extern "C" fn(*const c_void, *const u64, *const c_void, *mut *mut PyObj) -> i32;
 pub type SlowVcFn =
     extern "C" fn(*mut PyObj, *const *mut PyObj, usize, *mut PyObj, i32) -> *mut PyObj;
 

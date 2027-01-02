@@ -118,8 +118,7 @@ typedef void (*V16FuncEventCb)(uint32_t event, PyObject *func);
 typedef void (*V16DictEventCb)(uint32_t event, PyObject *dict, PyObject *key);
 typedef int32_t (*V16JitEntry)(const uint64_t *args, const void *rt, uint64_t *out);
 typedef int32_t (*V16HotExecFn)(
-    const void *slot, const uint64_t *raw, const V16JitRuntime *rt, uint64_t *out,
-    uint16_t *ret_tags, uint8_t *ret_arity
+    const void *slot, const uint64_t *raw, const V16JitRuntime *rt, PyObject **out_res
 );
 typedef PyObject *(*V16SlowVc)(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames, int32_t hot_status
