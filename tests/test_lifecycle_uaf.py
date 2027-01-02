@@ -678,7 +678,11 @@ class TestLifecycleUaf(unittest.TestCase):
             _check_mismatch(-6, bad_cp.stdout, bad_cp.stderr)
 
     def test_smr_mid_call_disable_no_uaf(self) -> None:
-        """Disabling and deleting a compiled function mid-call must not UAF live code."""
+        """Invalidating and disabling mid-call via SIGALRM must not UAF live code.
+
+        On GIL-enabled builds SIGALRM runs at eval-breaker boundaries rather than inside
+        a C call; concurrent free-threaded reclamation is covered by test_315t_races.
+        """
         self.assertTrue(
             hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer"),
             "SIGALRM/setitimer unavailable",
@@ -697,6 +701,7 @@ class TestLifecycleUaf(unittest.TestCase):
         self.assertEqual(live_spin(16, 5), 5 + sum((i ^ 3) + 7 for i in range(16)))
         self.assertEqual(live_spin(16, 5), 5 + sum((i ^ 3) + 7 for i in range(16)))
         assert_native_witness(self, _V16.inspect(live_spin), min_calls=2)
+        inv_before = _V16.stats()["watcher_invalidations"]
         n_iters = 4_000_000
         with _V16.disabled():
             want = live_spin(n_iters, 5)
@@ -708,7 +713,7 @@ class TestLifecycleUaf(unittest.TestCase):
             fired[0] += 1
             fn_obj = ns.pop("live_spin", None)
             if fn_obj is not None:
-                # Mutating __defaults__ fires FUNC_EV_INVALIDATE -> retires PublishedSpec mid-call!
+                # Mutating __defaults__ fires FUNC_EV_INVALIDATE -> retires PublishedSpec.
                 fn_obj.__defaults__ = (5,)
             _V16.disable()
             gc.collect()
@@ -723,6 +728,7 @@ class TestLifecycleUaf(unittest.TestCase):
                 if fired[0] > 0:
                     break
             self.assertGreater(fired[0], 0, "SIGALRM never fired mid-call during SMR teardown")
+            self.assertGreater(_V16.stats()["watcher_invalidations"], inv_before)
             del live_spin
             _V16.disable()
             gc.collect()

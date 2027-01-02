@@ -197,8 +197,8 @@ impl FnCounters {
 struct PublishedSpec {
     unit: Arc<CodeUnit>,
     counters: Arc<FnCounters>,
-    anchor_epoch: Arc<AtomicU64>,
-    pub_epoch: u64,
+    /// 0 = live, 1 = retired; checked by hot slots so sibling specs survive partial eviction.
+    retired: AtomicU64,
 }
 
 struct PublishedHandle(AtomicPtr<PublishedSpec>);
@@ -208,15 +208,29 @@ impl PublishedHandle {
         Self(AtomicPtr::new(Box::into_raw(Box::new(spec))))
     }
 
+    fn mark_retired(&self) {
+        let ptr = self.0.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: `self` owns `ptr` until `Drop` retires it via `seize`.
+            unsafe { (*ptr).retired.store(1, Ordering::Release) };
+        }
+    }
+
+    fn is_retired(&self) -> bool {
+        let ptr = self.0.load(Ordering::Acquire);
+        // SAFETY: `self` owns `ptr` until `Drop` retires it via `seize`.
+        ptr.is_null() || unsafe { (*ptr).retired.load(Ordering::Acquire) != 0 }
+    }
+
     fn hot_fields(&self) -> (*const u64, u64, usize, *const FnCounters) {
         let ptr = self.0.load(Ordering::Acquire);
-        // SAFETY: `self` owns `ptr` until `Drop` retires it via `seize`, and `PublishedSpec`
-        // fields are immutable once published.
+        // SAFETY: `self` owns `ptr` until `Drop` retires it via `seize`; `retired` stays live
+        // until SMR reclamation completes and `unit`/`counters` are immutable once published.
         unsafe {
             let ps = &*ptr;
             (
-                ps.anchor_epoch.as_ptr().cast_const(),
-                ps.pub_epoch,
+                ps.retired.as_ptr().cast_const(),
+                0,
                 ps.unit.guard().rx_ptr() as usize,
                 Arc::as_ptr(&ps.counters),
             )
@@ -236,68 +250,25 @@ static SMR_COLLECTOR: OnceLock<seize::Collector> = OnceLock::new();
 
 #[inline]
 fn smr_collector() -> &'static seize::Collector {
-    SMR_COLLECTOR.get_or_init(seize::Collector::new)
+    // batch_size(1): cold RX CodeUnit drops attempt reclamation immediately instead of stranding
+    // up to 31 mmap'd pages in an exited worker thread's local batch.
+    SMR_COLLECTOR.get_or_init(|| seize::Collector::new().batch_size(1))
 }
 
 impl Drop for PublishedHandle {
     fn drop(&mut self) {
         let ptr = self.0.swap(ptr::null_mut(), Ordering::AcqRel);
         if !ptr.is_null() {
-            // SAFETY: Allocated via `Box::into_raw` and retired only after `FnRecord` flipped
-            // `anchor_epoch` and bumped `g_hot_epoch` so no new reader can observe `ptr`.
+            // SAFETY: `ptr` stays valid until `seize::Collector::retire` finishes below.
+            unsafe { (*ptr).retired.store(1, Ordering::Release) };
+            // Always bump g_hot_epoch before retiring so a racing hot_put cannot leave a live
+            // global_epoch pointing at `ptr->retired` after reclamation.
+            island::hot_bump();
+            // SAFETY: Allocated via `Box::into_raw`, marked retired, and hidden by g_hot_epoch.
             unsafe {
                 smr_collector().retire(ptr, reclaim_published);
             }
         }
-    }
-}
-
-thread_local! {
-    static SMR_TLS: std::cell::RefCell<(usize, Option<seize::LocalGuard<'static>>)> =
-        const { std::cell::RefCell::new((0, None)) };
-}
-
-extern "C" fn smr_enter() {
-    ffi_guard!(no_err, (), {
-        SMR_TLS.with(|cell| {
-            let mut st = cell.borrow_mut();
-            if st.0 == 0 {
-                st.1 = Some(smr_collector().enter());
-            }
-            st.0 += 1;
-        });
-    })
-}
-
-extern "C" fn smr_leave() {
-    ffi_guard!(no_err, (), {
-        SMR_TLS.with(|cell| {
-            let mut st = cell.borrow_mut();
-            debug_assert!(st.0 > 0);
-            st.0 -= 1;
-            if st.0 == 0 {
-                let guard = st.1.take();
-                drop(st);
-                drop(guard);
-            }
-        });
-    })
-}
-
-struct SmrLease;
-
-impl SmrLease {
-    #[inline]
-    fn enter() -> Self {
-        smr_enter();
-        Self
-    }
-}
-
-impl Drop for SmrLease {
-    #[inline]
-    fn drop(&mut self) {
-        smr_leave();
     }
 }
 
@@ -354,14 +325,8 @@ static HOOK_VC_CELL: OnceLock<VectorcallFn> = OnceLock::new();
 
 #[inline]
 fn hook_vc() -> VectorcallFn {
-    *HOOK_VC_CELL.get_or_init(|| {
-        island::hot_init(
-            vectorcall_slow,
-            (&raw const engine().libm_table).cast(),
-            smr_enter,
-            smr_leave,
-        )
-    })
+    *HOOK_VC_CELL
+        .get_or_init(|| island::hot_init(vectorcall_slow, (&raw const engine().libm_table).cast()))
 }
 
 #[inline]
@@ -421,8 +386,6 @@ pub struct FnRecord {
     pub fn_id: u64,
     pub orig_vc: VectorcallFn,
     pub counters: Arc<FnCounters>,
-    /// Even = valid, odd = mutating; pinned inside `PublishedSpec` for SMR readers.
-    pub anchor_epoch: Arc<AtomicU64>,
     pub specs: Vec<Arc<CompiledFn>>,
     pub rejected_sigs: Vec<SigKey>,
     pub blocked_epochs: Vec<(Arc<WatchedEpoch>, u64)>,
@@ -548,25 +511,22 @@ impl FnRecord {
         self.remove_size_block(budget, &new_c.sig);
         self.rejected_sigs.retain(|s| *s != new_c.sig);
         self.unsupported_misses = 0;
-        let pub_epoch = self.anchor_epoch.load(Ordering::Acquire);
         let _ = new_c.published.set(PublishedHandle::new(PublishedSpec {
             unit: Arc::clone(&new_c.unit),
             counters: Arc::clone(&self.counters),
-            anchor_epoch: Arc::clone(&self.anchor_epoch),
-            pub_epoch,
+            retired: AtomicU64::new(0),
         }));
         self.specs.push(Arc::clone(&new_c));
         ticket.commit();
         InstallOutcome::Installed(new_c)
     }
 
-    fn bump_anchor_and_hot(&self) {
-        // Even -> odd (AcqRel) signals mutation; odd -> next even (Release) publishes clean state.
-        let prev = self.anchor_epoch.fetch_add(1, Ordering::AcqRel);
-        debug_assert_eq!(prev % 2, 0, "anchor_epoch must be even before mutation");
-        island::hot_bump();
-        self.anchor_epoch
-            .store(prev.wrapping_add(2), Ordering::Release);
+    fn mark_specs_retired(&self) {
+        for s in &self.specs {
+            if let Some(h) = s.published.get() {
+                h.mark_retired();
+            }
+        }
     }
 
     fn bump_unsupported_miss(&mut self, explicit: bool) -> bool {
@@ -1154,15 +1114,36 @@ fn finish_non_ok_exit(
     res
 }
 
+fn retire_stale_in_record(rec: &mut FnRecord) -> usize {
+    if !rec.specs.iter().any(|s| !epochs_valid(&s.epoch_checks)) {
+        return 0;
+    }
+    let mut kept = Vec::with_capacity(rec.specs.len());
+    let mut stale = Vec::new();
+    for s in rec.specs.drain(..) {
+        if epochs_valid(&s.epoch_checks) {
+            kept.push(s);
+        } else {
+            if let Some(h) = s.published.get() {
+                h.mark_retired();
+            }
+            stale.push(s);
+        }
+    }
+    rec.specs = kept;
+    // Hide retired specs via g_hot_epoch strictly before dropping (seize::retire may flush).
+    island::hot_bump();
+    let dropped = stale.len();
+    drop(stale);
+    dropped
+}
+
 fn retire_stale_specs(rec: &mut FnRecord) -> bool {
-    let before = rec.specs.len();
-    rec.specs.retain(|s| epochs_valid(&s.epoch_checks));
-    let dropped = before - rec.specs.len();
+    let dropped = retire_stale_in_record(rec);
     if dropped > 0 {
         engine()
             .stat_invalidations
             .fetch_add(dropped as u64, Ordering::Relaxed);
-        rec.bump_anchor_and_hot();
     }
     dropped > 0
 }
@@ -1296,8 +1277,10 @@ fn record_compile_failure(
             LiftErr::Structural(_) | LiftErr::UnsupportedExceptionTable => {
                 r.uncompilable = true;
                 if !r.specs.is_empty() {
-                    r.bump_anchor_and_hot();
-                    r.specs.clear();
+                    r.mark_specs_retired();
+                    let stale = std::mem::take(&mut r.specs);
+                    island::hot_bump();
+                    drop(stale);
                 }
                 (true, in_v, None)
             }
@@ -1539,6 +1522,7 @@ fn dispatch_slow(
         RetKind::Tuple(tys) => tys,
     };
     if let Some(pub_h) = comp.published.get()
+        && !pub_h.is_retired()
         && !explicit
         && nargs <= 32
         && is_gil()
@@ -1586,7 +1570,8 @@ fn dispatch_slow(
             &mut heap_out
         }
     };
-    let smr = SmrLease::enter();
+    // `seize::LocalGuard` handles reentrancy natively; drop before invoking arbitrary Python.
+    let smr = smr_collector().enter();
     // SAFETY: `guard` and `smr` pin the live sealed RX `CodeUnit` matching the `JitRuntime` C ABI.
     let entry: extern "C" fn(*const u64, *const JitRuntime, *mut u64) -> i32 =
         unsafe { std::mem::transmute(entry_addr) };
@@ -1761,31 +1746,34 @@ extern "C" fn func_watcher_cb(event: u32, fptr: *mut PyObj) {
                 let rem = eng.registry.lock().remove(&key);
                 if let Some(ref r) = rem {
                     r.counters.merge_into(&eng.retired);
-                    r.bump_anchor_and_hot();
-                } else {
-                    island::hot_bump();
+                    r.mark_specs_retired();
                 }
+                island::hot_bump();
                 drop(rem);
             }
             island::FUNC_EV_INVALIDATE => {
-                let restore = eng.registry.lock().get_mut(&key).map(|r| {
-                    r.fn_epoch = r.fn_epoch.wrapping_add(1);
-                    if !r.specs.is_empty() {
-                        eng.stat_invalidations
-                            .fetch_add(r.specs.len() as u64, Ordering::Relaxed);
-                        r.specs.clear();
+                let (restore, stale) = match eng.registry.lock().get_mut(&key) {
+                    Some(r) => {
+                        r.fn_epoch = r.fn_epoch.wrapping_add(1);
+                        let stale = if !r.specs.is_empty() {
+                            r.mark_specs_retired();
+                            eng.stat_invalidations
+                                .fetch_add(r.specs.len() as u64, Ordering::Relaxed);
+                            std::mem::take(&mut r.specs)
+                        } else {
+                            Vec::new()
+                        };
+                        r.blocked_epochs.clear();
+                        r.clear_budget_blocks();
+                        r.rejected_sigs.clear();
+                        r.unsupported_misses = 0;
+                        r.uncompilable = true;
+                        (Some(r.orig_vc), stale)
                     }
-                    r.blocked_epochs.clear();
-                    r.clear_budget_blocks();
-                    r.rejected_sigs.clear();
-                    r.unsupported_misses = 0;
-                    r.uncompilable = true;
-                    r.bump_anchor_and_hot();
-                    r.orig_vc
-                });
-                if restore.is_none() {
-                    island::hot_bump();
-                }
+                    None => (None, Vec::new()),
+                };
+                island::hot_bump();
+                drop(stale);
                 if let Some(orig_vc) = restore {
                     island::fn_set_vectorcall(fptr, orig_vc);
                 }
@@ -1883,6 +1871,9 @@ pub(crate) fn enable(
 
 #[pyfunction]
 pub(crate) fn disable() {
+    if !island::is_main_interpreter() {
+        return;
+    }
     engine().enabled.store(false, Ordering::Release);
     island::hot_bump();
     if is_gil() {
@@ -1950,6 +1941,9 @@ pub(crate) fn _begin_verify(py: Python<'_>, func: &Bound<'_, PyAny>) -> PyResult
 
 #[pyfunction]
 pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
+    if !island::is_main_interpreter() {
+        return Ok(());
+    }
     let fptr = require_py_func(func)?;
     let eng = engine();
     let Some(VerifyToken(fk, prev_vc, had_rec, prev_u)) = eng
@@ -1976,7 +1970,7 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
                 };
                 if let Some(ref removed) = rem {
                     removed.counters.merge_into(&eng.retired);
-                    removed.bump_anchor_and_hot();
+                    removed.mark_specs_retired();
                 }
                 (vc, rem)
             } else if !r.uncompilable {
@@ -1988,9 +1982,7 @@ pub(crate) fn _end_verify(func: &Bound<'_, PyAny>, token: u64) -> PyResult<()> {
             (non_hook_vc(prev_vc), None)
         }
     };
-    if removed.is_none() {
-        island::hot_bump();
-    }
+    island::hot_bump();
     drop(removed);
     island::fn_set_vectorcall(fptr, restore_vc);
     Ok(())
@@ -2337,6 +2329,37 @@ mod tests {
     ) -> Arc<CompiledFn> {
         let allocs = AtomicU64::new(0);
         mk_test_spec_alloc(pool, &allocs, sig, epoch_checks)
+    }
+
+    #[test]
+    fn retire_stale_keeps_sibling_live() {
+        let pool = CodePool::new();
+        let ep_a = Arc::new(WatchedEpoch::default());
+        let ep_b = Arc::new(WatchedEpoch::default());
+        let spec_a = mk_test_spec(
+            &pool,
+            SigKey::from_types(&[ValType::I64]),
+            vec![(Arc::clone(&ep_a), 0)],
+        );
+        let spec_b = mk_test_spec(
+            &pool,
+            SigKey::from_types(&[ValType::F64]),
+            vec![(Arc::clone(&ep_b), 0)],
+        );
+        let mut rec = FnRecord::default();
+        for s in [&spec_a, &spec_b] {
+            let _ = s.published.set(PublishedHandle::new(PublishedSpec {
+                unit: Arc::clone(&s.unit),
+                counters: Arc::clone(&rec.counters),
+                retired: AtomicU64::new(0),
+            }));
+            rec.specs.push(Arc::clone(s));
+        }
+        ep_a.bump();
+        assert_eq!(retire_stale_in_record(&mut rec), 1);
+        assert_eq!(rec.specs.len(), 1);
+        assert!(spec_a.published.get().expect("pub a").is_retired());
+        assert!(!spec_b.published.get().expect("pub b").is_retired());
     }
 
     #[test]
