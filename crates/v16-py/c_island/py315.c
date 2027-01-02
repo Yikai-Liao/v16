@@ -42,6 +42,16 @@ int v16_is_main_interpreter(void) {
     return (ts != NULL && ts->interp != NULL && ts->interp == PyInterpreterState_Main()) ? 1 : 0;
 }
 
+static inline int py_rec_ok_ts(PyThreadState *ts) {
+    return ts != NULL
+        && __builtin_expect(ts->py_recursion_remaining > 0 && !_Py_MakeRecCheck(ts), 1);
+}
+
+int v16_py_recursion_remaining(void) {
+    PyThreadState *ts = current_tstate();
+    return (ts != NULL && !_Py_MakeRecCheck(ts)) ? ts->py_recursion_remaining : 0;
+}
+
 static uint8_t deinst(uint8_t op) {
     const uint8_t u = _PyCode_Deinstrument(op);
     return u != 0u ? u : op;
@@ -494,6 +504,24 @@ static V16_NOINLINE PyObject *box_hot_tuple(
     return tup;
 }
 
+static V16_NOINLINE int eval_breaker_snapshot_ts(
+    PyThreadState *ts, const uintptr_t **eb_ptr, uint64_t *clean_val
+) {
+    if (ts == NULL || ts->interp == NULL) return 0;
+#ifdef Py_GIL_DISABLED
+    atomic_thread_fence(memory_order_seq_cst);
+#endif
+    if (has_thread_observer(ts)) return 0;
+    const uintptr_t mask = (uintptr_t)_PY_EVAL_EVENTS_MASK;
+    const uintptr_t instr_ver =
+        _Py_atomic_load_uintptr_acquire(&ts->interp->ceval.instrumentation_version);
+    const uintptr_t cur = _Py_atomic_load_uintptr_acquire(&ts->eval_breaker);
+    if ((instr_ver & mask) != 0u || (cur & ~mask) != instr_ver) return 0;
+    *eb_ptr = (const uintptr_t *)&ts->eval_breaker;
+    *clean_val = (uint64_t)instr_ver;
+    return 1;
+}
+
 static inline PyObject *run_hot_slot(
     PyObject *func, PyObject *const *args, size_t nargsf, PyObject *kwnames,
     const uint64_t *raw, size_t nargs, uint64_t sig
@@ -507,7 +535,9 @@ static inline PyObject *run_hot_slot(
         slot->sig_bits == sig) {
         const uintptr_t *eb_ptr = NULL;
         uint64_t clean_val = 0u;
-        if (!slot->has_safepoint || v16_eval_breaker_snapshot(&eb_ptr, &clean_val)) {
+        PyThreadState *ts = current_tstate();
+        if (py_rec_ok_ts(ts) &&
+            (!slot->has_safepoint || eval_breaker_snapshot_ts(ts, &eb_ptr, &clean_val))) {
             uint64_t out_bits[8];
             uint16_t ret_tags = 0u;
             uint8_t ret_arity = 0u;
@@ -515,13 +545,9 @@ static inline PyObject *run_hot_slot(
             V16HotExecFn exec_fn = atomic_load_explicit(&g_hot_exec, memory_order_acquire);
             if (exec_fn != NULL) {
                 const int32_t st = exec_fn(slot, raw, &rt, out_bits, &ret_tags, &ret_arity);
-                if (st == V16_HOT_MISS)
-                    return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
-                        func, args, nargsf, kwnames, 0
-                    );
                 if (st != 0)
                     return atomic_load_explicit(&g_slow_vc, memory_order_acquire)(
-                        func, args, nargsf, kwnames, st
+                        func, args, nargsf, kwnames, st == V16_HOT_MISS ? 0 : st
                     );
                 return ret_arity == 1u
                     ? box_hot_scalar(out_bits[0], (uint8_t)(ret_tags & 3u))
@@ -539,7 +565,9 @@ static inline PyObject *run_hot_slot(
         slot->sig_bits == sig) {
         const uintptr_t *eb_ptr = NULL;
         uint64_t clean_val = 0u;
-        if (!slot->has_safepoint || v16_eval_breaker_snapshot(&eb_ptr, &clean_val)) {
+        PyThreadState *ts = current_tstate();
+        if (py_rec_ok_ts(ts) &&
+            (!slot->has_safepoint || eval_breaker_snapshot_ts(ts, &eb_ptr, &clean_val))) {
             uint64_t out_bits[8];
             const V16JitRuntime rt = {eb_ptr, (uintptr_t)clean_val, g_libm_table};
             const int32_t st = slot->entry(raw, &rt, out_bits);
@@ -697,20 +725,7 @@ uint32_t v16_enter_fast(
 }
 
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val) {
-    PyThreadState *ts = current_tstate();
-    if (ts == NULL || ts->interp == NULL) return 0;
-#ifdef Py_GIL_DISABLED
-    atomic_thread_fence(memory_order_seq_cst);
-#endif
-    if (has_thread_observer(ts)) return 0;
-    const uintptr_t mask = (uintptr_t)_PY_EVAL_EVENTS_MASK;
-    const uintptr_t instr_ver =
-        _Py_atomic_load_uintptr_acquire(&ts->interp->ceval.instrumentation_version);
-    const uintptr_t cur = _Py_atomic_load_uintptr_acquire(&ts->eval_breaker);
-    if ((instr_ver & mask) != 0u || (cur & ~mask) != instr_ver) return 0;
-    *eb_ptr = (const uintptr_t *)&ts->eval_breaker;
-    *clean_val = (uint64_t)instr_ver;
-    return 1;
+    return eval_breaker_snapshot_ts(current_tstate(), eb_ptr, clean_val);
 }
 
 // A module attribute can be replaced before the first JIT call. Identify the
@@ -737,11 +752,22 @@ vectorcallfunc v16_fn_get_vectorcall(PyObject *fn) {
 #endif
 }
 
-vectorcallfunc v16_fn_stock_vectorcall(void) { return PyFunction_Type.tp_vectorcall; }
-
-void v16_fn_set_vectorcall(PyObject *fn, vectorcallfunc vc) {
-    if (fn == NULL || !PyFunction_Check(fn)) return;
-    PyFunction_SetVectorcall((PyFunctionObject *)fn, vc);
+// CPython 3.15's public API has no CAS for `PyFunctionObject::vectorcall`.
+// On 3.15t, re-check after `PyFunction_SetVectorcall` so callers refuse to record
+// ownership if a competing setter raced in; callers never restore via this path on 3.15t.
+int v16_fn_bind_vectorcall(PyObject *fn, vectorcallfunc expected, vectorcallfunc desired) {
+    if (fn == NULL || !PyFunction_Check(fn)) return 0;
+    PyFunctionObject *fo = (PyFunctionObject *)fn;
+#ifdef Py_GIL_DISABLED
+    if ((vectorcallfunc)_Py_atomic_load_ptr_acquire((const void *)&fo->vectorcall) != expected)
+        return 0;
+    PyFunction_SetVectorcall(fo, desired);
+    return (vectorcallfunc)_Py_atomic_load_ptr_acquire((const void *)&fo->vectorcall) == desired;
+#else
+    if (fo->vectorcall != expected) return 0;
+    PyFunction_SetVectorcall(fo, desired);
+    return 1;
+#endif
 }
 
 int v16_fn_snapshot(PyObject *fn, V16FnInfo *out) {
@@ -884,6 +910,33 @@ static PyObject *box_deopt_slot(const V16DeoptSlot *s) {
     }
 }
 
+static void free_obj_vec(PyObject **v, size_t n, int heap) {
+    if (v != NULL) {
+        for (size_t i = 0u; i < n; ++i) Py_XDECREF(v[i]);
+        if (heap) free(v);
+    }
+}
+
+static int fill_deopt_slots(
+    const V16DeoptSlot *src, PyObject **dst, uint32_t n, int borrowed_pass
+) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        const int is_b = (src[i].tag == V16_DEOPT_BORROWED_OBJ);
+        if (is_b != borrowed_pass) continue;
+        if (is_b) {
+            if (src[i].a == 0u) {
+                PyErr_SetString(PyExc_ValueError, "null borrowed deopt object");
+                return -1;
+            }
+            dst[i] = Py_NewRef((PyObject *)(uintptr_t)src[i].a);
+        } else {
+            dst[i] = box_deopt_slot(&src[i]);
+            if (dst[i] == NULL && src[i].tag != V16_DEOPT_NULL) return -1;
+        }
+    }
+    return 0;
+}
+
 PyObject *v16_resume_frame(
     PyObject *func, PyObject *code_obj, uint32_t pc_codeunits, const V16DeoptSlot *locals,
     uint32_t n_locals, const V16DeoptSlot *stack, uint32_t n_stack
@@ -919,58 +972,23 @@ PyObject *v16_resume_frame(
         return NULL;
     }
     size_t total_slots = (size_t)n_locals + (size_t)n_stack + (size_t)code->co_nfreevars;
-    PyObject *bl_stack[32] = {0};
-    PyObject *bs_stack[32] = {0};
-    PyObject *bc_cells_stack[32] = {0};
-    PyObject **bl = bl_stack;
-    PyObject **bs = bs_stack;
-    PyObject **bc_cells = bc_cells_stack;
-    int heap_bl = 0;
-    int heap_bs = 0;
-    int heap_bc_cells = 0;
+    PyObject *buf_stack[32] = {0};
+    PyObject **buf = buf_stack;
     if (total_slots > 32u) {
-        bl = n_locals ? calloc(n_locals, sizeof(PyObject *)) : NULL;
-        bs = n_stack ? calloc(n_stack, sizeof(PyObject *)) : NULL;
-        bc_cells = code->co_nfreevars
-            ? calloc((size_t)code->co_nfreevars, sizeof(PyObject *))
-            : NULL;
-        heap_bl = n_locals != 0;
-        heap_bs = n_stack != 0;
-        heap_bc_cells = code->co_nfreevars != 0;
+        buf = calloc(total_slots, sizeof(PyObject *));
+        if (buf == NULL) {
+            PyErr_NoMemory();
+            goto fail;
+        }
     }
-    if ((n_locals && bl == NULL) || (n_stack && bs == NULL) ||
-        (code->co_nfreevars && bc_cells == NULL)) {
-        PyErr_NoMemory();
+    PyObject **bl = buf;
+    PyObject **bs = buf + n_locals;
+    PyObject **bc_cells = bs + n_stack;
+    if (fill_deopt_slots(locals, bl, n_locals, 1) < 0 ||
+        fill_deopt_slots(stack, bs, n_stack, 1) < 0 ||
+        fill_deopt_slots(locals, bl, n_locals, 0) < 0 ||
+        fill_deopt_slots(stack, bs, n_stack, 0) < 0)
         goto fail;
-    }
-    for (uint32_t i = 0u; i < n_locals; ++i) {
-        if (locals[i].tag == V16_DEOPT_BORROWED_OBJ) {
-            if (locals[i].a == 0u) {
-                PyErr_SetString(PyExc_ValueError, "null borrowed deopt object");
-                goto fail;
-            }
-            bl[i] = Py_NewRef((PyObject *)(uintptr_t)locals[i].a);
-        }
-    }
-    for (uint32_t k = 0u; k < n_stack; ++k) {
-        if (stack[k].tag == V16_DEOPT_BORROWED_OBJ) {
-            if (stack[k].a == 0u) {
-                PyErr_SetString(PyExc_ValueError, "null borrowed deopt object");
-                goto fail;
-            }
-            bs[k] = Py_NewRef((PyObject *)(uintptr_t)stack[k].a);
-        }
-    }
-    for (uint32_t i = 0u; i < n_locals; ++i) {
-        if (locals[i].tag == V16_DEOPT_BORROWED_OBJ) continue;
-        bl[i] = box_deopt_slot(&locals[i]);
-        if (bl[i] == NULL && locals[i].tag != V16_DEOPT_NULL) goto fail;
-    }
-    for (uint32_t k = 0u; k < n_stack; ++k) {
-        if (stack[k].tag == V16_DEOPT_BORROWED_OBJ) continue;
-        bs[k] = box_deopt_slot(&stack[k]);
-        if (bs[k] == NULL && stack[k].tag != V16_DEOPT_NULL) goto fail;
-    }
     if (code->co_nfreevars > 0) {
         PyObject *closure;
 #ifdef Py_GIL_DISABLED
@@ -1022,21 +1040,10 @@ PyObject *v16_resume_frame(
 #else
     frame->instr_ptr += pc_codeunits;
 #endif
-    if (heap_bl) free(bl);
-    if (heap_bs) free(bs);
-    if (heap_bc_cells) free(bc_cells);
-    PyObject *result = _PyEval_EvalFrameDefault(ts, frame, 0);
-    return result;
+    if (buf != buf_stack) free(buf);
+    return _PyEval_EvalFrameDefault(ts, frame, 0);
 
 fail:
-    if (bl != NULL)
-        for (uint32_t i = 0u; i < n_locals; ++i) Py_XDECREF(bl[i]);
-    if (bs != NULL)
-        for (uint32_t k = 0u; k < n_stack; ++k) Py_XDECREF(bs[k]);
-    if (bc_cells != NULL)
-        for (Py_ssize_t j = 0; j < code->co_nfreevars; ++j) Py_XDECREF(bc_cells[j]);
-    if (heap_bl) free(bl);
-    if (heap_bs) free(bs);
-    if (heap_bc_cells) free(bc_cells);
+    free_obj_vec(buf, total_slots, buf != buf_stack);
     return NULL;
 }

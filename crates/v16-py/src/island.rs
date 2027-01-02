@@ -7,7 +7,8 @@ use std::marker::PhantomData;
 use std::mem::{MaybeUninit, offset_of, size_of};
 use std::ops::{Deref, DerefMut};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, TryLockError};
 
 use pyo3::exceptions::PyOverflowError;
 use pyo3::ffi;
@@ -250,6 +251,7 @@ unsafe extern "C" {
         tags: *mut u8,
     ) -> u32;
     fn v16_eval_breaker_snapshot(eb: *mut *const usize, clean: *mut u64) -> c_int;
+    fn v16_py_recursion_remaining() -> c_int;
     fn v16_unbox_scalar(obj: *mut PyObj, bits: *mut u64) -> u32;
     fn v16_module_method(
         obj: *mut PyObj,
@@ -257,8 +259,11 @@ unsafe extern "C" {
         module: *const c_char,
     ) -> *const c_char;
     fn v16_fn_get_vectorcall(f: *mut PyObj) -> VectorcallFn;
-    fn v16_fn_stock_vectorcall() -> VectorcallFn;
-    fn v16_fn_set_vectorcall(f: *mut PyObj, vc: VectorcallFn);
+    fn v16_fn_bind_vectorcall(
+        f: *mut PyObj,
+        expected: VectorcallFn,
+        desired: VectorcallFn,
+    ) -> c_int;
     fn v16_fn_snapshot(f: *mut PyObj, out: *mut RawFnInfo) -> c_int;
     fn v16_register_watchers(
         fc: FuncEventCb,
@@ -429,6 +434,97 @@ pub fn report_ffi_panic(payload: Box<dyn std::any::Any + Send>) {
     unsafe { ffi::PyErr_SetString(ffi::PyExc_RuntimeError, cmsg.as_ptr()) };
 }
 
+static STOCK_FN_VC: AtomicUsize = AtomicUsize::new(0);
+static STOCK_VC_INIT: Mutex<()> = Mutex::new(());
+thread_local! {
+    static STOCK_VC_PROBING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct StockProbeGuard<'a>(&'a Cell<bool>);
+impl Drop for StockProbeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+#[inline]
+pub fn in_stock_probe() -> bool {
+    STOCK_VC_PROBING.with(Cell::get)
+}
+
+#[inline]
+fn addr_to_vc(addr: usize) -> VectorcallFn {
+    // SAFETY: `addr` was captured from a live stock `PyFunctionObject::vectorcall`.
+    (addr != 0).then(|| unsafe { std::mem::transmute::<usize, ffi::vectorcallfunc>(addr) })
+}
+
+fn resolve_stock_vc(
+    slot: &AtomicUsize,
+    init: &Mutex<()>,
+    probing: &Cell<bool>,
+    probe: impl FnOnce() -> usize,
+) -> VectorcallFn {
+    let cur = slot.load(Ordering::Acquire);
+    if cur != 0 {
+        return addr_to_vc(cur);
+    }
+    if probing.get() {
+        return None;
+    }
+    assert_unlocked();
+    let _guard = match init.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        // Fail closed so a GIL-holding contender cannot deadlock against a watcher releasing GIL.
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    let cur = slot.load(Ordering::Acquire);
+    if cur != 0 {
+        return addr_to_vc(cur);
+    }
+    probing.set(true);
+    let _probe = StockProbeGuard(probing);
+    let vc = probe();
+    if vc == 0 {
+        return None;
+    }
+    slot.store(vc, Ordering::Release);
+    addr_to_vc(vc)
+}
+
+/// Probe stock `PyFunctionObject::vectorcall` via public C API (retryable on transient OOM).
+pub fn ensure_stock_vectorcall() -> VectorcallFn {
+    STOCK_VC_PROBING.with(|probing| {
+        resolve_stock_vc(&STOCK_FN_VC, &STOCK_VC_INIT, probing, || {
+            // SAFETY: Runs attached with `STOCK_VC_PROBING` suppressing reentrant discovery and
+            // `FUNC_EV_CREATE` attachment; all refs are freed before returning.
+            unsafe {
+                let code =
+                    ffi::PyCode_NewEmpty(c"v16".as_ptr(), c"<stock>".as_ptr(), 1).cast::<PyObj>();
+                let globals = if !code.is_null() {
+                    ffi::PyDict_New()
+                } else {
+                    ptr::null_mut()
+                };
+                let mut found = 0usize;
+                if !code.is_null() && !globals.is_null() {
+                    let f = ffi::PyFunction_New(code, globals);
+                    if !f.is_null() {
+                        found = v16_fn_get_vectorcall(f).map_or(0, |p| p as usize);
+                        ffi::Py_DECREF(f);
+                    }
+                }
+                ffi::Py_XDECREF(globals);
+                ffi::Py_XDECREF(code);
+                if found == 0 {
+                    ffi::PyErr_Clear();
+                }
+                found
+            }
+        })
+    })
+}
+
 /// Verify compile-time C/Rust ABI layout hash parity and capability flags once at module init.
 pub fn init() {
     assert_unlocked();
@@ -438,6 +534,7 @@ pub fn init() {
     let layout = abi_layout();
     assert_eq!(layout.struct_size, size_of::<V16AbiLayout>(), "ABI size");
     assert_eq!(layout.caps & !KNOWN_CAPS, 0, "unknown ABI caps");
+    let _ = ensure_stock_vectorcall();
 }
 
 pub fn abi_layout() -> &'static V16AbiLayout {
@@ -737,6 +834,12 @@ pub fn eval_breaker_snapshot<'py>(_py: Python<'py>) -> Option<ThreadEvalBreaker<
 }
 
 #[inline]
+pub fn py_recursion_remaining(_py: Python<'_>) -> i32 {
+    // SAFETY: Called on the executing Python thread with active Python thread state.
+    unsafe { v16_py_recursion_remaining() }
+}
+
+#[inline]
 pub fn enter_wide(
     func: *mut PyObj,
     args: *const *mut PyObj,
@@ -919,15 +1022,16 @@ pub fn fn_get_vectorcall(func: *mut PyObj) -> VectorcallFn {
 
 #[inline]
 pub fn fn_stock_vectorcall() -> VectorcallFn {
-    // SAFETY: Reads immutable `PyFunction_Type.tp_vectorcall`.
-    unsafe { v16_fn_stock_vectorcall() }
+    addr_to_vc(STOCK_FN_VC.load(Ordering::Acquire))
 }
 
 #[inline]
-pub fn fn_set_vectorcall(func: *mut PyObj, vc: VectorcallFn) {
+pub fn fn_bind_vectorcall(func: *mut PyObj, expected: VectorcallFn, desired: VectorcallFn) -> bool {
     assert_unlocked();
-    // SAFETY: Caller passes a valid `PyFunctionObject*` outside any `V16Mutex`.
-    unsafe { v16_fn_set_vectorcall(func, vc) };
+    // SAFETY: Caller passes a valid `PyFunctionObject*` outside any `V16Mutex`; binds strictly via
+    // `PyFunction_SetVectorcall` after checking `expected` (atomic under GIL; callers on 3.15t
+    // restrict this to initial `stock -> hook` attachment and never call it to restore).
+    unsafe { v16_fn_bind_vectorcall(func, expected, desired) == 1 }
 }
 
 /// Owned snapshot of a `PyFunctionObject`'s core fields captured under critical section.
@@ -1096,12 +1200,70 @@ pub fn watch_dict(watcher_id: i32, dict: *mut PyObj) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::local_idx;
+    use super::*;
 
     #[test]
     fn local_idx_checked_bounds() {
         assert_eq!(local_idx(0), Ok(0));
         assert_eq!(local_idx(u32::from(u16::MAX)), Ok(u16::MAX));
         assert!(local_idx(u32::from(u16::MAX) + 1).is_err());
+    }
+
+    #[test]
+    fn stock_vc_retries_after_failure() {
+        let slot = AtomicUsize::new(0);
+        let init = Mutex::new(());
+        let probing = Cell::new(false);
+        let calls = Cell::new(0usize);
+        assert!(
+            resolve_stock_vc(&slot, &init, &probing, || {
+                calls.set(calls.get() + 1);
+                0
+            })
+            .is_none()
+        );
+        assert!(!probing.get());
+        let sentinel = 0x1234_usize;
+        let first = resolve_stock_vc(&slot, &init, &probing, || {
+            calls.set(calls.get() + 1);
+            sentinel
+        });
+        assert_eq!(first.map(|p| p as usize), Some(sentinel));
+        let second = resolve_stock_vc(&slot, &init, &probing, || {
+            calls.set(calls.get() + 1);
+            0x5678
+        });
+        assert_eq!(second.map(|p| p as usize), Some(sentinel));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn stock_vc_reentry_fails_closed() {
+        let slot = AtomicUsize::new(0);
+        let init = Mutex::new(());
+        let probing = Cell::new(false);
+        let reentered = Cell::new(false);
+        let sentinel = 0x2468_usize;
+        let got = resolve_stock_vc(&slot, &init, &probing, || {
+            reentered.set(true);
+            assert!(resolve_stock_vc(&slot, &init, &probing, || 0x9999).is_none());
+            sentinel
+        });
+        assert!(reentered.get());
+        assert!(!probing.get());
+        assert_eq!(got.map(|p| p as usize), Some(sentinel));
+    }
+
+    #[test]
+    fn stock_vc_contended_fails_closed() {
+        let slot = AtomicUsize::new(0);
+        let init = Mutex::new(());
+        let probing = Cell::new(false);
+        let held = init.lock().unwrap();
+        assert!(resolve_stock_vc(&slot, &init, &probing, || 0x9999).is_none());
+        drop(held);
+        assert_eq!(slot.load(Ordering::Acquire), 0);
+        let got = resolve_stock_vc(&slot, &init, &probing, || 0x4321);
+        assert_eq!(got.map(|p| p as usize), Some(0x4321));
     }
 }
