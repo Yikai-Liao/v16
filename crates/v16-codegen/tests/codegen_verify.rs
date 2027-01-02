@@ -52,8 +52,6 @@ fn assert_matches_ref(g: &PrimGraph, args: &[Val], step_limit: usize) {
         eval_breaker_ptr: &eb,
         clean_eval_breaker: 0,
         libm_table: &tbl,
-        guard_ptr: std::ptr::null(),
-        guard_expected: 0,
     };
     let (st, bits) = run_host(g, args, &rt);
     match eval_reference(g, args, step_limit) {
@@ -458,8 +456,6 @@ fn int_ops_edges_dual_isa() {
         eval_breaker_ptr: &eb,
         clean_eval_breaker: 0,
         libm_table: &tbl,
-        guard_ptr: std::ptr::null(),
-        guard_expected: 0,
     };
     let check_all_2 = |g: &PrimGraph, rhs_vals: &[i64]| {
         let host_art = compile_dual_host(g);
@@ -540,8 +536,6 @@ fn exhaustive_f64_libm_and_conv_edge_cases() {
         eval_breaker_ptr: &eb,
         clean_eval_breaker: 0,
         libm_table: &tbl,
-        guard_ptr: std::ptr::null(),
-        guard_expected: 0,
     };
     let chk = |g: &PrimGraph, cases: &[Vec<Val>]| {
         let host_art = compile_dual_host(g);
@@ -971,22 +965,12 @@ fn multiblock_cfg_fib_gcd_loop_swap() {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static TRIP_BREAKER: AtomicUsize = AtomicUsize::new(0);
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-static TRIP_GUARD: AtomicUsize = AtomicUsize::new(0x1111);
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static TRIP_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 extern "C" fn trip_sin(x: f64) -> f64 {
     let n = TRIP_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 5 {
         TRIP_BREAKER.store(1, Ordering::Relaxed);
-    }
-    x.sin()
-}
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-extern "C" fn trip_guard_sin(x: f64) -> f64 {
-    let n = TRIP_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    if n == 5 {
-        TRIP_GUARD.store(0x2222, Ordering::Relaxed);
     }
     x.sin()
 }
@@ -1045,10 +1029,7 @@ fn safepoint_poll_exits_mid_loop() {
         eval_breaker_ptr: TRIP_BREAKER.as_ptr(),
         clean_eval_breaker: 0,
         libm_table: &tbl_ok,
-        guard_ptr: TRIP_GUARD.as_ptr(),
-        guard_expected: 0x1111,
     };
-    TRIP_GUARD.store(0x1111, Ordering::Relaxed);
     let (st_ok, bits_ok) = run_host(&g, &[Val::I64(20)], &rt_ok);
     assert_eq!(st_ok, STATUS_OK);
     assert_eq!(
@@ -1068,28 +1049,9 @@ fn safepoint_poll_exits_mid_loop() {
         eval_breaker_ptr: TRIP_BREAKER.as_ptr(),
         clean_eval_breaker: 0,
         libm_table: &tbl_trip,
-        guard_ptr: std::ptr::null(),
-        guard_expected: 0,
     };
     let (st_sp, _) = run_host(&g, &[Val::I64(1000)], &rt_trip);
     assert_eq!(st_sp, STATUS_SAFEPOINT);
-    assert_eq!(TRIP_COUNT.load(Ordering::Relaxed), 5);
-
-    // Tripping optional guard_ptr mid-loop also returns STATUS_SAFEPOINT at iteration 6!
-    TRIP_BREAKER.store(0, Ordering::Relaxed);
-    TRIP_GUARD.store(0x1111, Ordering::Relaxed);
-    TRIP_COUNT.store(0, Ordering::Relaxed);
-    let mut tbl_gtrip = LibmTable::default();
-    tbl_gtrip.math1[Math1::Sin as usize] = trip_guard_sin;
-    let rt_gtrip = JitRuntime {
-        eval_breaker_ptr: TRIP_BREAKER.as_ptr(),
-        clean_eval_breaker: 0,
-        libm_table: &tbl_gtrip,
-        guard_ptr: TRIP_GUARD.as_ptr(),
-        guard_expected: 0x1111,
-    };
-    let (st_gsp, _) = run_host(&g, &[Val::I64(1000)], &rt_gtrip);
-    assert_eq!(st_gsp, STATUS_SAFEPOINT);
     assert_eq!(TRIP_COUNT.load(Ordering::Relaxed), 5);
 }
 
@@ -1351,8 +1313,6 @@ fn callee_saved_canary_and_sp_align() {
         eval_breaker_ptr: &eb,
         clean_eval_breaker: 0,
         libm_table: &tbl,
-        guard_ptr: std::ptr::null(),
-        guard_expected: 0,
     };
     let (mut out_bits, mut bad) = (0u64, 99u64);
     // SAFETY: Wrapper obeys SysV ABI and both `jit` and `wrap` remain live.
@@ -1553,8 +1513,6 @@ fn check_opt_parity(
         eval_breaker_ptr: &eb,
         clean_eval_breaker: 0,
         libm_table: &tbl,
-        guard_ptr: std::ptr::null(),
-        guard_expected: 0,
     };
     let raw: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
     let mut out_bits = 0xDEAD_BEEF_CAFE_BABEu64;
@@ -1594,13 +1552,7 @@ proptest! {
         let unit = pool.allocate(host_art.code(), host_art.prologue_cfi().cloned(), None).expect("seal");
         let eb = 0usize;
         let tbl = LibmTable::default();
-        let rt = JitRuntime {
-            eval_breaker_ptr: &eb,
-            clean_eval_breaker: 0,
-            libm_table: &tbl,
-            guard_ptr: std::ptr::null(),
-            guard_expected: 0,
-        };
+        let rt = JitRuntime { eval_breaker_ptr: &eb, clean_eval_breaker: 0, libm_table: &tbl };
         let raw: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
         let mut out_bits = 0xDEAD_BEEF_CAFE_BABEu64;
         // SAFETY: `unit` remains live and compiled code obeys the declared C ABI.
@@ -2369,8 +2321,6 @@ fn run_host_multi(g: &PrimGraph, args: &[Val], out_len: usize) -> (i32, Vec<u64>
         eval_breaker_ptr: &eb,
         clean_eval_breaker: 0,
         libm_table: &tbl,
-        guard_ptr: std::ptr::null(),
-        guard_expected: 0,
     };
     let host_art = compile_dual_host(g);
     let pool = CodePool::new();

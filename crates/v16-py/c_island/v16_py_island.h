@@ -89,8 +89,6 @@ typedef struct V16JitRuntime {
     const uintptr_t *eval_breaker_ptr;
     uintptr_t        clean_eval_breaker;
     const void      *libm_table;
-    const uintptr_t *guard_ptr;
-    uintptr_t        guard_expected;
 } V16JitRuntime;
 
 #define V16_SCALAR_OTHER 0u

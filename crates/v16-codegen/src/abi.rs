@@ -97,15 +97,11 @@ pub struct JitRuntime {
     pub eval_breaker_ptr: *const usize,
     pub clean_eval_breaker: usize,
     pub libm_table: *const LibmTable,
-    pub guard_ptr: *const usize,
-    pub guard_expected: usize,
 }
 
 pub(crate) const RT_EVAL_BREAKER_PTR_OFF: i32 = offset_of!(JitRuntime, eval_breaker_ptr) as i32;
 pub(crate) const RT_CLEAN_EVAL_BREAKER_OFF: i32 = offset_of!(JitRuntime, clean_eval_breaker) as i32;
 pub(crate) const RT_LIBM_TABLE_OFF: i32 = offset_of!(JitRuntime, libm_table) as i32;
-pub(crate) const RT_GUARD_PTR_OFF: i32 = offset_of!(JitRuntime, guard_ptr) as i32;
-pub(crate) const RT_GUARD_EXPECTED_OFF: i32 = offset_of!(JitRuntime, guard_expected) as i32;
 
 pub(crate) const fn libm1_offset(func: Math1) -> i32 {
     const {

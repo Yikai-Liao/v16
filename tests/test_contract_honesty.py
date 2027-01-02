@@ -1261,6 +1261,7 @@ class TestContractHonesty(unittest.TestCase):
             # First-seen functions across durations crossing MAX_UNSUPPORTED_MISSES (4) must
             # stay retryable with bounded lift attempts while MathSub remains installed.
             for cname, fn, args, reps, sub_want, _ in cold_cases:
+                pre_info = _V16.inspect(fn)
                 lifts_before = _V16.stats()["lift_attempts"]
                 for _ in range(reps):
                     self.assertEqual(fn(*args), sub_want, cname)
@@ -1271,6 +1272,15 @@ class TestContractHonesty(unittest.TestCase):
                     f"{cname} repeated lifts under persistent MathSub: {lifts_delta}",
                 )
                 cinfo = _V16.inspect(fn)
+                assert_counter_deltas(
+                    self,
+                    pre_info,
+                    cinfo,
+                    native_ok_returns=0,
+                    stock_fallbacks=reps,
+                    deopt_exits=0,
+                    label=f"{cname}_retry_batch",
+                )
                 self.assertIs(
                     cinfo["compiled"],
                     False,
@@ -1307,7 +1317,8 @@ class TestContractHonesty(unittest.TestCase):
                 label=f"{cname}_recover",
             )
 
-        # Mid-call class flip on 3.15t must observe MathSub via guard_ptr inside SafepointPoll.
+        # Mid-call class flip on 3.15t exits via SafepointPoll (object_set_class raises
+        # eval_breaker 0x20/0x40 in CPython 3.15t) + post-call is_exact_module check.
         if is_ft:
             lo = sum(math.sqrt(i + 1.0) + math.hypot(i, 0.5) for i in range(32))
             hi = sum(123.0 + 124.0 for _ in range(32))
@@ -1334,23 +1345,33 @@ class TestContractHonesty(unittest.TestCase):
 
             def stop_math() -> None:
                 started.wait(timeout=2.0)
-                time.sleep(0.005)
+                time.sleep(0.002)
                 math.__class__ = MathStop
 
             st = threading.Thread(target=stop_math)
             st.start()
             try:
                 started.set()
-                iters = loop_while(50_000_000)
-                self.assertLess(iters, 50_000_000, "guard_ptr failed to interrupt math while-loop")
+                iters = loop_while(20_000_000)
+                self.assertEqual(iters, 0, f"MathStop did not abort math while-loop: {iters}")
             finally:
                 st.join(timeout=2.0)
                 math.__class__ = orig_cls
             lw_post = _V16.inspect(loop_while)
+            assert_counter_deltas(
+                self,
+                lw_pre,
+                lw_post,
+                native_ok_returns=0,
+                stock_fallbacks=1,
+                deopt_exits=0,
+                label="math_while_stw_fallback",
+            )
             self.assertGreaterEqual(
-                lw_post["stock_fallbacks"] - lw_pre["stock_fallbacks"],
+                lw_post["compile_metrics"]["cutpoint_hits"]
+                - lw_pre["compile_metrics"]["cutpoint_hits"],
                 1,
-                f"loop_while did not fall back on MathStop: pre={lw_pre} post={lw_post}",
+                f"loop_while exited without SafepointPoll cutpoint: pre={lw_pre} post={lw_post}",
             )
 
         # Stock semantics control (5d07f63 does not lower direct `from math import sqrt` aliases;

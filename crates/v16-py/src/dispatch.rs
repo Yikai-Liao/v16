@@ -427,12 +427,10 @@ fn apply_vectorcalls(updates: impl IntoIterator<Item = (usize, VectorcallFn)>) {
 pub fn init() {
     const {
         assert!(
-            std::mem::size_of::<JitRuntime>() == 40
+            std::mem::size_of::<JitRuntime>() == 24
                 && std::mem::offset_of!(JitRuntime, eval_breaker_ptr) == 0
                 && std::mem::offset_of!(JitRuntime, clean_eval_breaker) == 8
                 && std::mem::offset_of!(JitRuntime, libm_table) == 16
-                && std::mem::offset_of!(JitRuntime, guard_ptr) == 24
-                && std::mem::offset_of!(JitRuntime, guard_expected) == 32
                 && std::mem::size_of::<AtomicU64>() == 8
         );
     }
@@ -1633,6 +1631,7 @@ fn dispatch_slow(
             (None, None, island::fn_stock_vectorcall(), false)
         }
     };
+    let was_found = found.is_some();
     let (comp, counters) = match (found, compile_args) {
         (Some(pair), _) => pair,
         (None, Some((s, ep, flight))) => {
@@ -1656,9 +1655,16 @@ fn dispatch_slow(
         .uses_math_attr
         .then(|| eng.canon.get().and_then(|c| c.math_mod.as_ref()))
         .flatten();
-    if comp.uses_math_attr && !math_guard_mod.is_some_and(|m| island::is_exact_module(m.bind(py))) {
-        counters.inc(C_FALLBACK);
-        return cf.call_orig(orig_vc);
+    if comp.uses_math_attr {
+        let ok = if is_gil() && was_found {
+            math_exact
+        } else {
+            math_guard_mod.is_some_and(|m| island::is_exact_module(m.bind(py)))
+        };
+        if !ok {
+            counters.inc(C_FALLBACK);
+            return cf.call_orig(orig_vc);
+        }
     }
 
     let guard = comp.unit.guard();
@@ -1705,17 +1711,10 @@ fn dispatch_slow(
     let (eb_ptr, clean_val) = eb_snap
         .as_ref()
         .map_or((ptr::null(), 0), |s| (s.ptr(), s.clean()));
-    // `eng.canon` holds a permanent strong ref to `math_mod` across the entire native call.
-    let (guard_ptr, guard_expected) = match math_guard_mod {
-        Some(m) if !is_gil() => island::module_type_guard(m),
-        _ => (ptr::null(), 0),
-    };
     let rt = JitRuntime {
         eval_breaker_ptr: eb_ptr,
         clean_eval_breaker: clean_val,
         libm_table: &raw const eng.libm_table,
-        guard_ptr,
-        guard_expected,
     };
     let mut stack_out = [0u64; 8];
     let mut heap_out;
@@ -1742,7 +1741,7 @@ fn dispatch_slow(
     } else {
         raw_status
     };
-    let math_ok = math_guard_mod.is_none_or(|m| island::is_exact_module(m.bind(py)));
+    let math_ok = is_gil() || math_guard_mod.is_none_or(|m| island::is_exact_module(m.bind(py)));
     if status == STATUS_OK && math_ok {
         counters.inc(C_NATIVE);
         let res = box_result(out_slice, &comp.ret_kind);
