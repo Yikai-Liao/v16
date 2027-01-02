@@ -367,11 +367,19 @@ def _run_guard_root(root: Path) -> tuple[int, dict]:
 
 
 def _run_guard_diff(
-    repo: Path, base: str, head: str, *, mode: str = "--check-diff", approval: str | None = None,
+    repo: Path,
+    base: str,
+    head: str,
+    *,
+    mode: str = "--check-diff",
+    approval: str | None = None,
+    consumer_merged_sha: str | None = None,
 ) -> tuple[int, dict]:
     cmd = [sys.executable, str(GUARD_SCRIPT), "--git-dir", str(repo), mode, "--base", base, "--head", head, "--json"]
     if approval is not None:
         cmd.extend(["--trusted-governance", approval])
+    if consumer_merged_sha is not None:
+        cmd.extend(["--consumer-merged-sha", consumer_merged_sha])
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -2165,7 +2173,7 @@ def _check_sloc_council_diagnostics() -> int:
 
 
 def _check_sloc_council(tmp: Path) -> int:
-    from governance_probe import OUTCOME_LABEL, _run_workflow, check_adapters
+    from governance_probe import LABEL, OUTCOME_LABEL, _run_workflow, check_adapters
 
     repo = tmp / "sloc_council"
     _init_git_repo(repo)
@@ -2806,8 +2814,27 @@ def _check_sloc_council(tmp: Path) -> int:
     )
     cq_mods = json.loads(cq_proc.stdout) if cq_proc.returncode == 0 else {}
     if cq_proc.returncode != 0 or cq_mods.get("v16-py/c_island") != 7:
-        raise AssertionError(f"MISS [c-quote-parity]: rc={cq_proc.returncode} out={cq_proc.stdout!r} err={cq_proc.stderr!r}")
-    print("PASS [c-quote-parity] -> v16-py/c_island=7")
+        raise AssertionError(f"MISS [c-quote-parity/git]: rc={cq_proc.returncode} out={cq_proc.stdout!r} err={cq_proc.stderr!r}")
+    # Workspace --sloc --json must agree identically with --measure-git-sloc on char/string quotes (LWYFP).
+    cq_ws = tmp / "c_quote_ws"
+    cq_ws_files = dict(CLEAN_FILES)
+    cq_ws_files["policy.toml"] = CLEAN_POLICY.replace(
+        'core = ["crates/*/src/**/*.rs"]',
+        'core = ["crates/*/src/**/*.rs", "crates/*/c_island/**/*.c", "crates/*/c_island/**/*.h"]',
+    )
+    cq_ws_files["crates/v16-py/c_island/v16_py_island.h"] = "int v16_q(void);\n"
+    cq_ws_files["crates/v16-py/c_island/py315.c"] = (
+        'int v16_q(void) {\nchar q = \'"\';\n(void)q;\nconst char *s = "/*";\nreturn _Py_X(s);\n}\n'
+    )
+    _write_tree(cq_ws, cq_ws_files)
+    cq_ws_proc = subprocess.run(
+        [sys.executable, str(GUARD_SCRIPT), "--root", str(cq_ws), "--sloc", "--json"],
+        capture_output=True, text=True, check=False,
+    )
+    cq_ws_json = json.loads(cq_ws_proc.stdout) if cq_ws_proc.stdout.strip() else {}
+    if cq_ws_json.get("c_island_code") != 7:
+        raise AssertionError(f"MISS [c-quote-parity/ws]: rc={cq_ws_proc.returncode} c_island_code={cq_ws_json.get('c_island_code')!r}")
+    print("PASS [c-quote-parity] -> git=7, ws=7")
     passed += 1
 
     # Duplicate JSON key in bench/ratchet.json rejected by _json_loads_strict.
@@ -2855,7 +2882,7 @@ def _check_sloc_council(tmp: Path) -> int:
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "test: settle unused Grant on headroom-ordinary")
     sh_ord_head = _git(repo, "rev-parse", "HEAD")
-    rc_sho, rep_sho = _run_guard_diff(repo, hr_ord, sh_ord_head, approval="approved")
+    rc_sho, rep_sho = _run_guard_diff(repo, hr_ord, sh_ord_head, approval="approved", consumer_merged_sha=hr_ord)
     if rc_sho != 0 or not rep_sho.get("ok"):
         raise AssertionError(f"FALSE POSITIVE [settle-headroom-ordinary-ok]: rc={rc_sho} rep={rep_sho}")
     _git(repo, "checkout", "-q", "-B", "settle-hr-bad", hr_bad)
@@ -2863,7 +2890,7 @@ def _check_sloc_council(tmp: Path) -> int:
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "test: settle over-cap consumer that grew IR")
     sh_bad_head = _git(repo, "rev-parse", "HEAD")
-    rc_shb, rep_shb = _run_guard_diff(repo, hr_bad, sh_bad_head, approval="approved")
+    rc_shb, rep_shb = _run_guard_diff(repo, hr_bad, sh_bad_head, approval="approved", consumer_merged_sha=hr_bad)
     if rc_shb == 0 or not any("grew ungranted module v16-ir" in str(x) for x in rep_shb.get("violations", [])):
         raise AssertionError(f"MISS [settle-headroom-overcap-rejected]: rc={rc_shb} rep={rep_shb}")
     # LWFWi: intervening IR cap tighten (200->185) after unused below-cap merge (345 py, 190 ir) must still settle.
@@ -2885,7 +2912,7 @@ def _check_sloc_council(tmp: Path) -> int:
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "test: settle unused Grant after IR tighten")
     sht_head = _git(repo, "rev-parse", "HEAD")
-    rc_sht, rep_sht = _run_guard_diff(repo, hr_tight_base, sht_head, approval="approved")
+    rc_sht, rep_sht = _run_guard_diff(repo, hr_tight_base, sht_head, approval="approved", consumer_merged_sha=hr_ord)
     if rc_sht != 0 or not rep_sht.get("ok"):
         raise AssertionError(f"FALSE POSITIVE [settle-after-ungranted-tighten]: rc={rc_sht} rep={rep_sht}")
     print("PASS [settle-headroom-unused-and-overcap] -> below-cap (+tighten) settles, over-cap+IR-growth blocked")
@@ -2927,26 +2954,30 @@ def _check_sloc_council(tmp: Path) -> int:
     _git(repo, "commit", "-qm", "test: later main 410 after 380 consumer")
     grew_after_380 = _git(repo, "rev-parse", "HEAD")
 
-    for st_name, s_base, edits, approval, want_tag in (
-        ("settlement-burns-slack-ok", consumer_410, settle_doc(410, 410, consumer_410), "approved", None),
-        ("settlement-after-shrink-350-ok", shrunk_after_410, settle_doc(350, 410, consumer_410), "approved", None),
-        ("settlement-after-shrink-410-rejected", shrunk_after_410, settle_doc(410, 410, consumer_410), "approved", "[ratchet]"),
-        ("settlement-after-growth-380-ok", grew_after_380, settle_doc(380, 380, consumer_380), "approved", None),
-        ("settlement-after-growth-410-rejected", grew_after_380, settle_doc(410, 380, consumer_380), "approved", "[ratchet]"),
-        ("settlement-inflated-actual-rejected", consumer_410, settle_doc(440, 440, consumer_410), "approved", "[ratchet]"),
-        ("settlement-keeps-slack-rejected", consumer_410, settle_doc(450, 410, consumer_410), "approved", "[ratchet]"),
-        ("settlement-below-from-keeps-from-ok", consumer_340, settle_doc(350, 340, consumer_340), "approved", None),
-        ("settlement-non-ancestor-rejected", grant_base, settle_doc(410, 410, consumer_410), "approved", "[ratchet]"),
-        ("settlement-wrong-pr-rejected", consumer_410, settle_doc(410, 410, consumer_410, consumer_pr=7), "approved", "[ratchet]"),
-        ("settlement-missing-receipt-rejected", consumer_410, settle_doc(410, 410, consumer_410, outcome_receipts=[]), "approved", "[ratchet]"),
-        ("settlement-unapproved-rejected", consumer_410, settle_doc(410, 410, consumer_410), "unapproved", "[ratchet]"),
+    for st_name, s_base, edits, approval, cm_sha, want_tag in (
+        ("settlement-burns-slack-ok", consumer_410, settle_doc(410, 410, consumer_410), "approved", consumer_410, None),
+        ("settlement-after-shrink-350-ok", shrunk_after_410, settle_doc(350, 410, consumer_410), "approved", consumer_410, None),
+        ("settlement-after-shrink-410-rejected", shrunk_after_410, settle_doc(410, 410, consumer_410), "approved", consumer_410, "[ratchet]"),
+        ("settlement-after-growth-380-ok", grew_after_380, settle_doc(380, 380, consumer_380), "approved", consumer_380, None),
+        ("settlement-after-growth-410-rejected", grew_after_380, settle_doc(410, 380, consumer_380), "approved", consumer_380, "[ratchet]"),
+        # LWYFL: cap stays at 410 while reported actual_sloc is 430 (in [0, 450]) -> must hit count-equality check.
+        ("settlement-inflated-actual-rejected", consumer_410, settle_doc(410, 430, consumer_410), "approved", consumer_410, "430 != git-measured 410"),
+        ("settlement-keeps-slack-rejected", consumer_410, settle_doc(450, 410, consumer_410), "approved", consumer_410, "[ratchet]"),
+        ("settlement-below-from-keeps-from-ok", consumer_340, settle_doc(350, 340, consumer_340), "approved", consumer_340, None),
+        ("settlement-non-ancestor-rejected", grant_base, settle_doc(410, 410, consumer_410), "approved", consumer_410, "[ratchet]"),
+        ("settlement-grant-pub-commit-rejected", consumer_410, settle_doc(350, 0, grant_base), "approved", "unmerged", "is not merged"),
+        ("settlement-unrelated-ancestor-rejected", consumer_410, settle_doc(410, 0, grant_base), "approved", consumer_410, "!= verified consumer PR #42 merge commit"),
+        ("settlement-missing-verified-sha-rejected", consumer_410, settle_doc(410, 410, consumer_410), "approved", None, "requires verified --consumer-merged-sha"),
+        ("settlement-wrong-pr-rejected", consumer_410, settle_doc(410, 410, consumer_410, consumer_pr=7), "approved", consumer_410, "[ratchet]"),
+        ("settlement-missing-receipt-rejected", consumer_410, settle_doc(410, 410, consumer_410, outcome_receipts=[]), "approved", consumer_410, "[ratchet]"),
+        ("settlement-unapproved-rejected", consumer_410, settle_doc(410, 410, consumer_410), "unapproved", consumer_410, "[ratchet]"),
     ):
         _git(repo, "checkout", "-q", "-B", st_name, s_base)
         _write_tree(repo, edits)
         _git(repo, "add", "-A")
         _git(repo, "commit", "-qm", f"test: {st_name}")
         st_head = _git(repo, "rev-parse", "HEAD")
-        rc, rep = _run_guard_diff(repo, s_base, st_head, approval=approval)
+        rc, rep = _run_guard_diff(repo, s_base, st_head, approval=approval, consumer_merged_sha=cm_sha)
         if want_tag is None:
             if rc != 0 or not rep.get("ok"):
                 raise AssertionError(f"FALSE POSITIVE [{st_name}]: rc={rc} rep={rep}")
@@ -2954,6 +2985,37 @@ def _check_sloc_council(tmp: Path) -> int:
             raise AssertionError(f"MISS [{st_name}]: want={want_tag} rc={rc} rep={rep}")
         print(f"PASS [{st_name}] -> {want_tag or 'allowed'}")
         passed += 1
+    # LWYFH: workflow end-to-end rejects settling Grant publication commit / open PR #42, accepts real merge after intervening commits.
+    _git(repo, "checkout", "-q", "-B", "wf-settle-grant-pub", grant_base)
+    _write_tree(repo, settle_doc(350, 0, grant_base))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: settle grant publication commit")
+    wf_st_pub = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/pull/1/head", wf_st_pub)
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        rc_wf_pub, out_wf_pub = _run_workflow(
+            repo, grant_base, wf_st_pub, Path(scratch),
+            action="labeled", label=LABEL, live=True, pr_number=1,
+            consumer_pull={"merged": False, "merge_commit_sha": None},
+        )
+    if rc_wf_pub == 0 or "is not merged" not in out_wf_pub:
+        raise AssertionError(f"MISS [wf-settle-open-consumer-rejected]: rc={rc_wf_pub} out={out_wf_pub}")
+    _git(repo, "checkout", "-q", "-B", "wf-settle-real-merge", shrunk_after_410)
+    _write_tree(repo, settle_doc(350, 410, consumer_410))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "test: settle real consumer_410 after shrink")
+    wf_st_ok = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/pull/1/head", wf_st_ok)
+    with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+        rc_wf_ok, out_wf_ok = _run_workflow(
+            repo, shrunk_after_410, wf_st_ok, Path(scratch),
+            action="labeled", label=LABEL, live=True, pr_number=1,
+            consumer_pull={"merged": True, "merge_commit_sha": consumer_410},
+        )
+    if rc_wf_ok != 0:
+        raise AssertionError(f"FALSE POSITIVE [wf-settle-real-merge-ok]: rc={rc_wf_ok} out={out_wf_ok}")
+    print("PASS [wf-settle-consumer-binding] -> open consumer blocked, real merge accepted")
+    passed += 1
     return passed
 
 

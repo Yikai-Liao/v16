@@ -94,6 +94,30 @@ jobs:
           if sloc_proc.returncode != 0:
               sys.exit(f"BASE repo_guard --measure-git-sloc failed (rc={sloc_proc.returncode})")
           head_sloc_path.write_bytes(sloc_proc.stdout)
+          consumer_merged_arg = []
+          br_proc = subprocess.run(
+              ["git", "-C", str(scratch / "repo.git"), "show", f"{os.environ['BASE_SHA']}:bench/ratchet.json"],
+              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+          )
+          if br_proc.returncode == 0:
+              try:
+                  base_rj = json.loads(br_proc.stdout)
+              except json.JSONDecodeError:
+                  base_rj = {}
+              base_grant = base_rj.get("sloc_council") if isinstance(base_rj, dict) else None
+              c_pr = base_grant.get("consumer_pr") if isinstance(base_grant, dict) else None
+              if type(c_pr) is int and c_pr > 0:
+                  c_proc = subprocess.run(
+                      ["gh", "api", f"repos/{os.environ['REPO']}/pulls/{c_pr}"],
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                  )
+                  if c_proc.returncode == 0:
+                      c_meta = json.loads(c_proc.stdout)
+                      m_sha = c_meta.get("merge_commit_sha") if c_meta.get("merged") is True else None
+                      consumer_merged_arg = [
+                          "--consumer-merged-sha",
+                          m_sha if isinstance(m_sha, str) and m_sha else "unmerged",
+                      ]
           proc = subprocess.run([
               sys.executable, "-I", scratch / "repo_guard.py", "--git-dir", scratch / "repo.git", "--check-diff",
               "--base", os.environ["BASE_SHA"], "--head", os.environ["HEAD_SHA"],
@@ -101,6 +125,7 @@ jobs:
               "--pr-number", os.environ["PR_NUMBER"],
               "--council-outcome", outcome_approval,
               "--head-sloc-json", str(head_sloc_path),
+              *consumer_merged_arg,
               "--json",
           ], stdout=subprocess.PIPE)
           if proc.returncode not in (0, 1):

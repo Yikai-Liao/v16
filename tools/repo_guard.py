@@ -247,7 +247,9 @@ def compute_sloc(root: str, files: list[str], policy: dict, cache: dict[str, str
         if not (is_std or ic or ir):
             continue
         txt = _read(root, rel, cache)
-        clean_all = stripped[rel] = _strip_comments(txt, rel.endswith(".rs"))
+        clean_all = stripped[rel] = (
+            _strip_c_comments_only(txt) if rel.endswith((".c", ".h")) else _strip_comments(txt, rel.endswith(".rs"))
+        )
         phys = len(txt.splitlines())
         excl = 0
         if rel.endswith(".rs"):
@@ -866,6 +868,7 @@ def _validate_grant_settlement(
     paths_approved: bool,
     git_dir: str | None = None,
     mb: str | None = None,
+    consumer_merged_sha: str | None = None,
 ) -> str | None:
     if non_gov_paths:
         return f"settlement mixed with non-governance path(s): {non_gov_paths[0]}"
@@ -881,12 +884,38 @@ def _validate_grant_settlement(
     msha = st.get("merged_sha")
     if not isinstance(msha, str) or not _HEX_SHA_RE.fullmatch(msha):
         return f"settlement merged_sha {msha!r} must be lowercase hex SHA"
+    if consumer_merged_sha is None:
+        return f"settlement requires verified --consumer-merged-sha for consumer PR #{grant.get('consumer_pr')}"
+    if consumer_merged_sha == "unmerged":
+        return f"settlement consumer PR #{grant.get('consumer_pr')} is not merged"
+    if not _HEX_SHA_RE.fullmatch(consumer_merged_sha):
+        return f"settlement invalid --consumer-merged-sha {consumer_merged_sha!r}"
     measured: dict[str, int] | None = None
     mb_measured: dict[str, int] | None = None
     if git_dir is not None and mb is not None:
-        if not _is_git_ancestor(git_dir, msha, mb):
+        import subprocess
+
+        r_m = subprocess.run(
+            ["git", "-C", git_dir, "rev-parse", "--verify", f"{msha}^{{commit}}"],
+            capture_output=True, text=True, check=False,
+        )
+        r_c = subprocess.run(
+            ["git", "-C", git_dir, "rev-parse", "--verify", f"{consumer_merged_sha}^{{commit}}"],
+            capture_output=True, text=True, check=False,
+        )
+        if r_m.returncode != 0 or not r_m.stdout.strip():
+            return f"settlement merged_sha {msha!r} not found in repository"
+        if r_c.returncode != 0 or not r_c.stdout.strip():
+            return f"settlement consumer merge commit {consumer_merged_sha!r} not found in repository"
+        msha_full, c_full = r_m.stdout.strip(), r_c.stdout.strip()
+        if msha_full != c_full:
+            return (
+                f"settlement merged_sha {msha_full[:12]} != verified consumer PR "
+                f"#{grant.get('consumer_pr')} merge commit {c_full[:12]}"
+            )
+        if not _is_git_ancestor(git_dir, msha_full, mb):
             return f"settlement merged_sha {msha!r} is not an ancestor of merge-base {mb[:12]}"
-        measured, m_errs = _measure_module_sloc_from_git(git_dir, msha)
+        measured, m_errs = _measure_module_sloc_from_git(git_dir, msha_full)
         if m_errs:
             return f"settlement could not measure merged_sha {msha!r}: {m_errs[0]}"
         mb_measured, mb_errs = _measure_module_sloc_from_git(git_dir, mb)
@@ -2502,6 +2531,7 @@ def check_diff(
     pr_number: int | None = None,
     council_outcome_approved: bool = False,
     head_module_sloc: dict[str, int] | None = None,
+    consumer_merged_sha: str | None = None,
 ) -> dict:
     """Audit merge-base..head with v16.ratchet.v2 per-module caps, c_island whitelist, and two-stage Grants."""
     import ast
@@ -2734,6 +2764,7 @@ def check_diff(
                                 paths_approved=paths_approved,
                                 git_dir=git_dir,
                                 mb=mb,
+                                consumer_merged_sha=consumer_merged_sha,
                             )
                             if reason is not None:
                                 v.append(f"[ratchet] invalid Grant settlement ({reason})")
@@ -2949,6 +2980,7 @@ def main(argv: list[str] | None = None) -> int:
         "--pr-number": None,
         "--council-outcome": None,
         "--head-sloc-json": None,
+        "--consumer-merged-sha": None,
     }
     while i < len(av):
         if av[i] in opts:
@@ -3022,6 +3054,7 @@ def main(argv: list[str] | None = None) -> int:
             pr_number=pr_num,
             council_outcome_approved=outcome_approval == "approved",
             head_module_sloc=head_sloc_map,
+            consumer_merged_sha=opts["--consumer-merged-sha"],
         )
         if approval is not None:
             res["trusted_governance"] = approval

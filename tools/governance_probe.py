@@ -23,6 +23,7 @@ OUTCOME_LABEL = "council-outcome-audited"
 def _run_workflow(
     repo: Path, base: str, head: str, scratch: Path, *, action: str, label: str, live: bool, attempt: int = 1,
     api_error: str | None = None, pr_number: int = 1, live_labels_list: list[str] | None = None,
+    consumer_pull: dict[str, object] | None = None,
 ) -> tuple[int, str]:
     # BaseLoader keeps the YAML key 'on' a string. Exercise the real step and its event bindings.
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
@@ -60,6 +61,7 @@ endpoint=repos/fixture/repo/issues/{pr_number}/labels
 case "$*" in
     "api --paginate --slurp $endpoint") echo "$PAGES"; exit "$API_RC" ;;
     "api repos/fixture/repo/pulls/{pr_number}") echo "$PULL" ;;
+    "api repos/fixture/repo/pulls/42") echo "$CONSUMER_PULL" ;;
     "api -X DELETE $endpoint/trusted-bench-governance") touch "$RUNNER_TEMP/revoked" ;;
     "api -X DELETE $endpoint/council-outcome-audited") touch "$RUNNER_TEMP/revoked-outcome" ;;
     *) exit 2 ;;
@@ -94,6 +96,9 @@ esac
     if api_error in event:
         current[api_error] = {"draft": True, "state": "closed", "updated_at": "2027-01-01T00:01:00Z"}.get(api_error, "edited")
     env["PULL"] = json.dumps(current)
+    env["CONSUMER_PULL"] = json.dumps(
+        consumer_pull if consumer_pull is not None else {"merged": False, "merge_commit_sha": None}
+    )
     proc = subprocess.run(["bash", "-c", step["run"]], env=env, cwd=scratch, capture_output=True, text=True, timeout=30)
     if (scratch / "revoked").exists() != (LABEL in names and action == "synchronize"):
         raise AssertionError(f"wrong label revocation for {action}/{head}: {proc.stderr}")
