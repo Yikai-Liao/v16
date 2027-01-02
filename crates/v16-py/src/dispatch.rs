@@ -1001,7 +1001,7 @@ fn box_result(out_bits: &[u64], ret_kind: &RetKind) -> *mut PyObj {
 fn compile_to_artifact(
     py: Python<'_>,
     func: *mut PyObj,
-    resolve_types: impl FnOnce(usize) -> Result<Vec<ValType>, LiftErr>,
+    resolve_types: impl FnOnce(usize, usize) -> Result<Vec<ValType>, LiftErr>,
     arch: TargetArch,
     watch: Option<WatchFn>,
 ) -> Result<(LiftedFn, SigKey, CompiledArtifact, OptStats), LiftErr> {
@@ -1016,7 +1016,7 @@ fn compile_to_artifact(
         .as_ref()
         .and_then(|c| island::code_meta(py, c.as_ptr()))
         .ok_or_else(|| LiftErr::Structural("code_meta failed".into()))?;
-    let arg_types = resolve_types(meta.argcount())?;
+    let arg_types = resolve_types(meta.argcount(), meta.nfreevars())?;
     let mut lifted = lift_function(py, &fi, &meta, &arg_types, ensure_canon(py), watch)?;
     let opt = optimize_graph(&mut lifted.graph);
     lifted.guards_in_loop = guards_in_loops(&lifted.graph) as u64;
@@ -1025,14 +1025,33 @@ fn compile_to_artifact(
 }
 
 fn infer_sample_arg_types(
+    func: *mut PyObj,
     sample_args: Option<&Bound<'_, PyTuple>>,
     argcount: usize,
+    nfreevars: usize,
 ) -> Result<Vec<ValType>, LiftErr> {
+    let total = argcount
+        .checked_add(nfreevars)
+        .ok_or_else(|| LiftErr::Structural("signature arity overflow".into()))?;
     let Some(tup) = sample_args.filter(|t| !t.is_empty()) else {
-        return Ok(vec![ValType::I64; argcount]);
+        return Ok(vec![ValType::I64; total]);
     };
     if tup.len() != argcount {
         return Err(LiftErr::Structural("sample_args length mismatch".into()));
+    }
+    if nfreevars > 0 {
+        let raw_args: Vec<_> = tup.iter().map(|o| o.as_ptr()).collect();
+        let (mut raw, mut tags) = (vec![0u64; total], vec![0u8; total]);
+        let (st, written) =
+            island::enter_closure(func, raw_args.as_ptr(), argcount, &mut raw, &mut tags);
+        if st != island::ENTER_OK || written != total {
+            return Err(LiftErr::Structural(
+                "closure sample_args require live scalar cells".into(),
+            ));
+        }
+        return SigKey::from_tags(&tags[..total])
+            .map(|k| k.to_vec())
+            .ok_or_else(|| LiftErr::Structural("bad closure arg or cell tag".into()));
     }
     tup.iter()
         .enumerate()
@@ -1080,7 +1099,7 @@ pub(crate) fn compile_dry_run<'py>(
     match compile_to_artifact(
         py,
         func_ptr,
-        |n| infer_sample_arg_types(sample_args, n),
+        |n, f| infer_sample_arg_types(func_ptr, sample_args, n, f),
         target,
         None,
     ) {
@@ -1130,7 +1149,7 @@ pub(crate) fn dry_run<'py>(
     let (_, _, art, _) = compile_to_artifact(
         py,
         require_py_func(func)?,
-        |n| Ok(vec![ValType::I64; n]),
+        |n, f| Ok(vec![ValType::I64; n + f]),
         target,
         None,
     )
@@ -1295,7 +1314,7 @@ fn build_compiled(
     let (lifted, sig, art, opt) = compile_to_artifact(
         py,
         f,
-        |n| Ok(sig.map_or_else(|| vec![ValType::I64; n], |s| s.to_vec())),
+        |n, fr| Ok(sig.map_or_else(|| vec![ValType::I64; n + fr], |s| s.to_vec())),
         arch,
         Some(watch_dict_key),
     )
@@ -1630,6 +1649,7 @@ fn dispatch_slow(
         && !pub_h.is_retired()
         && !explicit
         && nargs <= 32
+        && usize::from(comp.sig.arity) == nargs
         && ret_types.len() <= 8
         && no_forced_deopt
     {
@@ -1702,6 +1722,31 @@ fn dispatch_slow(
     }
 }
 
+fn dispatch_closure(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -> *mut PyObj {
+    let (mut s_raw, mut s_tags) = ([0u64; 32], [0u8; 32]);
+    let (st, total) = island::enter_closure(cf.func, cf.args, nargs, &mut s_raw, &mut s_tags);
+    if st == island::ENTER_TOO_SMALL && total <= usize::from(u16::MAX) {
+        let (mut h_raw, mut h_tags) = (vec![0u64; total], vec![0u8; total]);
+        let (st2, total2) = island::enter_closure(cf.func, cf.args, nargs, &mut h_raw, &mut h_tags);
+        let (sig, observed) = match st2 {
+            island::ENTER_OK if total2 <= h_raw.len() => {
+                (SigKey::from_tags(&h_tags[..total2]), false)
+            }
+            island::ENTER_OBSERVED => (None, true),
+            _ => (None, false),
+        };
+        let used = if sig.is_some() { &h_raw[..total2] } else { &[] };
+        return dispatch_slow(py, cf, sig, observed, used, nargs, explicit);
+    }
+    let (sig, observed) = match st {
+        island::ENTER_OK if total <= s_raw.len() => (SigKey::from_tags(&s_tags[..total]), false),
+        island::ENTER_OBSERVED => (None, true),
+        _ => (None, false),
+    };
+    let used = if sig.is_some() { &s_raw[..total] } else { &[] };
+    dispatch_slow(py, cf, sig, observed, used, nargs, explicit)
+}
+
 fn dispatch_wide(
     py: Python<'_>,
     cf: CallFrame,
@@ -1712,6 +1757,9 @@ fn dispatch_wide(
 ) -> *mut PyObj {
     let (sig, observed) = match island::enter_wide(cf.func, cf.args, raw, tags) {
         island::ENTER_OK => (SigKey::from_tags(tags), false),
+        island::ENTER_NOT_PLAIN if cf.kwnames.is_null() => {
+            return dispatch_closure(py, cf, nargs, explicit);
+        }
         island::ENTER_OBSERVED => (None, true),
         _ => (None, false),
     };
@@ -1749,6 +1797,7 @@ fn dispatch_enter(py: Python<'_>, cf: CallFrame, nargs: usize, explicit: bool) -
                 }),
                 false,
             ),
+            island::ENTER_NOT_PLAIN => return dispatch_closure(py, cf, nargs, explicit),
             island::ENTER_OBSERVED => (None, true),
             _ => (None, false),
         }
@@ -2099,7 +2148,8 @@ fn default_i64_sig(py: Python<'_>, func: *mut PyObj) -> Option<SigKey> {
         .code
         .as_ref()
         .and_then(|c| island::code_meta(py, c.as_ptr()))?;
-    Some(SigKey::from_types(&vec![ValType::I64; meta.argcount()]))
+    let total = meta.argcount().checked_add(meta.nfreevars())?;
+    Some(SigKey::from_types(&vec![ValType::I64; total]))
 }
 
 fn compile_raw(py: Python<'_>, func: *mut PyObj) -> bool {

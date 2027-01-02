@@ -752,6 +752,98 @@ class TestFreeThreadedRaces(unittest.TestCase):
         finally:
             if hasattr(builtins, bname):
                 delattr(builtins, bname)
+    def test_closure_cell_race_315t(self) -> None:
+        """Concurrent nonlocal writes, deletes, and type swaps stay memory-safe on 3.15t."""
+        _V16.enable(warmup=1)
+        x: Any = 10
+        y: Any = 20
+
+        def read_cells(a: int) -> Any:
+            b = a + 1
+            return b + x + y
+
+        def set_x(v: Any) -> None:
+            nonlocal x
+            x = v
+
+        def del_x() -> None:
+            nonlocal x
+            del x
+
+        def set_y(v: Any) -> None:
+            nonlocal y
+            y = v
+
+        for _ in range(3):
+            self.assertEqual(read_cells(3), 34)
+        assert_native_witness(self, _V16.inspect(read_cells), min_calls=2, label="read_cells_warm")
+
+        x_vals: tuple[Any, ...] = (10, 20, -3, 2.5, "oops", 7)
+        y_vals: tuple[Any, ...] = (20, 5, True, 0.5)
+        valid_sums = {
+            xv + yv
+            for xv in x_vals
+            if not isinstance(xv, str)
+            for yv in y_vals
+        }
+        bar = threading.Barrier(6)
+        errors: list[BaseException] = []
+        err_lock = threading.Lock()
+        rounds = 300
+
+        def record_err(exc: BaseException) -> None:
+            with err_lock:
+                errors.append(exc)
+
+        def reader(tid: int) -> None:
+            try:
+                bar.wait()
+                for i in range(rounds):
+                    arg = (tid + i) & 7
+                    try:
+                        got = read_cells(arg)
+                    except (TypeError, NameError):
+                        continue
+                    diff = got - (arg + 1)
+                    if diff not in valid_sums:
+                        raise AssertionError(f"torn/bad cell result: arg={arg} got={got} diff={diff}")
+            except Exception as exc:  # noqa: BLE001 - capture worker assertion/failure for main thread
+                record_err(exc)
+
+        def writer_x() -> None:
+            try:
+                bar.wait()
+                for i in range(rounds):
+                    if i % 7 == 0:
+                        del_x()
+                    else:
+                        set_x(x_vals[i % len(x_vals)])
+            except Exception as exc:  # noqa: BLE001 - capture worker failure for main thread
+                record_err(exc)
+
+        def writer_y() -> None:
+            try:
+                bar.wait()
+                for i in range(rounds):
+                    set_y(y_vals[i % len(y_vals)])
+            except Exception as exc:  # noqa: BLE001 - capture worker failure for main thread
+                record_err(exc)
+
+        threads = [
+            *(threading.Thread(target=reader, args=(tid,)) for tid in range(4)),
+            threading.Thread(target=writer_x),
+            threading.Thread(target=writer_y),
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(errors, [], f"concurrent closure cell errors: {errors}")
+
+        set_x(10)
+        set_y(20)
+        self.assertEqual(read_cells(3), 34)
+        self.assertEqual(_V16.inspect(read_cells)["deopt_exits"], 0)
 
 
 if __name__ == "__main__":

@@ -45,7 +45,8 @@ typedef enum V16CanonicalOp {
     V16_OP_UNARY_NEG, V16_OP_UNARY_INVERT, V16_OP_UNARY_NOT, V16_OP_COMPARE_OP, V16_OP_TO_BOOL,
     V16_OP_POP_JUMP_IF, V16_OP_POP_JUMP_NONE, V16_OP_JUMP, V16_OP_GET_ITER, V16_OP_FOR_ITER,
     V16_OP_POP_ITER, V16_OP_POP_TOP, V16_OP_PUSH_NULL, V16_OP_COPY, V16_OP_SWAP, V16_OP_CALL,
-    V16_OP_BUILD_TUPLE, V16_OP_RETURN_VALUE, V16_OP_UNSUPPORTED,
+    V16_OP_BUILD_TUPLE, V16_OP_RETURN_VALUE, V16_OP_COPY_FREE_VARS, V16_OP_LOAD_DEREF,
+    V16_OP_UNSUPPORTED,
 } V16CanonicalOp;
 
 typedef struct V16DecodedInstr {
@@ -54,7 +55,7 @@ typedef struct V16DecodedInstr {
 } V16DecodedInstr;
 
 typedef struct V16CodeMeta {
-    int32_t         argcount, kwonlyargcount, nlocals, flags;
+    int32_t         argcount, kwonlyargcount, nlocals, ncellvars, nfreevars, flags;
     size_t          code_len;
     const uint16_t *units;
     PyObject       *consts, *names;
@@ -107,6 +108,7 @@ typedef struct V16JitRuntime {
 #define V16_ENTER_OBSERVED  1u
 #define V16_ENTER_BAD_ARGS  2u
 #define V16_ENTER_NOT_PLAIN 3u
+#define V16_ENTER_TOO_SMALL 4u
 
 #define V16_FUNC_EV_CREATE      0u
 #define V16_FUNC_EV_DESTROY     1u
@@ -149,6 +151,10 @@ uint32_t v16_enter_fast(
 );
 uint32_t v16_enter_wide(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out
+);
+uint32_t v16_enter_closure(
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out,
+    size_t cap, size_t *total_out
 );
 int v16_eval_breaker_snapshot(const uintptr_t **eb_ptr, uint64_t *clean_val);
 uint32_t v16_unbox_scalar(PyObject *obj, uint64_t *bits);

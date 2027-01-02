@@ -1117,6 +1117,229 @@ class TestContractHonesty(unittest.TestCase):
                 label=f"{setter_name}/{fn.__name__}{args}/post",
             )
 
+    def test_closure_deref_live_mutations(self) -> None:
+        """LOAD_DEREF reads live cells across nonlocal mutation, del, and type changes."""
+        import sys
+
+        def make_box(init: Any) -> tuple[Any, Any, Any]:
+            cell = init
+
+            def read(a: int) -> Any:
+                b = a + 1
+                return b + cell
+
+            def set_val(v: Any) -> None:
+                nonlocal cell
+                cell = v
+
+            def del_val() -> None:
+                nonlocal cell
+                del cell
+
+            return read, set_val, del_val
+
+        read, set_val, del_val = make_box(10)
+        for _ in range(3):
+            self.assertEqual(read(4), 15)
+        i0 = _V16.inspect(read)
+        assert_native_witness(self, i0, min_calls=2, label="closure_int_init")
+        self.assertEqual(i0["entries"][0]["param_types"], ["i64", "i64"])
+
+        # Same scalar type mutation must not recompile or fall back.
+        set_val(25)
+        self.assertEqual(read(4), 30)
+        set_val(-5)
+        self.assertEqual(read(4), 0)
+        i1 = _V16.inspect(read)
+        assert_counter_deltas(
+            self, i0, i1, native_ok_returns=2, deopt_exits=0, stock_fallbacks=0, label="closure_nonlocal_int"
+        )
+        self.assertEqual(len(i1["entries"]), 1, i1["entries"])
+        self.assertEqual(i1["compile_metrics"]["recompile_epoch"], 0, i1["compile_metrics"])
+
+        # Polymorphic cell type changes (int -> float -> bool) stay native without deopts.
+        set_val(2.5)
+        self.assertEqual(read(4), 7.5)
+        self.assertEqual(read(4), 7.5)
+        i2 = _V16.inspect(read)
+        assert_counter_deltas(
+            self, i1, i2, native_ok_returns=2, deopt_exits=0, stock_fallbacks=0, label="closure_float"
+        )
+        self.assertIn(["i64", "f64"], [e["param_types"] for e in i2["entries"]])
+
+        set_val(True)
+        self.assertEqual(read(4), 6)
+        self.assertEqual(read(4), 6)
+        i3 = _V16.inspect(read)
+        assert_counter_deltas(
+            self, i2, i3, native_ok_returns=2, deopt_exits=0, stock_fallbacks=0, label="closure_bool"
+        )
+
+        # Non-scalar, bigint, int-subclass, and deleted cells fall back cleanly, then recover.
+        class SubInt(int):
+            pass
+
+        for bad_val, want_exc in (
+            ("hi", TypeError),
+            (1 << 100, None),
+            (SubInt(7), None),
+        ):
+            before = _V16.inspect(read)
+            set_val(bad_val)
+            if want_exc is not None:
+                with self.assertRaises(want_exc):
+                    read(4)
+            else:
+                self.assertEqual(read(4), 5 + bad_val)
+            after_bad = _V16.inspect(read)
+            assert_counter_deltas(
+                self,
+                before,
+                after_bad,
+                native_ok_returns=0,
+                deopt_exits=0,
+                stock_fallbacks=1,
+                label=f"closure_bad_{type(bad_val).__name__}",
+            )
+
+        before_del = _V16.inspect(read)
+        del_val()
+        with self.assertRaises(NameError):
+            read(4)
+        after_del = _V16.inspect(read)
+        assert_counter_deltas(
+            self,
+            before_del,
+            after_del,
+            native_ok_returns=0,
+            deopt_exits=0,
+            stock_fallbacks=1,
+            label="closure_unbound_cell",
+        )
+
+        set_val(42)
+        self.assertEqual(read(4), 47)
+        after_rec = _V16.inspect(read)
+        assert_counter_deltas(
+            self,
+            after_del,
+            after_rec,
+            native_ok_returns=1,
+            deopt_exits=0,
+            stock_fallbacks=0,
+            label="closure_recover_int",
+        )
+
+        # Per-thread settrace must observe the closure via stock fallback.
+        events: list[str] = []
+
+        def hook(frame: Any, event: str, _arg: Any) -> Any:
+            if frame.f_code is read.__code__:
+                events.append(event)
+            return hook
+
+        pre_obs = _V16.inspect(read)
+        sys.settrace(hook)
+        try:
+            self.assertEqual(read(4), 47)
+        finally:
+            sys.settrace(None)
+        self.assertIn("call", events)
+        self.assertIn("return", events)
+        assert_counter_deltas(
+            self,
+            pre_obs,
+            _V16.inspect(read),
+            native_ok_returns=0,
+            deopt_exits=0,
+            stock_fallbacks=1,
+            label="closure_settrace",
+        )
+
+    def test_closure_deref_nested_and_arity(self) -> None:
+        """Closures handle 0-arg, nested, shared-code, wide (>32), and dry_run paths."""
+        # 0-arg closure reading two freevars.
+        def make_zero(x: int, y: int) -> Any:
+            return lambda: x + y
+
+        z = make_zero(11, 31)
+        for _ in range(3):
+            self.assertEqual(z(), 42)
+        assert_native_witness(self, _V16.inspect(z), min_calls=2, label="closure_zero_arg")
+
+        # Shared __code__ instances must never bleed cell contents across closures.
+        def make_adder(k: int) -> Any:
+            def add(x: int) -> int:
+                return x + k
+
+            return add
+
+        add10 = make_adder(10)
+        add99 = make_adder(99)
+        for _ in range(3):
+            self.assertEqual(add10(5), 15)
+            self.assertEqual(add99(5), 104)
+        assert_native_witness(self, _V16.inspect(add10), min_calls=2, label="closure_add10")
+        assert_native_witness(self, _V16.inspect(add99), min_calls=2, label="closure_add99")
+
+        # Multi-level nested closure with local variables; mid-level owns cells so stays stock.
+        def make_outer(p: int) -> Any:
+            c = 1
+
+            def mid(a: int) -> Any:
+                d = 2
+
+                def inner(b: int) -> int:
+                    e = 3
+                    return a + b + c + d + e + p
+
+                return inner
+
+            return mid
+
+        mid_fn = make_outer(10)
+        inner_fn = mid_fn(20)
+        for _ in range(3):
+            self.assertEqual(inner_fn(4), 40)
+        assert_native_witness(self, _V16.inspect(inner_fn), min_calls=2, label="closure_nested")
+        self.assertIs(_V16.inspect(mid_fn)["compiled"], False)
+
+        # Wide closure (30 args + 6 freevars = 36 > 32 stack buffer) exercises heap resize.
+        params = ", ".join(f"a{i}" for i in range(30))
+        expr = " + ".join([f"a{i}" for i in range(30)] + [f"f{j}" for j in range(6)])
+        ns: dict[str, Any] = {}
+        exec(
+            f"def mk_wide(f0, f1, f2, f3, f4, f5):\n"
+            f"    def wide({params}):\n"
+            f"        return {expr}\n"
+            f"    return wide\n",
+            ns,
+        )
+        wide_fn = ns["mk_wide"](1, 2, 3, 4, 5, 6)
+        args30 = tuple(range(30))
+        want_wide = sum(range(30)) + sum(range(1, 7))
+        for _ in range(3):
+            self.assertEqual(wide_fn(*args30), want_wide)
+        assert_native_witness(self, _V16.inspect(wide_fn), min_calls=2, label="closure_wide_36")
+
+        # Explicit compile/call and debug.dry_run with live float cell.
+        def make_scale(factor: float) -> Any:
+            def scale(x: int) -> float:
+                return x * factor
+
+            return scale
+
+        scale = make_scale(1.5)
+        v16_debug = importlib.import_module("v16.debug")
+        dr = v16_debug.dry_run(scale, (4,))
+        self.assertIs(dr["ok"], True, dr)
+        self.assertIn("Cast", dr["prim_ir"], dr["prim_ir"])
+        ext = importlib.import_module("v16._v16")
+        a7 = make_adder(7)
+        self.assertTrue(ext.compile(a7))
+        self.assertEqual(ext.call(a7, 5), 12)
+        assert_native_witness(self, _V16.inspect(a7), min_calls=1, label="closure_explicit_call")
+
 
 if __name__ == "__main__":
     unittest.main()

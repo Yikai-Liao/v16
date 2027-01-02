@@ -159,6 +159,7 @@ uint64_t v16_abi_layout_hash(void) {
         ABI_F(V16AbiLayout, pydictv_values_off), ABI_F(V16AbiLayout, eval_breaker_off),
         ABI_S(V16CodeMeta),
         ABI_F(V16CodeMeta, argcount), ABI_F(V16CodeMeta, kwonlyargcount), ABI_F(V16CodeMeta, nlocals),
+        ABI_F(V16CodeMeta, ncellvars), ABI_F(V16CodeMeta, nfreevars),
         ABI_F(V16CodeMeta, flags), ABI_F(V16CodeMeta, code_len), ABI_F(V16CodeMeta, units),
         ABI_F(V16CodeMeta, consts), ABI_F(V16CodeMeta, names),
         ABI_S(V16DecodedInstr),
@@ -212,11 +213,12 @@ int v16_code_meta(PyObject *code, V16CodeMeta *out) {
     if (code == NULL || out == NULL || !PyCode_Check(code)) return 0;
     const PyCodeObject *co = (const PyCodeObject *)code;
     *out = (V16CodeMeta){
-        co->co_argcount, co->co_kwonlyargcount, co->co_nlocals, co->co_flags,
-        (size_t)Py_SIZE(co), (const uint16_t *)_PyCode_CODE(co), co->co_consts, co->co_names,
+        co->co_argcount, co->co_kwonlyargcount, co->co_nlocals, co->co_ncellvars, co->co_nfreevars,
+        co->co_flags, (size_t)Py_SIZE(co), (const uint16_t *)_PyCode_CODE(co), co->co_consts,
+        co->co_names,
     };
     return out->units != NULL && co->co_argcount >= 0 && co->co_kwonlyargcount >= 0 &&
-           co->co_nlocals >= 0;
+           co->co_nlocals >= 0 && co->co_ncellvars >= 0 && co->co_nfreevars >= 0;
 }
 
 static void set_op(V16DecodedInstr *out, uint32_t op, uint32_t arg, uint32_t aux) {
@@ -308,7 +310,9 @@ int v16_decode_instr(const uint16_t *units, size_t len, size_t *ip, V16DecodedIn
         case SWAP:         out->op = V16_OP_SWAP; break;
         case CALL:         out->op = V16_OP_CALL; break;
         case BUILD_TUPLE:  out->op = V16_OP_BUILD_TUPLE; break;
-        case RETURN_VALUE: out->op = V16_OP_RETURN_VALUE; break;
+        case COPY_FREE_VARS: out->op = V16_OP_COPY_FREE_VARS; break;
+        case LOAD_DEREF:     out->op = V16_OP_LOAD_DEREF; break;
+        case RETURN_VALUE:   out->op = V16_OP_RETURN_VALUE; break;
         default:           set_op(out, V16_OP_UNSUPPORTED, (uint32_t)op, 0u); break;
     }
     return 1;
@@ -686,6 +690,79 @@ uint32_t v16_enter_wide(
     return V16_ENTER_OK;
 }
 
+uint32_t v16_enter_closure(
+    PyObject *func, PyObject *const *args, size_t nargs, uint64_t *raw_out, uint8_t *tags_out,
+    size_t cap, size_t *total_out
+) {
+    if (total_out != NULL) *total_out = 0u;
+    if (nargs > (size_t)UINT16_MAX) return V16_ENTER_BAD_ARGS;
+    if (has_thread_observer(current_tstate())) return V16_ENTER_OBSERVED;
+    const PyFunctionObject *fo = (const PyFunctionObject *)func;
+    PyObject *code = NULL, *closure = NULL;
+    int defaults_plain = 0;
+#ifdef Py_GIL_DISABLED
+    Py_BEGIN_CRITICAL_SECTION(func);
+#endif
+    defaults_plain = (fo->func_defaults == NULL && fo->func_kwdefaults == NULL);
+    if (defaults_plain) {
+        code = Py_XNewRef(fo->func_code);
+        closure = Py_XNewRef(fo->func_closure);
+    }
+#ifdef Py_GIL_DISABLED
+    Py_END_CRITICAL_SECTION();
+#endif
+    if (!defaults_plain) return V16_ENTER_NOT_PLAIN;
+    if (code == NULL || !PyCode_Check(code)) goto bad_args;
+    const PyCodeObject *co = (const PyCodeObject *)code;
+    const int32_t nfree = co->co_nfreevars;
+    if (co->co_argcount != (int32_t)nargs || co->co_ncellvars != 0 || nfree < 0 ||
+        (size_t)nfree > (size_t)UINT16_MAX - nargs)
+        goto bad_args;
+    if (nfree == 0) {
+        if (closure != NULL) goto bad_args;
+    } else if (closure == NULL || !PyTuple_CheckExact(closure) ||
+               PyTuple_GET_SIZE(closure) != (Py_ssize_t)nfree) {
+        goto bad_args;
+    }
+    const size_t total = nargs + (size_t)nfree;
+    if (total_out != NULL) *total_out = total;
+    if (total > cap) {
+        Py_XDECREF(closure);
+        Py_DECREF(code);
+        return V16_ENTER_TOO_SMALL;
+    }
+    for (size_t i = 0; i < nargs; ++i) {
+        const uint32_t tag = v16_unbox_scalar(args[i], &raw_out[i]);
+        if (tag != V16_SCALAR_I64 && tag != V16_SCALAR_F64 && tag != V16_SCALAR_BOOL)
+            goto bad_args;
+        tags_out[i] = (uint8_t)tag;
+    }
+    for (Py_ssize_t j = 0; j < nfree; ++j) {
+        PyObject *cell = PyTuple_GET_ITEM(closure, j);
+        if (!PyCell_Check(cell)) goto bad_args;
+        // Public PyCell_Get retains under cell critical section inside libpython
+        // (avoids pycore_cell.h pulling unexported _Py_tss_tstate on 3.15t).
+        PyObject *val = PyCell_Get(cell);
+        if (val == NULL) {
+            PyErr_Clear();
+            goto bad_args;
+        }
+        const uint32_t tag = v16_unbox_scalar(val, &raw_out[nargs + (size_t)j]);
+        Py_DECREF(val);
+        if (tag != V16_SCALAR_I64 && tag != V16_SCALAR_F64 && tag != V16_SCALAR_BOOL)
+            goto bad_args;
+        tags_out[nargs + (size_t)j] = (uint8_t)tag;
+    }
+    Py_XDECREF(closure);
+    Py_DECREF(code);
+    return V16_ENTER_OK;
+
+bad_args:
+    Py_XDECREF(closure);
+    Py_XDECREF(code);
+    return V16_ENTER_BAD_ARGS;
+}
+
 uint32_t v16_enter_fast(
     PyObject *func, PyObject *const *args, size_t nargs, uint64_t raw[8], uint16_t *sig_bits
 ) {
@@ -758,25 +835,48 @@ int v16_fn_snapshot(PyObject *fn, V16FnInfo *out) {
     *out = (V16FnInfo){0};
     if (fn == NULL || !PyFunction_Check(fn)) return 0;
     PyFunctionObject *fo = (PyFunctionObject *)fn;
+    PyObject *code = NULL, *globals = NULL, *builtins = NULL, *closure = NULL;
+    int defaults_plain = 0;
 #ifdef Py_GIL_DISABLED
     Py_BEGIN_CRITICAL_SECTION(fn);
 #endif
+    code = Py_XNewRef(fo->func_code);
+    globals = Py_XNewRef(fo->func_globals);
+    builtins = Py_XNewRef(fo->func_builtins);
+    closure = Py_XNewRef(fo->func_closure);
+    defaults_plain = (fo->func_defaults == NULL && fo->func_kwdefaults == NULL);
+#ifdef Py_GIL_DISABLED
+    Py_END_CRITICAL_SECTION();
+#endif
     uint8_t has_exc = 0u;
-    if (fo->func_code != NULL && PyCode_Check(fo->func_code)) {
-        const PyCodeObject *co = (const PyCodeObject *)fo->func_code;
+    int closure_ok = 0;
+    if (code != NULL && PyCode_Check(code)) {
+        const PyCodeObject *co = (const PyCodeObject *)code;
         has_exc = (co->co_exceptiontable != NULL && PyBytes_Check(co->co_exceptiontable) &&
                    PyBytes_GET_SIZE(co->co_exceptiontable) > 0)
                       ? 1u
                       : 0u;
+        if (co->co_ncellvars == 0 && co->co_nfreevars >= 0) {
+            if (co->co_nfreevars == 0) {
+                closure_ok = (closure == NULL);
+            } else if (closure == NULL) {
+                // CPython emits PyFunction_EVENT_CREATE during MAKE_FUNCTION before
+                // SET_FUNCTION_ATTRIBUTE populates func_closure; v16_enter_closure validates it.
+                closure_ok = 1;
+            } else if (PyTuple_CheckExact(closure) &&
+                       PyTuple_GET_SIZE(closure) == co->co_nfreevars) {
+                closure_ok = 1;
+                for (Py_ssize_t j = 0; j < co->co_nfreevars; ++j) {
+                    if (!PyCell_Check(PyTuple_GET_ITEM(closure, j))) {
+                        closure_ok = 0;
+                        break;
+                    }
+                }
+            }
+        }
     }
-    *out = (V16FnInfo){
-        Py_XNewRef(fo->func_code), Py_XNewRef(fo->func_globals), Py_XNewRef(fo->func_builtins),
-        (fo->func_defaults == NULL && fo->func_kwdefaults == NULL && fo->func_closure == NULL),
-        has_exc,
-    };
-#ifdef Py_GIL_DISABLED
-    Py_END_CRITICAL_SECTION();
-#endif
+    Py_XDECREF(closure);
+    *out = (V16FnInfo){code, globals, builtins, defaults_plain && closure_ok, has_exc};
     return 1;
 }
 
