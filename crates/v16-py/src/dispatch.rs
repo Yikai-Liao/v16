@@ -454,10 +454,48 @@ fn run_watcher_guard(
 }
 
 static WATCHER_PANIC_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static WATCHER_GATE_HOOK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static WATCHER_GATE_TARGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[pyfunction]
 pub(crate) fn _test_arm_watcher_panic(kind: u8) {
     WATCHER_PANIC_TEST.store(kind, Ordering::Release);
+}
+
+#[pyfunction]
+#[pyo3(signature = (op, func=None))]
+pub(crate) fn _test_watcher_gate_hook(op: u8, func: Option<&Bound<'_, PyAny>>) -> u8 {
+    match op {
+        0 | 1 | 3 => {
+            if op == 1 {
+                let target = func.map_or(0, |f| f.as_ptr() as usize);
+                WATCHER_GATE_TARGET.store(target, Ordering::Release);
+            } else if op == 0 {
+                WATCHER_GATE_TARGET.store(0, Ordering::Release);
+            }
+            WATCHER_GATE_HOOK.store(op, Ordering::Release);
+            op
+        }
+        _ => WATCHER_GATE_HOOK.load(Ordering::Acquire),
+    }
+}
+
+#[inline]
+fn pause_watcher_gate_for_test(key: usize) {
+    if WATCHER_GATE_HOOK.load(Ordering::Relaxed) == 1
+        && WATCHER_GATE_TARGET.load(Ordering::Acquire) == key
+        && WATCHER_GATE_HOOK
+            .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+        while WATCHER_GATE_HOOK.load(Ordering::Acquire) == 2 && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        WATCHER_GATE_TARGET.store(0, Ordering::Release);
+        WATCHER_GATE_HOOK.store(0, Ordering::Release);
+    }
 }
 
 #[inline]
@@ -1645,6 +1683,9 @@ fn dispatch_slow(
     if explicit && !is_hook_vc(cur_vc) && !is_hookable_vc(cur_vc) {
         return cf.call_orig(cur_vc);
     }
+    // Snapshot global_epoch strictly BEFORE reading watcher_gate_open/disable_depth/enabled/
+    // deopt_state so a concurrent watcher fault or disable() bump invalidates any hot_put.
+    let pre_ge = island::hot_epoch();
     if !watcher_gate_open() {
         let orig = if is_hook_vc(cur_vc) {
             let orig = eng
@@ -1659,6 +1700,7 @@ fn dispatch_slow(
         };
         return cf.call_orig(orig);
     }
+    pause_watcher_gate_for_test(key);
     if island::py_recursion_remaining(py) <= 0 {
         let paused = eng.disable_depth.load(Ordering::Acquire) != 0;
         let enabled = eng.enabled.load(Ordering::Acquire);
@@ -1688,9 +1730,6 @@ fn dispatch_slow(
         };
         return cf.call_orig(orig);
     }
-    // Snapshot global_epoch strictly BEFORE reading disable_depth/enabled/deopt_state so a
-    // concurrent disable()/_enter_disabled()/set_deopt_every() bump invalidates any hot_put.
-    let pre_ge = island::hot_epoch();
     let paused = eng.disable_depth.load(Ordering::Acquire) != 0;
     let enabled = eng.enabled.load(Ordering::Acquire);
     let no_forced_deopt = (eng.deopt_state.load(Ordering::Acquire) >> 32) == 0;
@@ -1813,6 +1852,10 @@ fn dispatch_slow(
         }
     }
 
+    if !watcher_gate_open() {
+        restore_if_owned(cf.func, orig_vc);
+        return cf.call_orig(orig_vc);
+    }
     let guard = comp.unit.guard();
     let entry_addr = guard.rx_ptr() as usize;
     let ret_types = match &comp.ret_kind {
@@ -2486,14 +2529,15 @@ pub(crate) fn inspect<'py>(
     for k in ZERO_METRICS.split(' ') {
         cm.set_item(k, 0u64)?;
     }
+    let watcher_ok = !engine().watcher_faulted.load(Ordering::Acquire);
     let entries = PyList::empty(py);
     for s in &specs {
         let ptys: Vec<_> = s.sig.to_vec().into_iter().map(ValType::name).collect();
-        entries.append(pydict!(py; "param_types" => ptys, "code_bytes" => s.unit.len() as u64, "active" => epochs_valid(&s.epoch_checks)))?;
+        entries.append(pydict!(py; "param_types" => ptys, "code_bytes" => s.unit.len() as u64, "active" => watcher_ok && epochs_valid(&s.epoch_checks)))?;
     }
     Ok(pydict!(py;
         "schema" => "v16.inspect.v2", "compiled" => !specs.is_empty(),
-        "active" => specs.iter().any(|s| epochs_valid(&s.epoch_checks)),
+        "active" => watcher_ok && specs.iter().any(|s| epochs_valid(&s.epoch_checks)),
         "vectorcall_bound" => vectorcall_bound, "compile_metrics" => cm,
         "native_ok_returns" => nat, "deopt_exits" => deopt, "stock_fallbacks" => fb,
         "native_calls" => nat, "bailout_calls" => deopt, "guards_in_loop" => guards_in_loop,

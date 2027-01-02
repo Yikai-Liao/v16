@@ -504,7 +504,7 @@ static V16_NOINLINE PyObject *box_hot_tuple(
     return tup;
 }
 
-static inline int eval_breaker_snapshot_ts(
+static V16_NOINLINE int eval_breaker_snapshot_ts(
     PyThreadState *ts, const uintptr_t **eb_ptr, uint64_t *clean_val
 ) {
     if (ts == NULL || ts->interp == NULL) return 0;

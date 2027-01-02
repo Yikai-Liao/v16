@@ -2415,6 +2415,7 @@ class TestContractHonesty(unittest.TestCase):
                         expect_eq(v16.is_enabled(), True, f"fail_at={fail_at} is_enabled after retry")
                         expect_eq(other(5), 8, f"fail_at={fail_at} other(5)")
                         oi = v16.inspect(other)
+                        expect_eq(oi["active"], True, f"fail_at={fail_at} other.active={oi!r}")
                         expect_eq(oi["stock_fallbacks"], 0, f"fail_at={fail_at} other.stock_fallbacks={oi!r}")
                         expect_eq(oi["deopt_exits"], 0, f"fail_at={fail_at} other.deopt_exits={oi!r}")
                         if oi["native_ok_returns"] <= 0:
@@ -2429,6 +2430,8 @@ class TestContractHonesty(unittest.TestCase):
                         expect_eq(g(5), 7, f"fail_at={fail_at} g(5)")
                         expect_eq(g(6), 8, f"fail_at={fail_at} g(6)")
                         gi = v16.inspect(g)
+                        expect_eq(gi["active"], True, f"fail_at={fail_at} g.active={gi!r}")
+                        expect_eq(bool(gi["entries"]) and all(e["active"] is True for e in gi["entries"]), True, f"fail_at={fail_at} g.entries={gi!r}")
                         expect_eq(gi["stock_fallbacks"], 0, f"fail_at={fail_at} g.stock_fallbacks={gi!r}")
                         expect_eq(gi["deopt_exits"], 0, f"fail_at={fail_at} g.deopt_exits={gi!r}")
                         if gi["native_ok_returns"] <= 0:
@@ -2506,6 +2509,8 @@ class TestContractHonesty(unittest.TestCase):
                 for _ in range(4):
                     expect_eq(g(5), 15, "dict g(5) warmup")
                 pre = v16.inspect(g)
+                expect_eq(pre["active"], True, f"dict warmup active pre={pre!r}")
+                check(pre["entries"] and all(e["active"] is True for e in pre["entries"]), f"dict warmup entries pre={pre!r}")
                 check(pre["native_ok_returns"] >= 4, f"dict warmup pre={pre!r}")
                 expect_eq(pre["stock_fallbacks"], 0, f"dict warmup fb pre={pre!r}")
                 expect_eq(pre["deopt_exits"], 0, f"dict warmup deopt pre={pre!r}")
@@ -2518,6 +2523,8 @@ class TestContractHonesty(unittest.TestCase):
                 for _ in range(4):
                     expect_eq(g(5), 6, "func g(5) warmup")
                 pre = v16.inspect(g)
+                expect_eq(pre["active"], True, f"func warmup active pre={pre!r}")
+                check(pre["entries"] and all(e["active"] is True for e in pre["entries"]), f"func warmup entries pre={pre!r}")
                 check(pre["native_ok_returns"] >= 4, f"func warmup pre={pre!r}")
                 expect_eq(pre["stock_fallbacks"], 0, f"func warmup fb pre={pre!r}")
                 expect_eq(pre["deopt_exits"], 0, f"func warmup deopt pre={pre!r}")
@@ -2527,9 +2534,17 @@ class TestContractHonesty(unittest.TestCase):
             expect_eq(v16.is_enabled(), False, f"{mode} is_enabled after watcher panic")
             expect_eq(g(5), want_post, f"{mode} g(5) after watcher panic")
             post = v16.inspect(g)
+            expect_eq(post["compiled"], True, f"{mode} g compiled post={post!r}")
+            expect_eq(post["active"], False, f"{mode} g active post={post!r}")
+            check(post["entries"] and all(e["active"] is False for e in post["entries"]), f"{mode} g entries post={post!r}")
             expect_eq(post["native_ok_returns"], pre["native_ok_returns"], f"{mode} g native_ok post={post!r}")
+            expect_eq(post["stock_fallbacks"], pre["stock_fallbacks"], f"{mode} g stock_fb post={post!r}")
+            expect_eq(post["deopt_exits"], pre["deopt_exits"], f"{mode} g deopt post={post!r}")
             v16.enable(warmup=1)
             expect_eq(v16.is_enabled(), False, f"{mode} enable stayed closed after watcher panic")
+            after_re = v16.inspect(g)
+            expect_eq(after_re["active"], False, f"{mode} g active after re-enable={after_re!r}")
+            check(after_re["entries"] and all(e["active"] is False for e in after_re["entries"]), f"{mode} g entries after re-enable={after_re!r}")
             def h(x): return x + 2
             expect_eq(h(5), 7, f"{mode} h(5) after failed re-enable")
             hi = v16.inspect(h)

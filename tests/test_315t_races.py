@@ -815,6 +815,97 @@ class TestFreeThreadedRaces(unittest.TestCase):
             ns["BIAS"] = 7
             self.assertEqual(sum_bias(5), 35)
 
+    def test_watcher_fault_publish_race(self) -> None:
+        """Call admitted before a watcher fault cannot poison post-fault hot cache during verify."""
+        import subprocess
+        import textwrap
+
+        is_ft = not getattr(sys, "_is_gil_enabled", lambda: True)()
+        # Fault-free verify() hot hits continue crediting native execution on both ABIs.
+        _V16.enable(warmup=1)
+        ns: dict[str, Any] = {"G": 10}
+        exec("def gv(x): return x + G\n", ns)
+        gv = ns["gv"]
+        self.assertEqual(gv(5), 15)
+        self.assertEqual(gv(5), 15)
+        tok = _V16._v16._begin_verify(gv)
+        try:
+            pre_v = _V16.inspect(gv)
+            self.assertEqual(gv(5), 15)
+            self.assertEqual(gv(5), 15)
+            post_v = _V16.inspect(gv)
+            self.assertGreaterEqual(post_v["native_ok_returns"], pre_v["native_ok_returns"] + 2)
+            self.assertEqual(post_v["stock_fallbacks"], pre_v["stock_fallbacks"])
+            self.assertEqual(post_v["deopt_exits"], pre_v["deopt_exits"])
+        finally:
+            _V16._v16._end_verify(gv, tok)
+
+        if not is_ft:
+            return
+
+        script = textwrap.dedent("""
+            import importlib, sys, threading, time
+            def expect_eq(actual, expected, op):
+                if actual != expected:
+                    raise AssertionError(f"{op}: expected={expected!r} actual={actual!r}")
+            v16 = importlib.import_module(sys.argv[1])
+            v16.enable(warmup=1)
+            ns = {"G": 10}
+            exec("def g(x): return x + G\\n", ns)
+            g = ns["g"]
+            expect_eq(g(5), 15, "warmup #1")
+            expect_eq(g(5), 15, "warmup #2")
+            tok = v16._v16._begin_verify(g)
+            # Confirm fault-free hot hits work during verify().
+            pre_v = v16.inspect(g)
+            expect_eq(g(5), 15, "verify hit #1")
+            expect_eq(g(5), 15, "verify hit #2")
+            pre = v16.inspect(g)
+            if pre["native_ok_returns"] < pre_v["native_ok_returns"] + 2:
+                raise AssertionError(f"verify hot hits missed: pre_v={pre_v!r} pre={pre!r}")
+            expect_eq(pre["active"], True, f"pre active={pre!r}")
+
+            v16._v16._test_arm_watcher_panic(1)
+            v16._v16._test_watcher_gate_hook(1, g)
+            out = []
+            def worker():
+                # Fresh thread has an empty _Thread_local hot cache so call #1 enters dispatch_slow.
+                out.append(g(5))
+                out.append(g(5))
+            t = threading.Thread(target=worker)
+            t.start()
+            deadline = time.monotonic() + 2.0
+            while v16._v16._test_watcher_gate_hook(2) != 2 and time.monotonic() < deadline:
+                time.sleep(0.001)
+            expect_eq(v16._v16._test_watcher_gate_hook(2), 2, "worker paused past watcher gate")
+            try:
+                ns["G"] = 99
+            finally:
+                v16._v16._test_watcher_gate_hook(3)
+            t.join(timeout=5.0)
+            expect_eq(t.is_alive(), False, "worker hung")
+            expect_eq(out, [104, 104], f"worker post-fault results={out!r}")
+            expect_eq(g(5), 104, "main post-fault g(5)")
+            expect_eq(v16.is_enabled(), False, "is_enabled after watcher panic")
+            post = v16.inspect(g)
+            expect_eq(post["active"], False, f"post active={post!r}")
+            expect_eq(post["native_ok_returns"], pre["native_ok_returns"], f"post native_ok={post!r}")
+            v16._v16._end_verify(g, tok)
+        """)
+        proc = subprocess.run(
+            [sys.executable, "-c", script, _V16.__name__],
+            env={**os.environ, "V16": "0"},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"watcher fault publish race stdout={proc.stdout!r} stderr={proc.stderr!r}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
