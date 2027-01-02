@@ -1345,20 +1345,36 @@ class TestContractHonesty(unittest.TestCase):
                 ft.join(timeout=2.0)
                 math.__class__ = orig_cls
 
-            def _trial_hit_math_stop(
-                pre: dict[str, Any], cp_at_flip: int, post: dict[str, Any], got: int
-            ) -> bool:
-                pre_cp = pre["compile_metrics"]["cutpoint_hits"]
-                return (
-                    cp_at_flip == pre_cp
-                    and got == 0
-                    and post["compile_metrics"]["cutpoint_hits"] > pre_cp
-                    and post["native_ok_returns"] == pre["native_ok_returns"]
-                    and post["stock_fallbacks"] == pre["stock_fallbacks"] + 1
-                    and post["deopt_exits"] == pre["deopt_exits"]
+            limit = 20_000_000
+            Trial = tuple[dict[str, Any], int, dict[str, Any], int]
+
+            def _is_clean_stop_window(pre: dict[str, Any], cp_at_flip: int) -> bool:
+                return cp_at_flip == pre["compile_metrics"]["cutpoint_hits"]
+
+            def _pick_stop_trial(
+                run_trial: Any, attempts: int = 8
+            ) -> Trial:
+                obs: list[tuple[int, int, int, dict[str, int]]] = []
+                for _ in range(attempts):
+                    trial = run_trial()
+                    pre, cp_at_flip, post, iters = trial
+                    pre_cp = pre["compile_metrics"]["cutpoint_hits"]
+                    deltas = {
+                        "native_ok_returns": post["native_ok_returns"] - pre["native_ok_returns"],
+                        "stock_fallbacks": post["stock_fallbacks"] - pre["stock_fallbacks"],
+                        "deopt_exits": post["deopt_exits"] - pre["deopt_exits"],
+                        "cutpoint_hits": post["compile_metrics"]["cutpoint_hits"] - pre_cp,
+                    }
+                    obs.append((pre_cp, cp_at_flip, iters, deltas))
+                    if _is_clean_stop_window(pre, cp_at_flip):
+                        return trial
+                self.fail(
+                    f"loop_while({limit}) MathStop had no clean window after {attempts} attempts; "
+                    f"obs(pre_cp, cp_at_flip, iters, deltas)={obs} "
+                    f"(cp_at_flip==-1 means thread never sampled before return)"
                 )
 
-            def _run_stop_trial(inject_gc: bool) -> tuple[dict[str, Any], int, dict[str, Any], int]:
+            def _run_stop_trial(inject_gc: bool) -> Trial:
                 gc.collect()
                 pre = _V16.inspect(loop_while)
                 started = threading.Event()
@@ -1377,7 +1393,7 @@ class TestContractHonesty(unittest.TestCase):
                 st.start()
                 try:
                     started.set()
-                    got = loop_while(20_000_000)
+                    got = loop_while(limit)
                 finally:
                     st.join(timeout=2.0)
                     math.__class__ = orig_cls
@@ -1392,34 +1408,47 @@ class TestContractHonesty(unittest.TestCase):
                 f"pre={e_pre} cp_at_flip={e_cp} post={e_post} iters={e_iters}",
             )
             self.assertFalse(
-                _trial_hit_math_stop(e_pre, e_cp, e_post, e_iters),
+                _is_clean_stop_window(e_pre, e_cp),
                 f"unrelated cutpoint falsely accepted: pre={e_pre} cp_at_flip={e_cp} "
                 f"post={e_post} iters={e_iters}",
             )
 
-            # Bounded retry reusing _trial_hit_math_stop; fail with full observations if none pass.
-            limit = 20_000_000
-            attempts = 8
-            obs: list[tuple[int, int, int]] = []
-            clean: tuple[dict[str, Any], int, dict[str, Any], int] | None = None
-            for _ in range(attempts):
-                pre, cp_at_flip, post, iters = _run_stop_trial(inject_gc=False)
-                pre_cp = pre["compile_metrics"]["cutpoint_hits"]
-                obs.append((pre_cp, cp_at_flip, iters))
-                if _trial_hit_math_stop(pre, cp_at_flip, post, iters):
-                    clean = (pre, cp_at_flip, post, iters)
-                    break
-            if clean is None:
-                self.fail(
-                    f"loop_while({limit}) MathStop failed after {attempts} attempts; "
-                    f"observations(pre_cp, cp_at_flip, iters)={obs} "
-                    f"(cp_at_flip==-1 means thread never sampled before return)"
+            # Control: retry skips an early cutpoint, but stops on the first clean trial even if it
+            # deopted (never masking an intermittent deopt behind a later clean trial).
+            def _mk_snap(nat: int, fb: int, deopt: int, cp: int) -> dict[str, Any]:
+                return {
+                    "native_ok_returns": nat,
+                    "stock_fallbacks": fb,
+                    "deopt_exits": deopt,
+                    "compile_metrics": {"cutpoint_hits": cp},
+                }
+
+            seq = iter(
+                [
+                    (_mk_snap(4, 0, 0, 0), 1, _mk_snap(4, 1, 0, 1), 123),
+                    (_mk_snap(4, 0, 0, 0), 0, _mk_snap(4, 1, 1, 1), 0),
+                    (_mk_snap(4, 0, 0, 0), 0, _mk_snap(4, 1, 0, 1), 0),
+                ]
+            )
+            picked = _pick_stop_trial(lambda: next(seq), attempts=3)
+            with self.assertRaisesRegex(AssertionError, r"deopt_exits delta 1 != expected 0"):
+                assert_counter_deltas(
+                    self,
+                    picked[0],
+                    picked[2],
+                    native_ok_returns=0,
+                    stock_fallbacks=1,
+                    deopt_exits=0,
+                    label="math_while_deopt_control",
                 )
-            lw_pre, cp_at_flip, lw_post, iters = clean
+
+            lw_pre, cp_at_flip, lw_post, iters = _pick_stop_trial(
+                lambda: _run_stop_trial(inject_gc=False)
+            )
             self.assertEqual(
                 iters,
                 0,
-                f"loop_while(20_000_000) MathStop got={iters} (cp_at_flip={cp_at_flip}): "
+                f"loop_while({limit}) MathStop got={iters} (cp_at_flip={cp_at_flip}): "
                 f"pre={lw_pre} post={lw_post}",
             )
             assert_counter_deltas(
