@@ -192,13 +192,20 @@ class TestBenchWorker(unittest.TestCase):
             "stderr": "",
         }
 
-        def make_jit(kernels: dict[str, dict[str, object]]) -> dict[str, object]:
+        def make_jit(
+            kernels: dict[str, dict[str, object]],
+            stats: dict[str, object] | None = None,
+        ) -> dict[str, object]:
             return {
                 "rc": 0,
                 "data": {
                     "scenarios": {"s": [["int", 1]]},
                     "leaks": [],
-                    "meta": {"v16_enabled": True, "kernels": kernels, "stats": {}},
+                    "meta": {
+                        "v16_enabled": True,
+                        "kernels": kernels,
+                        "stats": {"native_calls": 3} if stats is None else stats,
+                    },
                 },
                 "stderr": "",
             }
@@ -237,6 +244,14 @@ class TestBenchWorker(unittest.TestCase):
             res_ok = test_stdlib_diff.run_mode1()
         self.assertIs(res_ok["ok"], True, f"one clean witness rejected: {res_ok}")
         self.assertEqual(res_ok["compiled_kernels"], ["k_clean"])
+        with mock.patch.object(
+            test_stdlib_diff,
+            "_spawn_json",
+            side_effect=[stock_payload, make_jit(one_clean, stats={"native_calls": 0})],
+        ):
+            res_zero = test_stdlib_diff.run_mode1()
+        self.assertIs(res_zero["ok"], False, f"zero native_calls accepted: {res_zero}")
+        self.assertTrue(any("native_calls floor violated" in f for f in res_zero["failures"]), res_zero)
 
     def test_schema_extension_reports_honest_pct(self) -> None:
         """Schema extensions import cleanly, report unmapped names, and reject stale maps."""
